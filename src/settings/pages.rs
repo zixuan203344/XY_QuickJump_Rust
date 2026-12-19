@@ -396,7 +396,7 @@ impl Form {
                     [460, 372, 267],
                 )?;
                 self.label(
-                    "在「顶部按钮」页选择需要显示的分类并修改按钮文字。",
+                    "在「顶部按钮」页设置单行或多行布局、显示的分类和按钮文字。",
                     [176, 417, 551, 24],
                 )?;
             }
@@ -455,9 +455,17 @@ impl Form {
             }
             Page::Buttons => {
                 self.box_at("跟随窗口顶部按钮", 10, 447)?;
+                self.choice(
+                    cfg,
+                    "分组按钮布局",
+                    "分组按钮布局",
+                    &["单行模式", "多行模式"],
+                    [176, 38, 300],
+                )?;
+                self.label("单行左右滚动，多行自动换行。", [488, 41, 246, 25])?;
                 self.label(
                     "勾选要显示的按钮。右侧可更改按钮文字，留空使用默认名称。",
-                    [176, 42, 552, 28],
+                    [176, 80, 552, 25],
                 )?;
                 for (i, (key, title_key, label, default)) in [
                     (
@@ -496,7 +504,7 @@ impl Form {
                 .into_iter()
                 .enumerate()
                 {
-                    let y = 89 + i as i32 * 50;
+                    let y = 119 + i as i32 * 47;
                     self.check(cfg, key, label, true, [178, y, 227])?;
                     self.field(cfg, title_key, "按钮文字", default, Text, [406, y, 318])?;
                 }

@@ -444,7 +444,21 @@ impl Ui {
 
     fn position_edit(&self) {
         let edit = self.view.borrow().edit();
+        let extra = self.view.borrow().extra_height();
         unsafe {
+            if extra > 0 && IsIconic(self.hwnd) == 0 {
+                let mut r = RECT::default();
+                GetWindowRect(self.hwnd, &mut r);
+                SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    r.right - r.left,
+                    r.bottom - r.top + extra,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             SetWindowPos(
                 self.edit,
                 null_mut(),

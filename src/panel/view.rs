@@ -388,6 +388,7 @@ struct Layout {
     more: Area,
     close: Area,
     tabs: Area,
+    tab_range: i32,
     arrows: [Area; 2],
     search: Area,
     clear: Area,
@@ -399,6 +400,50 @@ struct Layout {
     bars: [Option<Bar>; 2],
 }
 
+impl Layout {
+    // Button rectangles stay relative to the strip, so painting and hit testing
+    // use exactly the same coordinates after wrapping or scrolling.
+    fn arrange_tabs(&mut self, buttons: &mut [Area], gap: i32, arrow: i32, wrap: bool) {
+        let mut x = 0;
+        let mut y = 0;
+        let mut end = 0;
+        for button in buttons {
+            if wrap && x > 0 && x + button.w > self.tabs.w {
+                x = 0;
+                y += button.h + gap;
+            }
+            button.x = x;
+            button.y = y;
+            end = x + button.w;
+            x = end + gap;
+            self.tabs.h = y + button.h;
+        }
+        if !wrap && end > self.tabs.w {
+            self.arrows = [
+                Area {
+                    w: arrow,
+                    ..self.tabs
+                },
+                Area {
+                    x: self.tabs.x + self.tabs.w - arrow,
+                    w: arrow,
+                    ..self.tabs
+                },
+            ];
+            self.tabs = self.tabs.inset(arrow, 0);
+            self.tab_range = end - self.tabs.w;
+        }
+    }
+
+    fn button(&self, item: Area, offset: i32) -> Area {
+        Area {
+            x: self.tabs.x + item.x - offset,
+            y: self.tabs.y + item.y,
+            ..item
+        }
+    }
+}
+
 pub(super) struct View {
     pub style: Style,
     canvas: Canvas,
@@ -407,8 +452,8 @@ pub(super) struct View {
     bold: Font,
     line: i32,
     layout: Layout,
-    tabs: Vec<(i32, i32)>,
-    tabs_end: i32,
+    tabs: Vec<Area>,
+    wrap_tabs: bool,
     tab_offset: i32,
     column: i32,
     extent: i32,
@@ -439,7 +484,7 @@ impl View {
             line: metrics.tmHeight.max(1),
             layout: Layout::default(),
             tabs: Vec::new(),
-            tabs_end: 0,
+            wrap_tabs: false,
             tab_offset: 0,
             column: 0,
             extent: 0,
@@ -468,7 +513,26 @@ impl View {
         } else {
             3
         };
-        (s.px(220), (self.line * lines + s.px(92)).max(s.px(160)))
+        let height = (self.line * lines + s.px(92)).max(s.px(160));
+        (s.px(220), height.max(self.wrapped_minimum()))
+    }
+
+    fn wrapped_minimum(&self) -> i32 {
+        let l = &self.layout;
+        if l.tabs.h <= self.line + self.style.px(9) {
+            return 0;
+        }
+        // Keep at least one selectable path below the search box.
+        let bar = if self.style.modern {
+            0
+        } else {
+            self.style.px(13)
+        };
+        l.list.y + l.row + l.foot.h + bar
+    }
+
+    pub fn extra_height(&self) -> i32 {
+        (self.wrapped_minimum() - self.layout.screen.h).max(0)
     }
 
     pub fn measure(&mut self, data: &Model, reset: bool) {
@@ -480,11 +544,10 @@ impl View {
         self.hover = Hit::Empty;
         let s = &self.style;
         self.tabs.clear();
-        self.tabs_end = 0;
+        self.wrap_tabs = data.cfg.get("分组按钮布局", "单行模式") == "多行模式";
         for b in &data.buttons {
             let w = (self.canvas.width(&b.text) + s.px(14)).clamp(s.px(32), s.px(144));
-            self.tabs.push((self.tabs_end, w));
-            self.tabs_end += w + s.px(if s.modern { 3 } else { 1 });
+            self.tabs.push(Area::new(0, 0, w, self.line + s.px(9)));
         }
         self.column = 0;
         self.extent = 0;
@@ -534,29 +597,14 @@ impl View {
                 ..l.close
             };
         }
-        l.tabs = Area::new(
-            pad,
-            top,
-            w - 2 * pad,
-            if self.tabs.is_empty() {
-                0
-            } else {
-                self.line + px(9)
-            },
+        l.tabs = Area::new(pad, top, (w - 2 * pad).max(1), 0);
+        l.arrange_tabs(
+            &mut self.tabs,
+            px(if s.modern { 3 } else { 1 }),
+            px(21),
+            self.wrap_tabs,
         );
-        if self.tabs_end > l.tabs.w {
-            let arrow = px(21);
-            l.arrows = [
-                Area { w: arrow, ..l.tabs },
-                Area {
-                    x: w - pad - arrow,
-                    w: arrow,
-                    ..l.tabs
-                },
-            ];
-            l.tabs = l.tabs.inset(arrow, 0);
-        }
-        self.tab_offset = self.tab_offset.clamp(0, (self.tabs_end - l.tabs.w).max(0));
+        self.tab_offset = self.tab_offset.clamp(0, l.tab_range);
         let gap = if l.tabs.h == 0 {
             0
         } else {
@@ -598,15 +646,17 @@ impl View {
     }
 
     fn reveal_tab(&mut self, tab: usize) {
-        if let Some(&(x, w)) = self.tabs.get(tab) {
-            let width = self.layout.tabs.w;
-            self.tab_offset = self.tab_offset.max(x + w - width).min(x);
+        if self.layout.tab_range > 0 {
+            let item = self.tabs[tab];
+            self.tab_offset = self
+                .tab_offset
+                .max(item.x + item.w - self.layout.tabs.w)
+                .min(item.x);
         }
     }
 
     pub fn shift_tabs(&mut self, by: i32) {
-        self.tab_offset =
-            (self.tab_offset + by).clamp(0, (self.tabs_end - self.layout.tabs.w).max(0));
+        self.tab_offset = (self.tab_offset + by).clamp(0, self.layout.tab_range);
     }
 
     pub fn scroll(&mut self, dx: i32, dy: i32) {
@@ -677,15 +727,6 @@ impl View {
         }
     }
 
-    fn button(&self, i: usize) -> Area {
-        let (offset, w) = self.tabs[i];
-        Area {
-            x: self.layout.tabs.x + offset - self.tab_offset,
-            w,
-            ..self.layout.tabs
-        }
-    }
-
     pub fn hit(&self, p: POINT) -> Hit {
         let l = &self.layout;
         if l.close.contains(p) {
@@ -709,8 +750,8 @@ impl View {
             }
         }
         if l.tabs.contains(p) {
-            for i in 0..self.tabs.len() {
-                if self.button(i).contains(p) {
+            for (i, &item) in self.tabs.iter().enumerate() {
+                if l.button(item, self.tab_offset).contains(p) {
                     return Hit::Button(i);
                 }
             }
@@ -814,12 +855,7 @@ impl View {
         }
         c.clip(l.tabs);
         for (i, button) in data.buttons.iter().enumerate() {
-            let (x, w) = self.tabs[i];
-            let r = Area {
-                x: l.tabs.x + x - self.tab_offset,
-                w,
-                ..l.tabs
-            };
+            let r = l.button(self.tabs[i], self.tab_offset);
             if r.x >= l.tabs.x + l.tabs.w || r.x + r.w <= l.tabs.x {
                 continue;
             }
@@ -1003,5 +1039,51 @@ fn contrast(c: u32) -> u32 {
         0x141414
     } else {
         0xffffff
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strip(width: i32, wrap: bool, buttons: &mut [Area]) -> Layout {
+        let mut layout = Layout {
+            tabs: Area::new(10, 38, width, 0),
+            ..Default::default()
+        };
+        layout.arrange_tabs(buttons, 3, 21, wrap);
+        layout
+    }
+
+    #[test]
+    fn exact_fit_then_wrap_and_widen() {
+        let mut buttons = [Area::new(0, 0, 40, 26); 3];
+        let exact = strip(126, true, &mut buttons);
+        assert_eq!(exact.tabs.h, 26);
+        let narrow = strip(125, true, &mut buttons);
+        assert_eq!(narrow.tabs.h, 55);
+        assert_eq!(narrow.tab_range, 0);
+        assert!(narrow.arrows.iter().all(|a| a.w == 0));
+        let last = narrow.button(buttons[2], 0);
+        assert!(last.contains(POINT { x: 11, y: 68 }));
+        assert!(!last.contains(POINT { x: 97, y: 39 }));
+        let wide = strip(200, true, &mut buttons);
+        assert_eq!(wide.tabs.h, 26);
+        assert!(wide.button(buttons[2], 0).contains(POINT { x: 97, y: 39 }));
+        assert_eq!(strip(200, true, &mut []).tabs.h, 0);
+    }
+
+    #[test]
+    fn single_line_arrows_reach_last_button_without_trailing_gap() {
+        let mut buttons = [Area::new(0, 0, 40, 26); 3];
+        let narrow = strip(100, false, &mut buttons);
+        assert_eq!(narrow.tabs.h, 26);
+        assert!(narrow.arrows[0].contains(POINT { x: 11, y: 39 }));
+        assert!(narrow.arrows[1].contains(POINT { x: 109, y: 39 }));
+        let last = narrow.button(buttons[2], narrow.tab_range);
+        assert_eq!(last.x + last.w, narrow.arrows[1].x);
+        let exact = strip(126, false, &mut buttons);
+        assert_eq!(exact.tab_range, 0);
+        assert!(exact.arrows.iter().all(|a| a.w == 0));
     }
 }
