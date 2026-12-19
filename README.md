@@ -1,0 +1,68 @@
+# XY QuickJump Rust
+
+Windows x64 文件对话框快速跳转。用 Rust、Win32、Shell COM 和 UI Automation 重写 XiaoYao 快速跳转，不需要 AutoHotkey。核心与图形界面是两个独立进程，使用同目录配置。
+
+## 选择运行方式
+
+| 入口 | 行为 |
+| --- | --- |
+| `xy-quickjump.exe` | 显示托盘，连接或启动同目录核心；提供菜单、跟随面板、搜索和设置。 |
+| `xy-quickjump.exe --settings` | 直接打开设置。图形程序已在运行时，再运行一次也能打开设置。 |
+| `xy-quickjump-core.exe` | 可单文件部署。无托盘、菜单和跟随窗口；保留 `Ctrl+F` 一键跳转、自动跳转、程序和窗口规则、历史记录。 |
+| `xy-quickjump-core.exe --reload` | 通知已运行的核心重读配置。 |
+| `xy-quickjump-core.exe --stop` | 停止独立后台。完整模式请从托盘选择「退出」，同时退出两个进程。 |
+
+**只保留后台**：设置 → 常规与快捷键 → 勾选「只保留核心后台」→ 保存。图形进程退出，核心继续运行；若已启用开机自启，启动项也指向核心。恢复界面时运行 `xy-quickjump.exe`，取消勾选后保存。仅隐藏托盘图标不会关闭图形进程。
+
+## 构建
+
+安装 Rust stable MSVC、Visual Studio C++ 生成工具及 Windows SDK。在本目录运行 PowerShell：
+
+```powershell
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+cargo build --release --locked --bins
+.\target\release\xy-quickjump.exe --settings
+```
+
+只构建核心：`cargo build --release --locked --bin xy-quickjump-core`。运行 `cargo test --locked` 执行单元测试。已缓存依赖时可加 `--offline`。图形程序依赖同目录的核心，完整部署请复制两个 EXE；需要 Everything 或 Double Commander 标签时同时复制 `辅助` 目录。
+
+## 操作
+
+1. 在文件管理器打开目标目录，再打开任意支持的文件对话框。`Ctrl+F` 选取最近活动的文件管理器路径；`Ctrl+G` 弹出菜单；`Ctrl+D` 显示跟随窗口或聚焦已有搜索框。后两个热键仅在图形程序运行时注册。
+2. 菜单支持数字和字母加速键。按住 `Shift` 选择复制路径，按住 `Ctrl` 选择在资源管理器中打开。全局热键默认留空，可另设为在普通窗口中复制或打开。
+3. 面板按当前打开、常用、历史、全部、DO 收藏及自定义分组浏览。输入关键词过滤，回车或双击执行；右键维护常用和默认路径。Everything 不可用时仍可本地过滤。
+4. 在「自动与跳转」分别设置弹出、默认目录与跳转方式。自动跳到文件管理器路径开启时只取活动路径，无可用管理器则不跳；否则可用历史首条或固定默认目录。程序屏蔽同时禁用热键与自动动作，窗口黑名单仅排除自动动作。
+
+## 配置迁移
+
+首次运行在 EXE 目录创建 `个人配置.ini`，默认普通权限、自动跟随开启，自动跳转关闭。请使用可写目录。旧版用户先退出两版，备份并**复制**原 `个人配置.ini` 与 `ICO\历史跳转.ini` 到对应位置。支持带 BOM 的 UTF-16 LE、UTF-8 及本机 ANSI，写回为 UTF-16 LE。不要让两版争用热键。旧配置中的「管理员启动」会影响图形程序的启动权限。
+
+```ini
+[基础配置]
+只保留核心后台=关闭
+一键跳转热键=^f
+自动跳转到默认路径=开启
+默认路径=%A_MyDocuments%
+历史路径设为默认路径=关闭
+历史跳转保留数=5
+
+[常用路径]
+%A_Desktop%
+D:\下载?我的下载
+ahk_exe QQ.exe=D:\接收文件
+
+[窗口列表1]
+选择解压路径 ahk_class #32770 ahk_exe Bandizip.exe
+[窗口列表2]
+ahk_exe IDMan.exe
+```
+
+完整模板见 [assets/default.ini](assets/default.ini)。热键修饰符为 `^` Ctrl、`!` Alt、`+` Shift、`#` Win，可配字母、数字、功能键等；不执行 AHK 脚本表达式。常用路径支持 `?别名`、进程限定、环境变量、常见 `A_` 目录及日期变量。子分类使用 `[常用路径1]` 到 `[常用路径5]`。历史按真实路径去重，默认保留 5 条。`常驻窗口.dat` 保存跟随目标，恢复时校验窗口和进程。后台最近一次错误见 `核心错误.log`。
+
+## 可选集成与限制
+
+- 资源管理器使用 Shell COM。Directory Opus 使用 `dopusrt.exe`、标签信息与 `favorites.ofv`；Total Commander、XYplorer 使用窗口消息和剪贴板；Q-Dir 提取控件中的目录。
+- Double Commander 新增 `cm_ExecuteScript` 按钮，参数为 `辅助\get_tabs.lua` 的完整路径，绑定 `Ctrl+Shift+F12`，在杂项中启用标题栏显示当前目录。
+- Everything 需运行 64 位 SDK 可连接的实例并保留 `辅助\Everything64.dll`；1.5a 可将 `alpha_instance` 设为 `false`。
+- 标准、旧式、目录树和 WPS 自绘对话框采用不同导航策略。特殊窗口可通过规则补充，实际支持取决于应用暴露的控件、目录可访问性及双方权限。跳转异常时检查权限和路径，或切换跳转方式。自定义窗口规则不保证每种私有控件都能操作。
+- `assets/quickjump.ico`、`assets/get_tabs.lua`、`assets/Everything64.dll` 沿用原项目资源。Everything SDK 属于 [voidtools](https://www.voidtools.com/support/everything/sdk/)。WPS 适配使用 Windows UI Automation API，不加载原 AHK UIA 库。迁移范围与验收见 [PLAN.md](PLAN.md)。
