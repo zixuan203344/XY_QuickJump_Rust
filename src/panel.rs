@@ -50,6 +50,7 @@ use windows_sys::{
 pub enum Action {
     Close,
     Execute(String),
+    Fill(String),
     Copy(String),
     Paste(String),
     Open(String),
@@ -700,6 +701,24 @@ impl Ui {
         }
     }
 
+    fn middle_click(&self, p: POINT) {
+        // Resolve the row from the button message, not the last hover or selection.
+        let hit = self.view.borrow().hit(p);
+        let Hit::Row(i) = hit else {
+            return;
+        };
+        if self.data.borrow().deadline.is_some() {
+            self.search(true);
+            return;
+        }
+        self.select(i);
+        self.with_path(if self.global {
+            Action::Paste
+        } else {
+            Action::Fill
+        });
+    }
+
     fn mouse_move(&self, p: POINT) {
         {
             let mut v = self.view.borrow_mut();
@@ -934,6 +953,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => ui.wheel(msg, w, l),
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => ui.click(point(l), msg == WM_LBUTTONDBLCLK),
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => ui.middle_click(point(l)),
         WM_LBUTTONUP => {
             if GetCapture() == hwnd {
                 ReleaseCapture();

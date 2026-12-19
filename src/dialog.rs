@@ -616,6 +616,34 @@ fn navigate(target: Target, controls: &Controls, path: &str, mode: i32) -> Resul
     }
 }
 
+/// Fill the dialog without submitting it or changing the clipboard.
+pub fn fill(hwnd: HWND, path: &str) -> Result<()> {
+    ensure!(!path.is_empty() && !path.contains('\0'), "目标路径无效");
+    let target = Target::new(hwnd).context("目标窗口已关闭")?;
+    if class_name(hwnd, &mut [0; 128]) == "Qt5QWindowIcon" {
+        if let Some(dialog) = automation::wps_dialog(target) {
+            return dialog.fill(path);
+        }
+    }
+    target.activate()?;
+    let controls = Controls::inspect(target);
+    let edit = controls.file;
+    ensure!(
+        !edit.is_null() && target.owns(edit),
+        "未找到可填写的文件名或路径输入框"
+    );
+    ensure!(
+        controls.standard()
+            || target.focused() == Some(edit)
+            || class_name(edit, &mut [0; 128]) == "TDirectoryEdit"
+            || text(edit).and_then(|s| absolute_path(&s)).is_some()
+            || automation::destination_edit(edit),
+        "请先选中目标路径输入框"
+    );
+    target.focus(edit)?;
+    target.write(edit, path)
+}
+
 pub fn jump(hwnd: HWND, path: &str, cfg: &Config) -> Result<()> {
     ensure!(!path.is_empty() && !path.contains('\0'), "目标路径无效");
     let target = Target::new(hwnd).context("目标窗口已关闭")?;

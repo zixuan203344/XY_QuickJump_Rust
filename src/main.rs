@@ -560,6 +560,11 @@ impl App {
                 return Ok(());
             }
             Action::Execute(path) => Command::Choose(path),
+            Action::Fill(path) => {
+                ensure!(t.valid(), "目标窗口已关闭");
+                self.pending_action = None;
+                return dialog::fill(t.hwnd, &path);
+            }
             Action::Copy(path) => Command::Copy(path),
             Action::Open(path) => Command::Open(path),
             Action::Paste(path) => {

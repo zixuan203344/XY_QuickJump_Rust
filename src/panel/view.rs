@@ -120,6 +120,25 @@ impl Area {
     fn inset(self, x: i32, y: i32) -> Self {
         Self::new(self.x + x, self.y + y, self.w - x * 2, self.h - y * 2)
     }
+    fn centered(self, height: i32) -> Self {
+        Self {
+            y: self.y + (self.h - height) / 2,
+            h: height,
+            ..self
+        }
+    }
+
+    fn stacked(self, title: i32, line: i32, gap: i32) -> (Self, Self) {
+        let block = self.centered(title + gap + line);
+        (
+            Self { h: title, ..block },
+            Self {
+                y: block.y + title + gap,
+                h: line,
+                ..block
+            },
+        )
+    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -397,6 +416,7 @@ pub(super) struct View {
     body: Font,
     bold: Font,
     line: i32,
+    bold_line: i32,
     layout: Layout,
     tabs: Vec<Area>,
     wrap_tabs: bool,
@@ -417,7 +437,11 @@ impl View {
         let body = Font::new(&style, FW_NORMAL);
         let bold = Font::new(&style, FW_BOLD);
         let mut metrics = TEXTMETRICW::default();
+        let bold_line;
         unsafe {
+            SelectObject(canvas.dc, bold.0);
+            GetTextMetricsW(canvas.dc, &mut metrics);
+            bold_line = metrics.tmHeight.max(1);
             SelectObject(canvas.dc, body.0);
             GetTextMetricsW(canvas.dc, &mut metrics);
         }
@@ -428,6 +452,7 @@ impl View {
             body,
             bold,
             line: metrics.tmHeight.max(1),
+            bold_line,
             layout: Layout::default(),
             tabs: Vec::new(),
             wrap_tabs: false,
@@ -570,7 +595,12 @@ impl View {
         l.foot = Area::new(0, h - foot, w, foot);
         l.list = Area::new(pad, y, (w - pad * 2).max(1), (h - foot - y).max(1));
         l.row = if s.modern {
-            self.line * (1 + s.names as i32) + px((6 + (s.line - 20) / 2).clamp(3, 16))
+            let content = if s.names {
+                self.line + self.bold_line + px(1)
+            } else {
+                self.line
+            };
+            content.max(px(12)) + px((6 + (s.line - 20) / 2).clamp(3, 16))
         } else {
             px(s.line).max(self.line + 2)
         };
@@ -705,7 +735,7 @@ impl View {
         }
         if l.list.contains(p) {
             let i = self.top + (p.y - l.list.y) / l.row;
-            if i < self.count {
+            if i < self.count && i < self.top + l.page {
                 return Hit::Row(i as usize);
             }
         }
@@ -854,7 +884,7 @@ impl View {
             };
             c.label(l.list, text, s.subtle, DT_CENTER);
         }
-        for i in self.top..self.count.min(self.top + l.page + 1) {
+        for i in self.top..self.count.min(self.top + l.page) {
             let Some(entry) = data.get(i as usize) else {
                 continue;
             };
@@ -876,11 +906,11 @@ impl View {
             };
             if s.modern {
                 let x = r.x + px(10);
-                let y = r.y + r.h / 2;
-                c.fill(Area::new(x, y - px(6), px(7), px(4)), ink, px(1));
-                c.fill(Area::new(x, y - px(4), px(15), px(10)), ink, px(2));
+                let y = r.centered(px(12)).y;
+                c.fill(Area::new(x, y, px(7), px(4)), ink, px(1));
+                c.fill(Area::new(x, y + px(2), px(15), px(12) - px(2)), ink, px(2));
                 c.fill(
-                    Area::new(x + px(2), y - px(2), px(11), px(6)),
+                    Area::new(x + px(2), y + px(4), px(11), px(6)),
                     if selected { s.selection } else { s.surface },
                     px(1),
                 );
@@ -891,27 +921,30 @@ impl View {
                 };
                 let name = title(entry);
                 if s.names && name != entry.path {
+                    let (heading, path) = a.stacked(self.bold_line, self.line, px(1));
                     unsafe {
                         SelectObject(c.dc, self.bold.0);
                     }
-                    c.label(Area { h: r.h / 2, ..a }, name, ink, DT_END_ELLIPSIS);
+                    c.label(heading, name, ink, DT_END_ELLIPSIS);
                     unsafe {
                         SelectObject(c.dc, self.body.0);
                     }
                     c.label(
-                        Area {
-                            y: r.y + r.h / 2,
-                            h: r.h - r.h / 2,
-                            ..a
-                        },
+                        path,
                         &entry.path,
                         s.subtle,
                         DT_PATH_ELLIPSIS | DT_END_ELLIPSIS,
                     );
                 } else {
-                    c.label(a, &entry.path, ink, DT_PATH_ELLIPSIS | DT_END_ELLIPSIS);
+                    c.label(
+                        a.centered(self.line),
+                        &entry.path,
+                        ink,
+                        DT_PATH_ELLIPSIS | DT_END_ELLIPSIS,
+                    );
                 }
             } else {
+                let r = r.centered(self.line);
                 let x = r.x - self.left + px(5);
                 if s.names {
                     c.label(
@@ -991,11 +1024,11 @@ impl View {
                 status
             } else if global && data.cfg.get("全局性菜单项功能", "复制到剪切板") == "直接打开"
             {
-                "↑↓ 选择   回车打开   Esc 关闭"
+                "回车打开   中键填入   Esc 关闭"
             } else if global {
-                "↑↓ 选择   回车复制   Esc 关闭"
+                "回车复制   中键填入   Esc 关闭"
             } else {
-                "↑↓ 选择   回车跳转   Esc 关闭   右键更多"
+                "回车跳转   中键填入   右键更多   Esc 关闭"
             };
             c.label(l.foot.inset(px(10), 0), hint, s.subtle, DT_END_ELLIPSIS);
         }
@@ -1024,6 +1057,20 @@ mod tests {
         };
         layout.arrange_tabs(buttons, 3, 21, wrap);
         layout
+    }
+
+    #[test]
+    fn two_line_items_center_the_whole_block_with_different_font_heights() {
+        for height in [43, 44, 60] {
+            let row = Area::new(5, 110, 260, height);
+            let (name, path) = row.stacked(21, 18, 1);
+            let above = name.y - row.y;
+            let below = row.y + row.h - path.y - path.h;
+            assert!((above - below).abs() <= 1);
+            assert_eq!(path.y - name.y - name.h, 1);
+            let icon = row.centered(12);
+            assert!((icon.y * 2 + icon.h - (name.y + path.y + path.h)).abs() <= 1);
+        }
     }
 
     #[test]

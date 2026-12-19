@@ -238,7 +238,7 @@ impl Desktop {
                 hIcon: icons.small.0,
                 ..zeroed()
             };
-            let tip = wide("XY 快速跳转 · Rust");
+            let tip = wide(concat!("快速跳转 ", env!("CARGO_PKG_VERSION")));
             icon.szTip[..tip.len()].copy_from_slice(&tip);
             let taskbar = taskbar_message();
             ensure!(SetTimer(hwnd, 1, 50, None) != 0, "无法创建窗口监视定时器");
