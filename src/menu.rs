@@ -361,7 +361,7 @@ pub fn paths(owner: HWND, cfg: &Config, target: &Target, global: bool, groups: &
         p.x = at("弹出位置X坐标", rect.left, p.x);
         p.y = at("弹出位置Y坐标", rect.top, p.y);
     }
-    if let Some(color) = crate::colorref(cfg.get("菜单背景颜色", "")) {
+    if let Some(color) = crate::palette::menu_color(cfg) {
         unsafe {
             m.background = windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(color);
             let info = MENUINFO {

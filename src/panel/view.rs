@@ -1,23 +1,6 @@
 use super::*;
-use crate::palette::{self, mix, PALETTES};
+use crate::palette::{self, mix};
 use model::title;
-use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-
-fn system_dark() -> bool {
-    let mut light = 1u32;
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("AppsUseLightTheme"),
-            RRF_RT_REG_DWORD,
-            null_mut(),
-            (&mut light as *mut u32).cast(),
-            &mut 4,
-        ) == 0
-            && light == 0
-    }
-}
 
 fn color(text: &str, fallback: u32) -> u32 {
     crate::colorref(text).unwrap_or(fallback)
@@ -47,30 +30,15 @@ pub(super) struct Style {
 
 impl Style {
     pub fn read(cfg: &Config, dpi: u32) -> Self {
-        let dark = match cfg.get("深浅主题切换", "跟随系统") {
-            "深色" => true,
-            "浅色" => false,
-            _ => system_dark(),
-        };
+        let dark = palette::dark(cfg.get("深浅主题切换", "跟随系统"));
         let modern = cfg.get("界面风格", "现代") != "经典";
-        let index = palette::index(cfg.get(palette::KEY, palette::DEFAULT));
-        let scheme = &PALETTES[index];
-        let tones = if dark { scheme.dark } else { scheme.light };
-        // Preserve the system colors of the original classic style for old INIs.
-        let default_bg = if !modern && index == 0 {
-            if dark {
-                0x202020
-            } else {
-                unsafe { GetSysColor(COLOR_WINDOW) }
-            }
-        } else {
-            tones.background
-        };
-        let bg = color(cfg.get("窗口背景颜色", ""), default_bg);
+        let scheme = palette::selected(cfg);
+        let tones = scheme.colors(dark, modern);
+        let bg = color(cfg.get("窗口背景颜色", ""), tones.background);
         let fg = color(cfg.get("窗口字体颜色", ""), tones.text);
         let accent = if modern {
             color(cfg.get("现代UI强调色", ""), tones.accent)
-        } else if index == 0 {
+        } else if scheme.name == palette::DEFAULT {
             unsafe { GetSysColor(COLOR_HIGHLIGHT) }
         } else {
             tones.accent
@@ -102,8 +70,8 @@ impl Style {
             } else {
                 accent
             },
-            face: cfg.get("窗口字体名称", "Microsoft YaHei UI").to_owned(),
-            points: cfg.num("窗口字体大小", 9).clamp(6, 36),
+            face: cfg.get("窗口字体名称", scheme.font).to_owned(),
+            points: cfg.num("窗口字体大小", scheme.points).clamp(6, 36),
             line: cfg.num("窗口文本行距", 20).clamp(1, 200),
             names: cfg.on("文件夹名显示在前", false),
             max_name: cfg.num("名称列最大宽度", 200).clamp(1, 4096),
@@ -997,7 +965,7 @@ impl View {
             );
         }
         if preview {
-            if let Some(bg) = crate::colorref(data.cfg.get("菜单背景颜色", "")) {
+            if let Some(bg) = palette::menu_color(&data.cfg) {
                 let row = Area::new(
                     l.list.x,
                     l.list.y + l.list.h - self.line - px(10),

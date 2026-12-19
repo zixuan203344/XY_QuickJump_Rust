@@ -45,16 +45,65 @@ impl Drop for Controls {
     }
 }
 
+pub(super) const THEMED_FIELDS: [&str; 6] = [
+    "菜单背景颜色",
+    "现代UI强调色",
+    "窗口背景颜色",
+    "窗口字体颜色",
+    "窗口字体名称",
+    "窗口字体大小",
+];
+
 #[derive(Default)]
 pub(super) struct Widgets {
     custom: [u32; 16],
     fonts: OnceCell<Vec<String>>,
     opacity: [std::ops::Range<usize>; 2],
+    preset: [String; 6],
     wheel_target: HWND,
     remainder: i32,
 }
 
+impl Widgets {
+    pub(super) fn inherited(&self, key: &str, value: &str) -> bool {
+        THEMED_FIELDS
+            .iter()
+            .position(|k| *k == key)
+            .is_some_and(|i| self.preset[i] == value)
+    }
+}
+
 impl Form {
+    // A deliberate palette selection replaces overrides. On a brightness or
+    // style change only update fields that still follow the previous preset.
+    pub(super) unsafe fn fill_palette(&mut self, change: Option<&str>) {
+        let name = window_text(self.input(palette::KEY));
+        let theme = &PALETTES[palette::index(&name)];
+        let dark = palette::dark(&window_text(self.input("深浅主题切换")));
+        let colors = theme.colors(dark, window_text(self.input("界面风格")) != "经典");
+        let hex = |c: u32| format!("{:06X}", c.swap_bytes() >> 8);
+        let values = [
+            hex(theme.menu()),
+            hex(colors.accent),
+            hex(colors.background),
+            hex(colors.text),
+            theme.font.to_owned(),
+            theme.points.to_string(),
+        ];
+        for (i, key) in THEMED_FIELDS.iter().enumerate() {
+            let edit = self.input(key);
+            let old = window_text(edit);
+            if old != values[i]
+                && (old.is_empty()
+                    || change == Some(palette::KEY)
+                    || (change.is_some() && old == self.widgets.preset[i]))
+            {
+                SetWindowTextW(edit, wide(&values[i]).as_ptr());
+            }
+        }
+        self.widgets.preset = values;
+    }
+
     pub(super) unsafe fn footer_tips(&self) -> Result<()> {
         use windows_sys::Win32::UI::Controls::{
             TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH,

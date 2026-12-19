@@ -288,43 +288,111 @@ impl App {
         use Command::*;
         let target = || target.ok_or_else(|| anyhow::anyhow!("没有可用的目标窗口"));
         match cmd {
-            Choose(path) if !global=>jump(target()?,&path,&self.cfg)?,
-            Choose(path)=>{let cmd=if self.cfg.get("全局性菜单项功能","")=="直接打开"{Open(path)}else{Copy(path)};return self.handle(cmd,None,true);}
-            Copy(path)=>{desktop::copy(self.desk.hwnd,&path)?;self.desk.notify(&format!("已复制：{path}"));}
-            Open(path)=>desktop::open(Path::new(&directory(&path,&self.cfg)?))?,
-            Add(path)=>{let t=target()?;self.store(|c|c.add_common(&path,&t.exe))?;self.refresh();}
-            Style=>{self.store(|c|c.set("界面风格",if c.get("界面风格","现代")=="现代"{"经典"}else{"现代"}))?;self.refresh();}
-            Settings=>{
-                control(PAUSE,1);
-                let saved=settings::show(&self.cfg);
-                control(PAUSE,self.paused as usize);
-                if saved?{self.reload()?;}
+            Choose(path) if !global => jump(target()?, &path, &self.cfg)?,
+            Choose(path) => {
+                let cmd = if self.cfg.get("全局性菜单项功能", "") == "直接打开" {
+                    Open(path)
+                } else {
+                    Copy(path)
+                };
+                return self.handle(cmd, None, true);
             }
-            About=>desktop::alert(&format!("XY 快速跳转 Rust {}\n文件对话框：菜单 / 一键跳转 / 跟随窗口\n手动弹出 {} 次 · 自动菜单 {} 次 · 自动跟随 {} 次",env!("CARGO_PKG_VERSION"),self.cfg.num("手动弹出计数",0),self.cfg.num("自动弹出菜单计数",0),self.cfg.num("自动弹出常驻窗口次数",0))),
-            Home=>desktop::open(home())?,Reload=>self.reload()?,
-            Suspend=>{self.paused=!self.paused;control(PAUSE,self.paused as usize);if self.paused{self.panels.clear();}else{self.restore()?;}}
-            Quit=>{control(WM_CLOSE,0);self.quit=true;},
-            Toggle(key)=>self.store(|c|c.set(key,if c.on(key,false){"关闭"}else{"开启"}))?,
-            ShowDefault=>desktop::alert(default_path(&self.cfg).as_deref().unwrap_or("未设置默认路径")),
-            Info=>desktop::alert(&target()?.rule()),
-            Block=>{
-                let t=target()?;ensure!(!t.exe.is_empty(),"读取程序名失败");
-                self.store(|c|{if !c.blocked(&t.exe){let list=c.get("屏蔽xiaoyao程序列表","");let value=if list.is_empty(){t.exe.clone()}else{format!("{list},{}",t.exe)};c.set("屏蔽xiaoyao程序列表",&value);}})?;
-                self.panels.retain(|p|!p.target.exe.eq_ignore_ascii_case(&t.exe));self.remember()?;control(RELOAD,0);
+            Copy(path) => {
+                desktop::copy(self.desk.hwnd, &path)?;
+                self.desk.notify(&format!("已复制：{path}"));
             }
-            Include|Exclude|Unlist=>{
-                let t=target()?;
-                self.store(|c|{
-                    for name in ["窗口列表1","窗口列表2"]{
-                        let mut lines:Vec<_>=c.lines(name).map(String::from).collect();
-                        if (matches!(cmd,Include)&&name=="窗口列表1")||(matches!(cmd,Exclude)&&name=="窗口列表2"){
-                            if !lines.iter().any(|s|t.matches(s)){lines.push(t.rule());}
-                        }else if (name=="窗口列表1"&&matches!(cmd,Unlist))||(name=="窗口列表2"&&matches!(cmd,Include)){lines.retain(|s|!t.matches(s));}
-                        c.set_lines(name,&lines);
+            Open(path) => desktop::open(Path::new(&directory(&path, &self.cfg)?))?,
+            Add(path) => {
+                let t = target()?;
+                self.store(|c| c.add_common(&path, &t.exe))?;
+                self.refresh();
+            }
+            Style => {
+                self.store(|c| {
+                    c.set(
+                        "界面风格",
+                        if c.get("界面风格", "现代") == "现代" {
+                            "经典"
+                        } else {
+                            "现代"
+                        },
+                    )
+                })?;
+                self.refresh();
+            }
+            Settings | About => {
+                control(PAUSE, 1);
+                let saved = settings::show(&self.cfg, matches!(cmd, About));
+                control(PAUSE, self.paused as usize);
+                if saved? {
+                    self.reload()?;
+                }
+            }
+            Home => desktop::open(home())?,
+            Reload => self.reload()?,
+            Suspend => {
+                self.paused = !self.paused;
+                control(PAUSE, self.paused as usize);
+                if self.paused {
+                    self.panels.clear();
+                } else {
+                    self.restore()?;
+                }
+            }
+            Quit => {
+                control(WM_CLOSE, 0);
+                self.quit = true;
+            }
+            Toggle(key) => {
+                self.store(|c| c.set(key, if c.on(key, false) { "关闭" } else { "开启" }))?
+            }
+            ShowDefault => desktop::alert(
+                default_path(&self.cfg)
+                    .as_deref()
+                    .unwrap_or("未设置默认路径"),
+            ),
+            Info => desktop::alert(&target()?.rule()),
+            Block => {
+                let t = target()?;
+                ensure!(!t.exe.is_empty(), "读取程序名失败");
+                self.store(|c| {
+                    if !c.blocked(&t.exe) {
+                        let list = c.get("屏蔽xiaoyao程序列表", "");
+                        let value = if list.is_empty() {
+                            t.exe.clone()
+                        } else {
+                            format!("{list},{}", t.exe)
+                        };
+                        c.set("屏蔽xiaoyao程序列表", &value);
                     }
-                })?;control(RELOAD,0);
+                })?;
+                self.panels
+                    .retain(|p| !p.target.exe.eq_ignore_ascii_case(&t.exe));
+                self.remember()?;
+                control(RELOAD, 0);
             }
-            Close=>{}
+            Include | Exclude | Unlist => {
+                let t = target()?;
+                self.store(|c| {
+                    for name in ["窗口列表1", "窗口列表2"] {
+                        let mut lines: Vec<_> = c.lines(name).map(String::from).collect();
+                        if (matches!(cmd, Include) && name == "窗口列表1")
+                            || (matches!(cmd, Exclude) && name == "窗口列表2")
+                        {
+                            if !lines.iter().any(|s| t.matches(s)) {
+                                lines.push(t.rule());
+                            }
+                        } else if (name == "窗口列表1" && matches!(cmd, Unlist))
+                            || (name == "窗口列表2" && matches!(cmd, Include))
+                        {
+                            lines.retain(|s| !t.matches(s));
+                        }
+                        c.set_lines(name, &lines);
+                    }
+                })?;
+                control(RELOAD, 0);
+            }
+            Close => {}
         }
         Ok(())
     }

@@ -1,0 +1,28 @@
+#include <quickjump-version.h>
+
+1 VERSIONINFO
+FILEVERSION QJ_VERSION_PARTS
+PRODUCTVERSION QJ_VERSION_PARTS
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0
+FILEOS 0x40004L
+FILETYPE 1
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName", QJ_AUTHOR
+            VALUE "FileDescription", QJ_DESCRIPTION
+            VALUE "FileVersion", QJ_VERSION
+            VALUE "OriginalFilename", QJ_FILENAME
+            VALUE "ProductName", "XY QuickJump Rust"
+            VALUE "ProductVersion", QJ_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

@@ -1,5 +1,14 @@
 //! Matching light and dark colors for the jump panel and the settings accents.
 
+use crate::config::Config;
+use windows_sys::{
+    core::w,
+    Win32::{
+        Graphics::Gdi::{GetSysColor, COLOR_MENU, COLOR_MENUTEXT, COLOR_WINDOW},
+        System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+    },
+};
+
 pub const KEY: &str = "配色主题";
 pub const DEFAULT: &str = "默认";
 
@@ -28,6 +37,8 @@ const fn colors(background: u32, surface: u32, text: u32, accent: u32) -> Colors
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub name: &'static str,
+    pub font: &'static str,
+    pub points: i32,
     pub light: Colors,
     pub dark: Colors,
 }
@@ -35,36 +46,50 @@ pub struct Palette {
 pub const PALETTES: [Palette; 7] = [
     Palette {
         name: DEFAULT,
+        font: "Microsoft YaHei UI",
+        points: 9,
         light: colors(0xf7f8fa, 0xffffff, 0x1f2329, 0x2864dc),
         dark: colors(0x1e2128, 0x262b34, 0xe7eaf0, 0x78acff),
     },
     Palette {
         name: "晴海",
+        font: "Segoe UI",
+        points: 10,
         light: colors(0xddeffc, 0xf6fbff, 0x102e4d, 0x075799),
         dark: colors(0x0b1d33, 0x122e49, 0xe1f1ff, 0x73d5ff),
     },
     Palette {
         name: "松石",
+        font: "Microsoft YaHei UI",
+        points: 10,
         light: colors(0xd9f1ed, 0xf4fdfa, 0x153934, 0x006459),
         dark: colors(0x0d2626, 0x153633, 0xe2faf4, 0x62e4c7),
     },
     Palette {
         name: "紫藤",
+        font: "Microsoft JhengHei UI",
+        points: 10,
         light: colors(0xebe5fa, 0xfcf9ff, 0x342846, 0x6633a5),
         dark: colors(0x201a32, 0x2f2647, 0xf1e9ff, 0xd2b5ff),
     },
     Palette {
         name: "琥珀",
+        font: "微软雅黑",
+        points: 10,
         light: colors(0xfaebd2, 0xfffbf1, 0x462f1b, 0x934209),
         dark: colors(0x291f19, 0x392a1f, 0xffefd9, 0xffc36c),
     },
     Palette {
         name: "蔷薇",
+        font: "Microsoft YaHei UI",
+        points: 11,
         light: colors(0xfbe3eb, 0xfff8fa, 0x492532, 0xa32650),
         dark: colors(0x301c26, 0x422535, 0xffe9ef, 0xffabc4),
     },
     Palette {
         name: "青苔",
+        font: "等线",
+        points: 11,
         light: colors(0xe8efd7, 0xfbfcf2, 0x29351b, 0x46621b),
         dark: colors(0x1b261a, 0x2a3623, 0xf0f7da, 0xb9e57d),
     },
@@ -72,6 +97,68 @@ pub const PALETTES: [Palette; 7] = [
 
 pub fn index(name: &str) -> usize {
     PALETTES.iter().position(|p| p.name == name).unwrap_or(0)
+}
+
+fn system_dark() -> bool {
+    let mut light = 1u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut light as *mut u32).cast(),
+            &mut 4,
+        ) == 0
+            && light == 0
+    }
+}
+
+pub fn dark(mode: &str) -> bool {
+    match mode {
+        "深色" => true,
+        "浅色" => false,
+        _ => system_dark(),
+    }
+}
+
+pub fn selected(cfg: &Config) -> &'static Palette {
+    &PALETTES[index(cfg.get(KEY, DEFAULT))]
+}
+
+impl Palette {
+    pub fn colors(&self, dark: bool, modern: bool) -> Colors {
+        let mut colors = if dark { self.dark } else { self.light };
+        if !modern && self.name == DEFAULT {
+            colors.background = if dark {
+                0x202020
+            } else {
+                unsafe { GetSysColor(COLOR_WINDOW) }
+            };
+        }
+        colors
+    }
+
+    pub fn menu(&self) -> u32 {
+        if self.name == DEFAULT {
+            return unsafe { GetSysColor(COLOR_MENU) };
+        }
+        // Windows owns native menu text; use the matching surface for its ink.
+        let ink = unsafe { GetSysColor(COLOR_MENUTEXT) };
+        if (ink & 255) + ((ink >> 8) & 255) + ((ink >> 16) & 255) > 382 {
+            self.dark.surface
+        } else {
+            self.light.surface
+        }
+    }
+}
+
+pub fn menu_color(cfg: &Config) -> Option<u32> {
+    crate::colorref(cfg.get("菜单背景颜色", "")).or_else(|| {
+        let theme = selected(cfg);
+        (theme.name != DEFAULT).then(|| theme.menu())
+    })
 }
 
 pub fn mix(base: u32, tint: u32, parts: u32) -> u32 {

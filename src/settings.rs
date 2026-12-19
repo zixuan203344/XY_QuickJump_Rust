@@ -197,7 +197,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     1
 }
 
-pub fn show(cfg: &Config) -> Result<bool> {
+pub fn show(cfg: &Config, about: bool) -> Result<bool> {
     unsafe {
         let _controls = widgets::Controls::load()?;
         let template = Template {
@@ -219,7 +219,7 @@ pub fn show(cfg: &Config) -> Result<bool> {
             font: null_mut(),
             heading_font: null_mut(),
             scale: 96,
-            page: Page::General,
+            page: if about { Page::About } else { Page::General },
             group: 0,
             fields: Vec::new(),
             children: Vec::new(),
@@ -236,7 +236,8 @@ pub fn show(cfg: &Config) -> Result<bool> {
         ui.render(cfg)?;
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
-        SetFocus(GetDlgItem(hwnd, NAV));
+        let tab = PAGES.iter().position(|(page, _)| *page == ui.page).unwrap();
+        SetFocus(GetDlgItem(hwnd, NAV + tab as i32));
         ui.run(cfg)
     }
 }
@@ -739,7 +740,7 @@ impl Form {
     // switch spellings, section comments and unknown options must survive editing.
     unsafe fn collect(&self, draft: &mut Config) -> bool {
         for field in &self.fields {
-            if let Err(e) = field.apply(draft) {
+            if let Err(e) = field.apply(draft, &self.widgets) {
                 self.sync_tabs();
                 self.error(&e.to_string());
                 SetFocus(field.hwnd);
@@ -792,9 +793,18 @@ impl Form {
             }
             if msg.hwnd == self.hwnd {
                 if msg.message == PREVIEW_CHANGED {
+                    let changed = self
+                        .fields
+                        .iter()
+                        .position(|f| f.hwnd == msg.lParam as HWND);
+                    let key = changed.map_or("", |i| self.fields[i].key);
+                    if self.page == Page::Appearance
+                        && self.preview.is_some()
+                        && matches!(key, palette::KEY | "深浅主题切换" | "界面风格" | "")
+                    {
+                        self.fill_palette(Some(key));
+                    }
                     if let Some(preview) = &self.preview {
-                        let field = self.fields.iter().find(|f| f.hwnd == msg.lParam as HWND);
-                        let key = field.map_or("", |f| f.key);
                         if key == "界面风格" {
                             self.sync_opacity();
                         }
@@ -810,8 +820,13 @@ impl Form {
                         let old = preview_inset(self.hwnd);
                         preview.update(key, |cfg| {
                             // Incomplete values during typing keep the last valid preview.
-                            if let Some(field) = field {
-                                let _ = field.apply(cfg);
+                            if key == palette::KEY {
+                                for name in widgets::THEMED_FIELDS {
+                                    cfg.set(name, "");
+                                }
+                            }
+                            if let Some(i) = changed {
+                                let _ = self.fields[i].apply(cfg, &self.widgets);
                             }
                         });
                         if old != preview_inset(self.hwnd) {
@@ -996,7 +1011,7 @@ fn header(line: &str) -> Option<&str> {
 }
 
 impl Field {
-    unsafe fn apply(&self, cfg: &mut Config) -> Result<()> {
+    unsafe fn apply(&self, cfg: &mut Config, widgets: &widgets::Widgets) -> Result<()> {
         let key = self.key;
         match self.kind {
             Kind::Check { default, numeric } => {
@@ -1016,6 +1031,12 @@ impl Field {
                     }
                 } else {
                     text.trim()
+                };
+                // Keep inherited colors dynamic when Windows switches light/dark.
+                let value = if widgets.inherited(key, value) {
+                    ""
+                } else {
+                    value
                 };
                 if value == cfg.get(key, default) {
                     return Ok(());
