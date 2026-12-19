@@ -32,6 +32,21 @@ use windows_sys::Win32::{
 };
 
 type Groups = Vec<(String, Vec<Entry>)>;
+
+fn colorref(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = text
+        .strip_prefix('#')
+        .or_else(|| text.strip_prefix("0x"))
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16)
+        .ok()
+        .map(|rgb| rgb.swap_bytes() >> 8)
+}
 fn catalog(cfg: &Config, exe: &str, opened: Vec<String>) -> Groups {
     let show = cfg.on("失效路径显示设置", true);
     let filter = |e: &Entry| show || Path::new(&e.path).exists();

@@ -1,0 +1,264 @@
+use super::*;
+use std::{cell::OnceCell, collections::BTreeSet};
+use windows_sys::Win32::{
+    Foundation::{FreeLibrary, HMODULE},
+    System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+    UI::Controls::{
+        Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW},
+        InitCommonControlsEx, ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, UDM_GETBUDDY, UDM_SETBUDDY,
+        UDM_SETPOS32, UDM_SETRANGE32, UDS_ALIGNRIGHT, UDS_ARROWKEYS, UDS_NOTHOUSANDS,
+        UDS_SETBUDDYINT,
+    },
+};
+
+pub(super) const COLOR: i32 = 70;
+pub(super) const PICK: i32 = 74;
+pub(super) const FONT: i32 = 78;
+const SPIN: i32 = 79;
+
+// RICHEDIT50W hides unused scrollbars by default. The class must stay loaded
+// until all the child controls in this settings window have been destroyed.
+pub(super) struct Controls(HMODULE);
+impl Controls {
+    pub unsafe fn load() -> Result<Self> {
+        ensure!(
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_UPDOWN_CLASS,
+            }) != 0,
+            "无法初始化微调控件"
+        );
+        let lib = LoadLibraryExW(w!("Msftedit.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        ensure!(
+            !lib.is_null(),
+            "无法加载 Windows 富文本控件：{}",
+            io::Error::last_os_error()
+        );
+        Ok(Self(lib))
+    }
+}
+impl Drop for Controls {
+    fn drop(&mut self) {
+        unsafe {
+            FreeLibrary(self.0);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Widgets {
+    custom: [u32; 16],
+    fonts: OnceCell<Vec<String>>,
+    wheel_target: HWND,
+    remainder: i32,
+}
+
+impl Form {
+    pub(super) unsafe fn color_field(
+        &mut self,
+        cfg: &Config,
+        key: &'static str,
+        label: &str,
+        index: i32,
+        [x, y, width]: [i32; 3],
+    ) -> Result<()> {
+        self.caption(label, x, y, 112)?;
+        self.edit(
+            key,
+            cfg.get(key, ""),
+            Kind::Value("", Rule::Color),
+            [x + 112, y, width - 174, 26],
+        )?;
+        let edit = self.input(key);
+        SetWindowLongPtrW(edit, GWLP_ID, (COLOR + index) as isize);
+        self.button("选色", PICK + index, [x + width - 56, y, 56, 26])?;
+        Ok(())
+    }
+
+    pub(super) unsafe fn pick_color(&mut self, id: i32) {
+        let edit = GetDlgItem(self.hwnd, COLOR + id - PICK);
+        let mut picker = CHOOSECOLORW {
+            lStructSize: size_of::<CHOOSECOLORW>() as u32,
+            hwndOwner: self.hwnd,
+            rgbResult: crate::colorref(&window_text(edit)).unwrap_or(0xffffff),
+            lpCustColors: self.widgets.custom.as_mut_ptr(),
+            Flags: CC_RGBINIT | CC_FULLOPEN,
+            ..Default::default()
+        };
+        if ChooseColorW(&mut picker) != 0 {
+            let rgb = picker.rgbResult.swap_bytes() >> 8;
+            SetWindowTextW(edit, wide(&format!("{rgb:06X}")).as_ptr());
+        }
+    }
+
+    pub(super) unsafe fn font_field(
+        &mut self,
+        cfg: &Config,
+        [x, y, width]: [i32; 3],
+    ) -> Result<()> {
+        let key = "窗口字体名称";
+        self.caption("字体名称", x, y, 112)?;
+        let hwnd = self.control(
+            w!("COMBOBOX"),
+            "",
+            WS_TABSTOP | WS_VSCROLL | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32,
+            FONT,
+            [x + 112, y, width - 112, 246],
+        )?;
+        let names = self.widgets.fonts.get_or_init(|| font_names(self.hwnd));
+        SendMessageW(hwnd, WM_SETREDRAW, 0, 0);
+        for name in names {
+            SendMessageW(hwnd, CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+        }
+        SendMessageW(hwnd, CB_SETDROPPEDWIDTH, self.px(285) as usize, 0);
+        SendMessageW(hwnd, CB_LIMITTEXT, 31, 0);
+        SetWindowTextW(hwnd, wide(cfg.get(key, "")).as_ptr());
+        SendMessageW(hwnd, WM_SETREDRAW, 1, 0);
+        self.fields.push(Field {
+            hwnd,
+            key,
+            kind: Kind::Value("", Rule::Text),
+        });
+        Ok(())
+    }
+
+    pub(super) unsafe fn spin(
+        &mut self,
+        edit: HWND,
+        low: i32,
+        high: i32,
+        value: &str,
+    ) -> Result<()> {
+        let spinner = self.control(
+            w!("msctls_updown32"),
+            "",
+            (UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS | UDS_SETBUDDYINT) as u32,
+            SPIN,
+            [0, 0, 18, 26],
+        )?;
+        SendMessageW(spinner, UDM_SETRANGE32, low as usize, high as isize);
+        SendMessageW(spinner, UDM_SETBUDDY, edit as usize, 0);
+        // Preserve hand-written expressions and legacy settings until edited.
+        if let Ok(n) = value.parse::<i32>() {
+            if (low..=high).contains(&n) {
+                SendMessageW(spinner, UDM_SETPOS32, 0, n as isize);
+            }
+        }
+        SetWindowTextW(edit, wide(value).as_ptr());
+        Ok(())
+    }
+
+    pub(super) unsafe fn spin_wheel(&mut self, msg: &MSG) -> bool {
+        let p = POINT {
+            x: msg.lParam as i16 as i32,
+            y: (msg.lParam >> 16) as i16 as i32,
+        };
+        let hovered = WindowFromPoint(p);
+        if GetParent(hovered) != self.hwnd {
+            return false;
+        }
+        let edit = if GetDlgCtrlID(hovered) == SPIN {
+            SendMessageW(hovered, UDM_GETBUDDY, 0, 0) as HWND
+        } else {
+            hovered
+        };
+        let Some(Field {
+            kind: Kind::Value(default, Rule::Number(low, high)),
+            ..
+        }) = self.fields.iter().find(|f| f.hwnd == edit)
+        else {
+            return false;
+        };
+        if self.widgets.wheel_target != edit {
+            self.widgets.wheel_target = edit;
+            self.widgets.remainder = 0;
+        }
+        self.widgets.remainder += (msg.wParam >> 16) as i16 as i32;
+        let steps = self.widgets.remainder / WHEEL_DELTA as i32;
+        self.widgets.remainder %= WHEEL_DELTA as i32;
+        if steps != 0 {
+            let old = window_text(edit);
+            let n = old
+                .trim()
+                .parse()
+                .or_else(|_| default.parse())
+                .unwrap_or(*low);
+            let next = adjust(n, *low, *high, steps, msg.wParam & 8 != 0);
+            if n != next || old.is_empty() {
+                SetWindowTextW(edit, wide(&next.to_string()).as_ptr());
+                SendMessageW(edit, EM_SETSEL, 0, -1);
+            }
+        }
+        true
+    }
+}
+
+fn adjust(n: i32, min: i32, max: i32, steps: i32, ctrl: bool) -> i32 {
+    n.saturating_add(steps * if ctrl { 5 } else { 1 })
+        .clamp(min, max)
+}
+
+unsafe fn font_names(hwnd: HWND) -> Vec<String> {
+    unsafe extern "system" fn family(
+        font: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        data: LPARAM,
+    ) -> i32 {
+        let face = &(*font).lfFaceName;
+        let len = face.iter().position(|n| *n == 0).unwrap_or(face.len());
+        if len > 0 && face[0] != b'@' as u16 {
+            let names = &mut *(data as *mut BTreeSet<String>);
+            names.insert(String::from_utf16_lossy(&face[..len]));
+        }
+        1
+    }
+    let dc = GetDC(hwnd);
+    let desc = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    let mut names = BTreeSet::<String>::new();
+    EnumFontFamiliesExW(dc, &desc, Some(family), &mut names as *mut _ as isize, 0);
+    ReleaseDC(hwnd, dc);
+    names.into_iter().collect()
+}
+
+pub(super) unsafe fn complete_font(combo: HWND) {
+    if GetKeyState(VK_BACK as i32) < 0 || GetKeyState(VK_DELETE as i32) < 0 {
+        return;
+    }
+    let prefix = window_text(combo);
+    let len = prefix.encode_utf16().count() as isize;
+    if len == 0 || SendMessageW(combo, CB_GETEDITSEL, 0, 0) != len | (len << 16) {
+        return;
+    }
+    let i = SendMessageW(
+        combo,
+        CB_FINDSTRING,
+        usize::MAX,
+        wide(&prefix).as_ptr() as isize,
+    );
+    if i < 0 {
+        return;
+    }
+    let mut name = [0u16; 32]; // EnumFontFamiliesExW yields at most LF_FACESIZE units.
+    let end = SendMessageW(combo, CB_GETLBTEXT, i as usize, name.as_mut_ptr() as isize);
+    if end > len {
+        SetWindowTextW(combo, name.as_ptr());
+        SendMessageW(combo, CB_SETEDITSEL, 0, len | (end << 16));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::adjust;
+    #[test]
+    fn wheel_steps_respect_bounds() {
+        assert_eq!(adjust(20, 6, 36, 1, false), 21);
+        assert_eq!(adjust(20, 6, 36, -1, true), 15);
+        assert_eq!(adjust(254, 200, 255, 1, true), 255);
+        assert_eq!(adjust(202, 200, 255, -1, true), 200);
+        assert_eq!(adjust(i32::MAX - 1, 0, i32::MAX, 2, true), i32::MAX);
+    }
+}

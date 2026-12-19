@@ -23,16 +23,7 @@ fn bgr(rgb: u32) -> u32 {
 }
 
 fn color(text: &str, fallback: u32) -> u32 {
-    let digits = text
-        .trim_start_matches('#')
-        .trim_start_matches("0x")
-        .trim_start_matches("0X");
-    if digits.len() == 6 {
-        if let Ok(rgb) = u32::from_str_radix(digits, 16) {
-            return bgr(rgb);
-        }
-    }
-    fallback
+    crate::colorref(text).unwrap_or(fallback)
 }
 
 fn mix(base: u32, tint: u32, parts: u32) -> u32 {

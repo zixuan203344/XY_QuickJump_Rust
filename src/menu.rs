@@ -37,6 +37,7 @@ struct Menu {
     root: HMENU,
     items: Vec<Command>,
     icons: Vec<windows_sys::Win32::Graphics::Gdi::HBITMAP>,
+    background: windows_sys::Win32::Graphics::Gdi::HBRUSH,
 }
 impl Menu {
     fn new() -> Self {
@@ -44,6 +45,7 @@ impl Menu {
             root: unsafe { CreatePopupMenu() },
             items: vec![],
             icons: vec![],
+            background: std::ptr::null_mut(),
         }
     }
     fn add(&mut self, parent: HMENU, label: &str, action: Command) {
@@ -219,6 +221,9 @@ impl Drop for Menu {
     fn drop(&mut self) {
         unsafe {
             DestroyMenu(self.root);
+            if !self.background.is_null() {
+                windows_sys::Win32::Graphics::Gdi::DeleteObject(self.background);
+            }
             for icon in self.icons.drain(..) {
                 windows_sys::Win32::Graphics::Gdi::DeleteObject(icon);
             }
@@ -355,6 +360,18 @@ pub fn paths(owner: HWND, cfg: &Config, target: &Target, global: bool, groups: &
         };
         p.x = at("弹出位置X坐标", rect.left, p.x);
         p.y = at("弹出位置Y坐标", rect.top, p.y);
+    }
+    if let Some(color) = crate::colorref(cfg.get("菜单背景颜色", "")) {
+        unsafe {
+            m.background = windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(color);
+            let info = MENUINFO {
+                cbSize: std::mem::size_of::<MENUINFO>() as u32,
+                fMask: MIM_BACKGROUND | MIM_APPLYTOSUBMENUS,
+                hbrBack: m.background,
+                ..Default::default()
+            };
+            SetMenuInfo(m.root, &info);
+        }
     }
     m.run(owner, p)
 }

@@ -153,9 +153,11 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
     let nav = (NAV..NAV + PAGES.len() as i32).contains(&id);
     let group = (GROUP..GROUP + 6).contains(&id);
     let foot = matches!(id, IDOK | IDCANCEL | RESET);
+    let color = (widgets::PICK..widgets::PICK + 4).contains(&id);
     if !(nav
         || group
         || foot
+        || color
         || matches!(id, BROWSE | ADD | PICK_ALLOW | PICK_BLOCK)
         || (RECORD..RECORD + 6).contains(&id))
     {
@@ -214,6 +216,22 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
             fill(dc, marker, BLUE);
         }
         r.left += px(hwnd, 17);
+    }
+    if color {
+        let edit = GetDlgItem(hwnd, id - widgets::PICK + widgets::COLOR);
+        let sample = crate::colorref(&window_text(edit)).unwrap_or(WHITE);
+        SetDCBrushColor(dc, sample);
+        SetDCPenColor(dc, rgb(0xa2afbf));
+        RoundRect(
+            dc,
+            px(hwnd, 5),
+            px(hwnd, 6),
+            px(hwnd, 20),
+            px(hwnd, 21),
+            4,
+            4,
+        );
+        r.left += px(hwnd, 19);
     }
     text(dc, child, r, ink, if nav { DT_LEFT } else { DT_CENTER });
     if state & CDIS_FOCUS != 0

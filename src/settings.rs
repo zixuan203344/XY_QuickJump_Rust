@@ -1,6 +1,7 @@
 //! One working copy shared by the structured pages and the complete INI editor.
 mod pages;
 mod theme;
+mod widgets;
 
 use crate::{
     config::{hotkey, Config},
@@ -73,6 +74,20 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_DRAWITEM if matches!(wp as i32, theme::BRAND | theme::SECTION) => {
             return theme::heading(hwnd, lp)
         }
+        WM_COMMAND if wp as u16 as i32 == widgets::FONT && wp >> 16 == CBN_EDITCHANGE as usize => {
+            widgets::complete_font(lp as HWND);
+            return 1;
+        }
+        WM_COMMAND
+            if wp >> 16 == EN_CHANGE as usize
+                && (widgets::COLOR..widgets::PICK).contains(&(wp as u16 as i32)) =>
+        {
+            let button = GetDlgItem(hwnd, wp as u16 as i32 - widgets::COLOR + widgets::PICK);
+            if !button.is_null() {
+                InvalidateRect(button, null(), 0);
+            }
+            return 1;
+        }
         WM_CLOSE => IDCANCEL,
         WM_COMMAND if wp >> 16 == BN_CLICKED as usize && wp != 0 => wp as i32,
         _ => return 0,
@@ -83,6 +98,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
 
 pub fn show(cfg: &Config) -> Result<bool> {
     unsafe {
+        let _controls = widgets::Controls::load()?;
         let template = Template {
             header: DLGTEMPLATE {
                 style: STYLE,
@@ -107,6 +123,7 @@ pub fn show(cfg: &Config) -> Result<bool> {
             fields: Vec::new(),
             children: Vec::new(),
             permanent: 0,
+            widgets: widgets::Widgets::default(),
         };
         SetWindowTextW(hwnd, wide(TITLE).as_ptr());
         ui.position()?;
@@ -129,6 +146,7 @@ struct Form {
     fields: Vec<Field>,
     children: Vec<HWND>,
     permanent: usize,
+    widgets: widgets::Widgets,
 }
 
 impl Drop for Form {
@@ -159,6 +177,7 @@ enum Kind {
 #[derive(Clone, Copy)]
 enum Rule {
     Text,
+    Color,
     Number(i32, i32),
     Hotkey,
     Query,
@@ -358,7 +377,8 @@ impl Form {
         rect: [i32; 4],
     ) -> Result<()> {
         let mut style = WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32;
-        if matches!(kind, Kind::Lines | Kind::Ini | Kind::Value(_, Rule::Query)) {
+        let multiline = matches!(kind, Kind::Lines | Kind::Ini | Kind::Value(_, Rule::Query));
+        if multiline {
             style |= (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL;
             if matches!(kind, Kind::Value(_, Rule::Query)) {
                 style &= !(ES_AUTOHSCROLL as u32);
@@ -366,11 +386,25 @@ impl Form {
                 style |= WS_HSCROLL;
             }
         }
-        let hwnd = self.control(w!("EDIT"), "", style, 0, rect)?;
+        if matches!(kind, Kind::Value(_, Rule::Number(0.., _))) {
+            style |= ES_NUMBER as u32;
+        }
+        let class = if multiline {
+            w!("RICHEDIT50W")
+        } else {
+            w!("EDIT")
+        };
+        let hwnd = self.control(class, "", style, 0, rect)?;
+        if multiline {
+            // EM_SETTEXTMODE / TM_PLAINTEXT: keep INI and path pastes free of formatting.
+            SendMessageW(hwnd, WM_USER + 89, 1, 0);
+        }
         let margin = self.px(5) as isize;
         SendMessageW(hwnd, EM_SETMARGINS, 3, margin | (margin << 16));
         SendMessageW(hwnd, EM_LIMITTEXT, 0, 0);
-        if SetWindowTextW(hwnd, wide(value).as_ptr()) == 0 {
+        if let Kind::Value(_, Rule::Number(low, high)) = kind {
+            self.spin(hwnd, low, high, value)?;
+        } else if SetWindowTextW(hwnd, wide(value).as_ptr()) == 0 {
             bail!("无法载入编辑内容：{key}");
         }
         self.fields.push(Field { hwnd, key, kind });
@@ -451,6 +485,10 @@ impl Form {
     }
 
     unsafe fn render(&mut self, cfg: &Config) -> Result<()> {
+        let visible = IsWindowVisible(self.hwnd) != 0;
+        if visible {
+            SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0);
+        }
         for child in self.children.drain(self.permanent..) {
             DestroyWindow(child);
         }
@@ -466,9 +504,17 @@ impl Form {
                 w!("恢复本页默认")
             },
         );
-        self.draw_page(cfg)?;
-        InvalidateRect(self.hwnd, null(), 1);
-        Ok(())
+        let result = self.draw_page(cfg);
+        if visible {
+            SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
+            RedrawWindow(
+                self.hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME,
+            );
+        }
+        result
     }
     unsafe fn sync_tabs(&self) {
         for (i, &(page, _)) in PAGES.iter().enumerate() {
@@ -581,6 +627,9 @@ impl Form {
                 0 => return Ok(false),
                 _ => {}
             }
+            if msg.message == WM_MOUSEWHEEL && self.spin_wheel(&msg) {
+                continue;
+            }
             let keydown = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
             let key = msg.wParam as u16;
             if let Some(target) = picking {
@@ -673,6 +722,7 @@ impl Form {
                         self.render(&draft)?;
                     }
                 }
+                _ if (widgets::PICK..widgets::PICK + 4).contains(&id) => self.pick_color(id),
                 BROWSE | ADD => {
                     if let Err(e) = self.browse(id == ADD) {
                         self.error(&format!("无法选择文件夹：{e}"));
@@ -765,6 +815,10 @@ impl Field {
                             );
                             return Ok(());
                         }
+                        Rule::Color => ensure!(
+                            crate::colorref(value).is_some(),
+                            "「{key}」请使用六位十六进制颜色，或点击选色。"
+                        ),
                         Rule::Text => {}
                     }
                 }
