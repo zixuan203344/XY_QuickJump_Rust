@@ -184,7 +184,7 @@ pub struct Desktop {
 impl Desktop {
     pub fn create() -> Result<Option<Self>> {
         unsafe {
-            let class = wide(CLASS);
+            let class = wide(&CLASS);
             let mutex = CreateMutexW(null(), 0, class.as_ptr());
             if mutex.is_null() {
                 return Err(io::Error::last_os_error().into());

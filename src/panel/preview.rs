@@ -1,4 +1,5 @@
 use super::*;
+use position::{fit, outer_size, scale};
 
 const PROPERTY: *const u16 = w!("XYQuickJump.AppearancePreview");
 const INSET: *const u16 = w!("XYQuickJump.PreviewInset");
@@ -12,26 +13,64 @@ pub(super) struct Dock {
 // All coordinates are in the work area of the monitor containing the largest
 // part of the settings window. Adjacent monitors must not affect side selection.
 fn placement(work: RECT, owner: RECT, width: i32, height: i32, gap: i32) -> Option<RECT> {
+    let mut side = work;
     let left = owner.left - work.left;
     let right = work.right - owner.right;
-    let available = left.max(right) - gap;
-    if available <= 0 {
-        return None;
-    }
-    let w = width.min(available);
-    let h = height.min(work.bottom - work.top);
     let x = if right >= left {
-        owner.right + gap
+        side.left = (owner.right + gap).max(work.left);
+        side.left
     } else {
-        owner.left - gap - w
+        side.right = (owner.left - gap).min(work.right);
+        side.right - width
     };
-    let y = owner.top.clamp(work.top, work.bottom - h);
-    Some(RECT {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    })
+    fit(
+        side,
+        POINT { x, y: owner.top },
+        SIZE {
+            cx: width,
+            cy: height,
+        },
+    )
+}
+
+// The settings layout can use a smaller scale than the monitor on narrow screens.
+// Only the settings' surplus client width belongs to an inset preview.
+fn layout(
+    work: RECT,
+    owner: RECT,
+    client: RECT,
+    size: SIZE,
+    dpi: u32,
+    settings_scale: u32,
+    maximized: bool,
+) -> Option<(RECT, i32)> {
+    let px = |n| scale(n, 96, dpi);
+    let outside = placement(work, owner, size.cx, size.cy, px(4));
+    let available = outside.map_or(0, |r| r.right - r.left);
+    if !maximized && available >= px(220).min(size.cx) {
+        return outside.map(|r| (r, 0));
+    }
+
+    let form_px = |n| scale(n, 96, settings_scale);
+    let right = work.right.min(client.right);
+    let column = RECT {
+        left: (right - size.cx - px(16))
+            .max(client.left + form_px(crate::settings::WIDTH))
+            .max(work.left),
+        top: (client.top + form_px(12)).max(work.top),
+        right: right - px(8),
+        bottom: (client.bottom - form_px(68)).min(work.bottom),
+    };
+    let start = POINT {
+        x: column.left,
+        y: column.top,
+    };
+    if let Some(r) = fit(column, start, size) {
+        if maximized || r.right - r.left > available {
+            return Some((r, client.right - r.left));
+        }
+    }
+    outside.map(|r| (r, 0))
 }
 
 impl Dock {
@@ -41,51 +80,48 @@ impl Dock {
         }
         let work = position::work_area(MonitorFromWindow(self.owner, MONITOR_DEFAULTTONEAREST));
         let mut owner = RECT::default();
-        GetWindowRect(self.owner, &mut owner);
-        let dpi = GetDpiForWindow(self.owner);
-        let px = |n: i32| (n * dpi as i32 + 48) / 96;
-        let requested = self.size.get();
-        let mut size = RECT {
-            right: px(requested.cx),
-            bottom: px(requested.cy),
-            ..Default::default()
-        };
-        let flags = ui.view.borrow().style.flags();
-        AdjustWindowRectExForDpi(&mut size, flags, 0, WS_EX_TOOLWINDOW, dpi);
-        let width = size.right - size.left;
-        let height = size.bottom - size.top;
-        let gap = px(4);
-        let space = (owner.left - work.left).max(work.right - owner.right) - gap;
         let mut client = RECT::default();
-        GetClientRect(self.owner, &mut client);
-        let inset = if space < width.min(px(220)) {
-            (client.right - px(crate::settings::WIDTH)).clamp(0, width + px(16))
-        } else {
-            0
-        };
-        let r = if inset > gap && inset - gap > space {
-            // With a maximized owner there is no exterior space. Reserve an
-            // internal right column, leaving the footer and input fields clear.
-            let mut p = POINT {
-                x: client.right - inset,
-                y: px(12),
-            };
-            ClientToScreen(self.owner, &mut p);
-            SetPropW(self.owner, INSET, inset as _);
-            RECT {
-                left: p.x,
-                top: p.y,
-                right: p.x + inset - px(8).min(inset - 1),
-                bottom: p.y + height.min(client.bottom - px(80)),
-            }
-        } else {
+        let mut p = POINT::default();
+        if GetWindowRect(self.owner, &mut owner) == 0
+            || GetClientRect(self.owner, &mut client) == 0
+            || ClientToScreen(self.owner, &mut p) == 0
+        {
+            return;
+        }
+        OffsetRect(&mut client, p.x, p.y);
+        let dpi = GetDpiForWindow(self.owner);
+        let settings_scale = GetWindowLongPtrW(self.owner, GWLP_USERDATA) as u32;
+        if ui.view.borrow().style.dpi != dpi {
+            ui.restyle(dpi);
+        }
+        let requested = self.size.get();
+        let size = outer_size(
+            SIZE {
+                cx: scale(requested.cx, 96, dpi),
+                cy: scale(requested.cy, 96, dpi),
+            },
+            ui.view.borrow().style.flags(),
+            dpi,
+        );
+        let Some((r, inset)) = layout(
+            work,
+            owner,
+            client,
+            size,
+            dpi,
+            settings_scale,
+            IsZoomed(self.owner) != 0,
+        ) else {
             RemovePropW(self.owner, INSET);
-            let Some(r) = placement(work, owner, width, height, gap) else {
-                ShowWindow(ui.hwnd, SW_HIDE);
-                return;
-            };
-            r
+            ShowWindow(ui.hwnd, SW_HIDE);
+            return;
         };
+        if inset == 0 {
+            RemovePropW(self.owner, INSET);
+        } else if SetPropW(self.owner, INSET, inset as _) == 0 {
+            ShowWindow(ui.hwnd, SW_HIDE);
+            return;
+        }
         SetWindowPos(
             ui.hwnd,
             null_mut(),
@@ -93,7 +129,7 @@ impl Dock {
             r.top,
             r.right - r.left,
             r.bottom - r.top,
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_NOSENDCHANGING,
         );
     }
 }
@@ -236,6 +272,67 @@ impl Drop for Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maximized_preview_reserves_a_column_in_scaled_settings_not_monitor_units() {
+        let work = RECT {
+            left: -1280,
+            top: -920,
+            right: 0,
+            bottom: -40,
+        };
+        let client = RECT { top: -880, ..work };
+        let size = SIZE { cx: 600, cy: 720 };
+        let (r, inset) = layout(work, work, client, size, 192, 144, true).unwrap();
+        assert_eq!((r.left, r.right, inset), (-158, -16, 158));
+        assert_eq!((r.top, r.bottom), (-862, -142));
+        assert_eq!(client.right - inset, r.left);
+    }
+
+    #[test]
+    fn inset_clips_to_the_visible_client_and_keeps_the_footer_clear() {
+        let work = RECT {
+            left: 40,
+            top: 48,
+            right: 1200,
+            bottom: 768,
+        };
+        let owner = RECT {
+            left: 10,
+            top: -40,
+            right: 1300,
+            bottom: 700,
+        };
+        let client = RECT {
+            left: 18,
+            top: -10,
+            right: 1292,
+            bottom: 692,
+        };
+        let size = SIZE { cx: 360, cy: 1200 };
+        let (r, inset) = layout(work, owner, client, size, 120, 120, false).unwrap();
+        assert_eq!((r.left, r.top, r.right, r.bottom), (953, 48, 1190, 607));
+        assert_eq!(inset, 339);
+    }
+
+    #[test]
+    fn no_space_never_creates_an_empty_or_overlapping_preview() {
+        let work = RECT {
+            left: 0,
+            top: -640,
+            right: 748,
+            bottom: 0,
+        };
+        let size = SIZE { cx: 300, cy: 360 };
+        assert!(layout(work, work, work, size, 96, 96, true).is_none());
+        let short = RECT {
+            right: 1440,
+            bottom: -600,
+            ..work
+        };
+        assert!(layout(short, short, short, size, 96, 96, true).is_none());
+    }
+
     #[test]
     fn dock_uses_monitor_local_space_and_clamps_to_work_area() {
         let work = RECT {

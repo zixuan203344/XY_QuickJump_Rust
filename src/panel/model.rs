@@ -1,4 +1,5 @@
 use super::*;
+use crate::sources::everything::Status;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +76,7 @@ pub(super) struct Model {
     pub query: String,
     pub deadline: Option<Instant>,
     pub awaiting: bool,
+    pub status: Option<String>,
     // Rows borrow their data by index. The group immediately after the configured
     // groups holds the current Everything response and is never a selectable tab.
     rows: Vec<(usize, usize)>,
@@ -101,6 +103,7 @@ impl Model {
             query: String::new(),
             deadline: None,
             awaiting: false,
+            status: None,
             rows: Vec::new(),
             seen: HashMap::new(),
             external: Vec::new(),
@@ -147,6 +150,7 @@ impl Model {
         if !self.query.is_empty() && !crate::sources::everything::same_settings(cfg, &self.cfg) {
             self.external.clear();
             self.awaiting = false;
+            self.status = None;
             self.deadline = Some(Instant::now());
         }
         self.cfg = cfg.clone();
@@ -161,6 +165,7 @@ impl Model {
         }
         self.query = query;
         self.awaiting = false;
+        self.status = None;
         let delay = if self.query.is_empty() {
             0
         } else {
@@ -173,14 +178,30 @@ impl Model {
         self.deadline = None;
         self.external.clear();
         self.awaiting = !self.query.is_empty() && self.cfg.on("启用ev进行搜索", true);
+        self.status = (!self.awaiting && !self.query.is_empty())
+            .then(|| "Everything 已关闭 · 本地搜索".to_owned());
         self.filter(None);
     }
 
-    pub fn results(&mut self, query: &str, rows: Vec<Entry>) -> bool {
+    pub fn results(
+        &mut self,
+        query: &str,
+        rows: Vec<Entry>,
+        status: Status,
+        elapsed: Duration,
+    ) -> bool {
         if !self.awaiting || self.query != query {
             return false;
         }
         self.awaiting = false;
+        let state = match status {
+            Status::Connected => "已连接",
+            Status::Unavailable => "未连接 · 仅本地",
+            Status::MissingSdk => "SDK 不可用 · 仅本地",
+            Status::Timeout => "超时 · 仅本地",
+            Status::Failed => "查询失败 · 仅本地",
+        };
+        self.status = Some(format!("Everything {state} · {} ms", elapsed.as_millis()));
         self.external = rows;
         self.append_external();
         true
@@ -259,7 +280,12 @@ mod tests {
         let mut m = Model::new(&cfg, groups.clone());
         m.changed("资料".into());
         m.search();
-        assert!(m.results("资料", vec![entry(r"D:\资料", "")]));
+        assert!(m.results(
+            "资料",
+            vec![entry(r"D:\资料", "")],
+            Status::Connected,
+            Duration::ZERO
+        ));
         assert_eq!(m.len(), 2);
         cfg.set(
             crate::sources::everything::sdk::KEY,
@@ -269,7 +295,12 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(m.path(), Some(r"C:\资料"));
         assert!(m.deadline.is_some());
-        assert!(!m.results("资料", vec![entry(r"D:\资料", "")]));
+        assert!(!m.results(
+            "资料",
+            vec![entry(r"D:\资料", "")],
+            Status::Connected,
+            Duration::ZERO
+        ));
     }
 
     #[test]
@@ -286,12 +317,19 @@ mod tests {
         m.changed("旧词".into());
         m.search();
         m.changed("年报".into());
-        assert!(!m.results("旧词", vec![entry("错误", "")]));
+        assert!(!m.results(
+            "旧词",
+            vec![entry("错误", "")],
+            Status::Timeout,
+            Duration::from_secs(4)
+        ));
         m.search();
         m.selected = Some(0);
         assert!(m.results(
             "年报",
-            vec![entry("d:/reports/", ""), entry(r"E:\年报", "")]
+            vec![entry("d:/reports/", ""), entry(r"E:\年报", "")],
+            Status::Connected,
+            Duration::from_millis(60)
         ));
         assert_eq!(m.len(), 2);
         assert_eq!(m.selected, Some(0));

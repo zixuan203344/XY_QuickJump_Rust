@@ -132,7 +132,7 @@ impl Form {
             ),
             (
                 RESET_ALL,
-                w!("恢复所有页面的默认设置，包括常用路径和窗口规则。保留历史和使用统计。"),
+                w!("先备份个人配置.ini，再恢复所有页面的默认设置，包括常用路径和窗口规则。保留历史和使用统计。"),
             ),
             (IDOK, w!("切换页面保留修改，保存后生效。")),
         ] {
@@ -375,6 +375,28 @@ impl Form {
     }
 }
 
+// A valid change still belongs to the draft after switching styles. Only an
+// incomplete or out-of-range edit in the inactive opacity box is discarded.
+pub(super) fn accept_number(
+    key: &str,
+    value: &str,
+    min: i32,
+    max: i32,
+    enabled: bool,
+) -> Result<bool> {
+    let opacity = matches!(key, "现代UI透明度" | "窗口透明度");
+    if (value.is_empty() && !opacity)
+        || value.parse::<i32>().is_ok_and(|n| (min..=max).contains(&n))
+    {
+        return Ok(true);
+    }
+    ensure!(
+        opacity && !enabled,
+        "「{key}」应为 {min} 到 {max} 之间的整数。"
+    );
+    Ok(false)
+}
+
 fn adjust(n: i32, min: i32, max: i32, steps: i32, ctrl: bool) -> i32 {
     n.saturating_add(steps * if ctrl { 5 } else { 1 })
         .clamp(min, max)
@@ -434,7 +456,22 @@ pub(super) unsafe fn complete_font(combo: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::adjust;
+    use super::{accept_number, adjust};
+
+    #[test]
+    fn switching_styles_keeps_valid_opacity_and_only_skips_invalid_inactive_edits() {
+        for (key, min, invalid) in [("现代UI透明度", 200, "199"), ("窗口透明度", 0, "256")]
+        {
+            for value in [invalid, "", "x"] {
+                assert!(!accept_number(key, value, min, 255, false).unwrap());
+                assert!(accept_number(key, value, min, 255, true).is_err());
+            }
+            for value in [min.to_string(), "255".to_owned()] {
+                assert!(accept_number(key, &value, min, 255, false).unwrap());
+            }
+        }
+        assert!(accept_number("窗口字体大小", "", 6, 36, true).unwrap());
+    }
     #[test]
     fn wheel_steps_respect_bounds() {
         assert_eq!(adjust(20, 6, 36, 1, false), 21);

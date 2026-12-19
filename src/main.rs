@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod availability;
 mod desktop;
 mod icon;
 mod menu;
@@ -7,8 +8,10 @@ mod palette;
 mod panel;
 mod settings;
 use xy_quickjump::{
-    config, default_path, dialog, home, jump, sources, stamp,
-    target::{directory, Target},
+    config, default_path, dialog, home, jump,
+    path_task::PathTask,
+    sources, stamp,
+    target::{directory, RuleAction, Target},
     wide, window, CORE_CLASS, EVENT, FAILED, PAUSE, RELOAD,
 };
 
@@ -49,32 +52,18 @@ fn colorref(text: &str) -> Option<u32> {
         .map(|rgb| rgb.swap_bytes() >> 8)
 }
 fn catalog(cfg: &Config, exe: &str, opened: Vec<String>) -> Groups {
-    let show = cfg.on("失效路径显示设置", true);
-    let filter = |e: &Entry| show || Path::new(&e.path).exists();
     let mut groups = vec![
         (
             "当前打开".into(),
             unique(opened.into_iter().map(Entry::plain)),
         ),
         ("常用路径".into(), cfg.common("常用路径", exe)),
-        (
-            "历史打开".into(),
-            config::history()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(filter)
-                .collect(),
-        ),
+        ("历史打开".into(), config::history().unwrap_or_default()),
         ("全部路径".into(), Vec::new()),
         (
             "do收藏夹".into(),
             if cfg.on("DO的收藏夹", true) {
-                unique(
-                    sources::favorites(cfg)
-                        .into_iter()
-                        .map(Entry::plain)
-                        .filter(filter),
-                )
+                unique(sources::favorites(cfg).into_iter().map(Entry::plain))
             } else {
                 vec![]
             },
@@ -89,11 +78,39 @@ fn catalog(cfg: &Config, exe: &str, opened: Vec<String>) -> Groups {
             ));
         }
     }
-    groups[3].1 = unique(groups.iter().flat_map(|(_, items)| items.iter().cloned()));
+    if cfg.on("失效路径显示设置", true) {
+        availability::populate_all(&mut groups);
+    }
     groups
 }
+
+fn filter_catalog(
+    cache: &mut Option<availability::Availability>,
+    cfg: &Config,
+    groups: Groups,
+) -> (Groups, Option<Groups>) {
+    if cfg.on("失效路径显示设置", true) {
+        return (groups, None);
+    }
+    let cache = cache.get_or_insert_with(availability::Availability::new);
+    cache.check(&groups);
+    let (visible, pending) = cache.filtered(&groups);
+    (visible, pending.then_some(groups))
+}
+
+struct WaitingMenu {
+    target: Target,
+    global: bool,
+    groups: Groups,
+    started: Instant,
+}
+struct PendingAction {
+    task: PathTask,
+    target: Option<Target>,
+    focus: HWND,
+}
 fn control(msg: u32, value: usize) {
-    let hwnd = window(CORE_CLASS);
+    let hwnd = window(&CORE_CLASS);
     if !hwnd.is_null() {
         unsafe {
             PostMessageW(hwnd, msg, value, 0);
@@ -101,13 +118,15 @@ fn control(msg: u32, value: usize) {
     }
 }
 fn connect() -> Result<()> {
-    if window(CORE_CLASS).is_null() {
-        let mut child = std::process::Command::new(home().join("xy-quickjump-core.exe")).spawn()?;
+    if window(&CORE_CLASS).is_null() {
+        let mut child = std::process::Command::new(home().join("xy-quickjump-core.exe"))
+            .arg(concat!("--gui-version=", env!("CARGO_PKG_VERSION")))
+            .spawn()?;
         let start = Instant::now();
-        while window(CORE_CLASS).is_null() {
+        while window(&CORE_CLASS).is_null() {
             ensure!(
                 child.try_wait()?.is_none() && start.elapsed() < Duration::from_secs(5),
-                "后台核心未启动，请检查核心错误.log"
+                "匹配的后台核心未启动，请确认两个 EXE 的版本一致，并检查核心错误.log"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -120,17 +139,25 @@ struct Session {
     target: Target,
     global: bool,
     view: Panel,
+    pending: Option<Groups>,
+}
+struct SearchResponse {
+    id: usize,
+    query: String,
+    cfg: Config,
+    rows: Vec<Entry>,
+    status: sources::everything::Status,
+    elapsed: Duration,
 }
 struct Search {
     send: Sender<(usize, String, Config)>,
-    recv: Receiver<(usize, String, Config, Vec<Entry>)>,
+    recv: Receiver<SearchResponse>,
 }
 impl Search {
     fn new() -> Self {
         let (send, requests) = mpsc::channel::<(usize, String, Config)>();
         let (results, recv) = mpsc::channel();
-        // The Everything SDK has process-wide query state. Keep it on one worker and
-        // discard superseded queries for the same panel before starting the next IPC.
+        // Coalesce pending requests by panel before starting the next SDK process.
         std::thread::spawn(move || {
             let mut engine = sources::everything::Engine::default();
             while let Ok((id, q, cfg)) = requests.recv() {
@@ -139,8 +166,21 @@ impl Search {
                     pending.insert(id, (q, cfg));
                 }
                 for (id, (q, cfg)) in pending {
-                    let rows = unique(engine.search(&q, &cfg).into_iter().map(Entry::plain));
-                    if results.send((id, q, cfg, rows)).is_err() {
+                    let started = Instant::now();
+                    let result = engine.search(&q, &cfg);
+                    let elapsed = started.elapsed();
+                    let rows = unique(result.paths.into_iter().map(Entry::plain));
+                    if results
+                        .send(SearchResponse {
+                            id,
+                            query: q,
+                            cfg,
+                            rows,
+                            status: result.status,
+                            elapsed,
+                        })
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -154,6 +194,9 @@ struct App {
     cfg: Config,
     modified: Option<SystemTime>,
     panels: Vec<Session>,
+    availability: Option<availability::Availability>,
+    waiting_menu: Option<WaitingMenu>,
+    pending_action: Option<PendingAction>,
     search: Search,
     paused: bool,
     poll: Instant,
@@ -167,6 +210,9 @@ impl App {
             cfg,
             modified: stamp(),
             panels: vec![],
+            availability: None,
+            waiting_menu: None,
+            pending_action: None,
             search: Search::new(),
             paused: false,
             poll: now,
@@ -179,8 +225,13 @@ impl App {
         }
         let opened = sources::opened(&self.cfg);
         for p in &mut self.panels {
-            p.view
-                .update(&self.cfg, catalog(&self.cfg, &p.target.exe, opened.clone()));
+            let (rows, pending) = filter_catalog(
+                &mut self.availability,
+                &self.cfg,
+                catalog(&self.cfg, &p.target.exe, opened.clone()),
+            );
+            p.pending = pending;
+            p.view.update(&self.cfg, rows);
         }
     }
     fn reload(&mut self) -> Result<()> {
@@ -198,7 +249,7 @@ impl App {
         Ok(())
     }
     fn store(&mut self, change: impl FnOnce(&mut Config)) -> Result<()> {
-        let mut cfg = Config::load()?;
+        let mut cfg = Config::existing()?;
         change(&mut cfg);
         cfg.save()?;
         self.cfg = cfg;
@@ -239,7 +290,7 @@ impl App {
                 continue;
             };
             if it.next().and_then(|v| v.parse::<u32>().ok()) != Some(t.pid)
-                || self.cfg.blocked(&t.exe)
+                || t.auto_blocked(&self.cfg)
             {
                 continue;
             }
@@ -273,6 +324,7 @@ impl App {
             &t.exe,
             opened.unwrap_or_else(|| sources::opened(&self.cfg)),
         );
+        let (rows, pending) = filter_catalog(&mut self.availability, &self.cfg, rows);
         let view = Panel::new(t.hwnd, global, &self.cfg, rows)?;
         if focus {
             view.focus();
@@ -281,6 +333,7 @@ impl App {
             target: t.clone(),
             global,
             view,
+            pending,
         });
         self.remember()
     }
@@ -288,7 +341,13 @@ impl App {
         use Command::*;
         let target = || target.ok_or_else(|| anyhow::anyhow!("没有可用的目标窗口"));
         match cmd {
-            Choose(path) if !global => jump(target()?, &path, &self.cfg)?,
+            Choose(path) if !global => {
+                self.pending_action = Some(PendingAction {
+                    task: PathTask::resolve(path, self.cfg.on("不存在时新建", false))?,
+                    target: Some(target()?.clone()),
+                    focus: unsafe { GetForegroundWindow() },
+                });
+            }
             Choose(path) => {
                 let cmd = if self.cfg.get("全局性菜单项功能", "") == "直接打开" {
                     Open(path)
@@ -301,7 +360,18 @@ impl App {
                 desktop::copy(self.desk.hwnd, &path)?;
                 self.desk.notify(&format!("已复制：{path}"));
             }
-            Open(path) => desktop::open(Path::new(&directory(&path, &self.cfg)?))?,
+            Open(path) => {
+                let create = self.cfg.on("不存在时新建", false);
+                self.pending_action = Some(PendingAction {
+                    task: PathTask::start(move || {
+                        let path = directory(&path, create)?;
+                        desktop::open(Path::new(&path))?;
+                        Ok(path)
+                    })?,
+                    target: None,
+                    focus: null_mut(),
+                });
+            }
             Add(path) => {
                 let t = target()?;
                 self.store(|c| c.add_common(&path, &t.exe))?;
@@ -321,6 +391,8 @@ impl App {
                 self.refresh();
             }
             Settings | About => {
+                self.pending_action = None;
+                self.waiting_menu = None;
                 control(PAUSE, 1);
                 let saved = settings::show(&self.cfg, matches!(cmd, About));
                 control(PAUSE, self.paused as usize);
@@ -334,6 +406,8 @@ impl App {
                 self.paused = !self.paused;
                 control(PAUSE, self.paused as usize);
                 if self.paused {
+                    self.pending_action = None;
+                    self.waiting_menu = None;
                     self.panels.clear();
                 } else {
                     self.restore()?;
@@ -373,23 +447,16 @@ impl App {
             }
             Include | Exclude | Unlist => {
                 let t = target()?;
-                self.store(|c| {
-                    for name in ["窗口列表1", "窗口列表2"] {
-                        let mut lines: Vec<_> = c.lines(name).map(String::from).collect();
-                        if (matches!(cmd, Include) && name == "窗口列表1")
-                            || (matches!(cmd, Exclude) && name == "窗口列表2")
-                        {
-                            if !lines.iter().any(|s| t.matches(s)) {
-                                lines.push(t.rule());
-                            }
-                        } else if (name == "窗口列表1" && matches!(cmd, Unlist))
-                            || (name == "窗口列表2" && matches!(cmd, Include))
-                        {
-                            lines.retain(|s| !t.matches(s));
-                        }
-                        c.set_lines(name, &lines);
-                    }
-                })?;
+                ensure!(
+                    !t.exe.is_empty() && !t.class.is_empty(),
+                    "缺少进程名或类名，无法定位当前窗口规则"
+                );
+                let action = match cmd {
+                    Include => RuleAction::Allow,
+                    Exclude => RuleAction::Block,
+                    _ => RuleAction::Remove,
+                };
+                self.store(|c| t.edit_rule(c, action))?;
                 control(RELOAD, 0);
             }
             Close => {}
@@ -398,7 +465,29 @@ impl App {
     }
     fn show_menu(&mut self, t: &Target, global: bool, opened: Vec<String>) -> Result<()> {
         let groups = catalog(&self.cfg, &t.exe, opened);
-        let cmd = menu::paths(self.desk.hwnd, &self.cfg, t, global, &groups);
+        let (visible, pending) = filter_catalog(&mut self.availability, &self.cfg, groups);
+        if let Some(groups) = pending {
+            self.waiting_menu = Some(WaitingMenu {
+                target: t.clone(),
+                global,
+                groups,
+                started: Instant::now(),
+            });
+            return Ok(());
+        }
+        self.display_menu(t, global, &visible)
+    }
+    fn display_menu(&mut self, t: &Target, global: bool, groups: &Groups) -> Result<()> {
+        if !t.valid() || unsafe { GetForegroundWindow() } != t.hwnd {
+            if !global
+                && self.cfg.on("自动弹出菜单", false)
+                && !self.cfg.on("自动弹出常驻窗口", true)
+            {
+                control(xy_quickjump::REARM, t.hwnd as usize);
+            }
+            return Ok(());
+        }
+        let cmd = menu::paths(self.desk.hwnd, &self.cfg, t, global, groups);
         if t.valid() {
             unsafe {
                 SetForegroundWindow(t.hwnd);
@@ -413,7 +502,7 @@ impl App {
         let Some(t) = Target::read(hwnd) else {
             return Ok(());
         };
-        if self.cfg.blocked(&t.exe) {
+        if self.cfg.blocked(&t.exe) || (id == 0 && t.auto_blocked(&self.cfg)) {
             return Ok(());
         }
         if id != 0 {
@@ -422,13 +511,25 @@ impl App {
         match id {
             0 => {
                 let menu = self.cfg.on("自动弹出菜单", false);
-                if self.cfg.on("自动弹出常驻窗口", true) {
-                    self.panel(&t, false, false, None)?;
-                    self.count("自动弹出常驻窗口次数")?;
+                let panel = self.cfg.on("自动弹出常驻窗口", true);
+                let opened = sources::opened(&self.cfg);
+                if !t.valid() || unsafe { GetForegroundWindow() } != hwnd {
+                    // The GUI may have lost focus while reading a file manager.
+                    // Release only this window's automatic notification.
+                    control(xy_quickjump::REARM, hwnd as usize);
+                    return Ok(());
                 }
-                if menu {
+                let menu_paths = if panel {
+                    let paths = menu.then(|| opened.clone());
+                    self.panel(&t, false, false, Some(opened))?;
+                    self.count("自动弹出常驻窗口次数")?;
+                    paths
+                } else {
+                    menu.then_some(opened)
+                };
+                if let Some(paths) = menu_paths {
                     self.count("自动弹出菜单计数")?;
-                    self.show_menu(&t, false, sources::opened(&self.cfg))?;
+                    self.show_menu(&t, false, paths)?;
                 }
             }
             1 | 4 => self.show_menu(&t, id == 4, sources::opened(&self.cfg))?,
@@ -496,6 +597,51 @@ impl App {
         };
         self.handle(cmd, Some(&t), global)
     }
+    fn poll_paths(&mut self) -> Result<()> {
+        if let Some(action) = &self.pending_action {
+            let focus = unsafe { GetForegroundWindow() };
+            if action
+                .target
+                .as_ref()
+                .is_some_and(|t| !t.valid() || (focus != t.hwnd && focus != action.focus))
+            {
+                self.pending_action = None;
+            } else if let Some(result) = action.task.poll() {
+                let action = self.pending_action.take().unwrap();
+                let folder = result?;
+                if let Some(t) = action.target {
+                    jump(&t, &folder, &self.cfg)?;
+                }
+            }
+        }
+        let Some(cache) = &mut self.availability else {
+            return Ok(());
+        };
+        let changed = cache.drain();
+        if changed {
+            for p in &mut self.panels {
+                if let Some(groups) = &p.pending {
+                    let (visible, pending) = cache.filtered(groups);
+                    p.view.update(&self.cfg, visible);
+                    if !pending {
+                        p.pending = None;
+                    }
+                }
+            }
+        }
+        if let Some(menu) = &self.waiting_menu {
+            let expired = menu.started.elapsed() >= Duration::from_millis(300);
+            if changed || expired {
+                let (visible, pending) = cache.filtered(&menu.groups);
+                if !pending || expired {
+                    let menu = self.waiting_menu.take().unwrap();
+                    self.display_menu(&menu.target, menu.global, &visible)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn tick(&mut self) -> Result<()> {
         if self.poll.elapsed() >= Duration::from_millis(750) {
             self.poll = Instant::now();
@@ -508,7 +654,16 @@ impl App {
         if self.paused {
             return Ok(());
         }
-        for (id, q, cfg, rows) in self.search.recv.try_iter() {
+        self.poll_paths()?;
+        for SearchResponse {
+            id,
+            query,
+            cfg,
+            rows,
+            status,
+            elapsed,
+        } in self.search.recv.try_iter()
+        {
             if !sources::everything::same_settings(&cfg, &self.cfg) {
                 continue;
             }
@@ -517,7 +672,7 @@ impl App {
                 .iter_mut()
                 .find(|p| p.view.hwnd() as usize == id)
             {
-                p.view.results(&q, rows);
+                p.view.results(&query, rows, status, elapsed);
             }
         }
         for i in (0..self.panels.len()).rev() {
@@ -603,6 +758,9 @@ fn start() -> Result<()> {
     App::new(desk, cfg).run()
 }
 fn main() {
+    if let Some(code) = sources::everything::worker_exit_code() {
+        std::process::exit(code);
+    }
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         if OleInitialize(null()) < 0 {

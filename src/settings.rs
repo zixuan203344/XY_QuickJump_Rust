@@ -1,6 +1,7 @@
 //! One working copy shared by the structured pages and the complete INI editor.
 mod layout;
 mod pages;
+mod persistence;
 mod search;
 mod theme;
 mod widgets;
@@ -87,6 +88,55 @@ struct Template {
     strings: [u16; 3],
 }
 
+fn form_scale(dpi: u32, client_w: i32, client_h: i32) -> i32 {
+    (dpi as i32)
+        .min(client_w * 96 / (WIDTH + 128))
+        .min(client_h * 96 / HEIGHT)
+        .max(1)
+}
+
+unsafe fn refit(hwnd: HWND, proposed: RECT, dpi: u32) {
+    let monitor = MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(monitor, &mut mi) == 0 {
+        return;
+    }
+    let work = mi.rcWork;
+    let mut border = RECT::default();
+    AdjustWindowRectExForDpi(&mut border, STYLE, 0, WS_EX_DLGMODALFRAME, dpi);
+    let dx = border.right - border.left;
+    let dy = border.bottom - border.top;
+    let w = work.right - work.left;
+    let h = work.bottom - work.top;
+    let scale = form_scale(dpi, w - dx, h - dy);
+    let old = SetWindowLongPtrW(hwnd, GWLP_USERDATA, scale as isize);
+    if IsZoomed(hwnd) == 0 {
+        let width = (proposed.right - proposed.left)
+            .max((WIDTH * scale + 48) / 96 + dx)
+            .min(w);
+        let height = (proposed.bottom - proposed.top)
+            .max((HEIGHT * scale + 48) / 96 + dy)
+            .min(h);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            proposed.left.clamp(work.left, work.right - width),
+            proposed.top.clamp(work.top, work.bottom - height),
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    if old != scale as isize {
+        PostMessageW(hwnd, SCALE_CHANGED, scale as usize, 0);
+    }
+    Preview::dock(hwnd);
+    layout::resize(hwnd);
+}
+
 // Keep state in the modal loop, never behind a pointer borrowed by reentrant Win32 callbacks.
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     let code = wp >> 16;
@@ -127,20 +177,15 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             return 0;
         }
         WM_DPICHANGED => {
-            let dpi = wp as u16;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, dpi as isize);
-            let r = *(lp as *const RECT);
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            PostMessageW(hwnd, SCALE_CHANGED, dpi as usize, 0);
+            refit(hwnd, *(lp as *const RECT), wp as u16 as u32);
             return 1;
+        }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_EXITSIZEMOVE if IsIconic(hwnd) == 0 => {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r) != 0 {
+                refit(hwnd, r, GetDpiForWindow(hwnd));
+            }
+            return 0;
         }
         WM_SIZE | WM_MOVE => {
             if IsIconic(hwnd) == 0 {
@@ -318,9 +363,7 @@ impl Form {
             return Err(io::Error::last_os_error().into());
         }
         let (dx, dy) = (border.right - border.left, border.bottom - border.top);
-        self.scale = (dpi as i32)
-            .min((w - dx) * 96 / WIDTH)
-            .min((h - dy) * 96 / HEIGHT);
+        self.scale = form_scale(dpi, w - dx, h - dy);
         let (width, height) = (self.px(WIDTH) + dx, self.px(HEIGHT) + dy);
         SetWindowPos(
             self.hwnd,
@@ -693,7 +736,7 @@ impl Form {
     unsafe fn reset(&self, draft: &mut Config, original: &Config, all: bool) -> bool {
         let raw = self.page == Page::Advanced;
         let prompt = if all {
-            "将所有页面恢复为初始设置？自定义常用路径、分组和窗口规则也会重置。\r\n跳转历史和使用统计保留。点击「保存」后才生效。"
+            "将所有页面恢复为初始设置？自定义常用路径、分组和窗口规则也会重置。\r\n将先把磁盘上的个人配置.ini 备份到程序目录的 backups 文件夹。\r\n跳转历史和使用统计保留。点击「保存」后才生效。"
         } else if raw {
             "放弃所有页面的修改，恢复到打开设置时的内容？"
         } else {
@@ -708,16 +751,33 @@ impl Form {
         {
             return false;
         }
-        let defaults = Config::from_text(include_str!("../assets/default.ini"));
         if all {
-            *draft = defaults;
-            for key in ["自动弹出常驻窗口次数", "自动弹出菜单计数", "手动弹出计数"]
-            {
-                draft.set(key, original.get(key, "0"));
+            match persistence::reset(crate::home(), original) {
+                Ok((defaults, path)) => {
+                    *draft = defaults;
+                    let text = format!(
+                        "原配置已备份到：\r\n{}\r\n\r\n点击「保存」后才会恢复默认设置。",
+                        path.display()
+                    );
+                    MessageBoxW(
+                        self.hwnd,
+                        wide(&text).as_ptr(),
+                        wide(TITLE).as_ptr(),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+                Err(e) => {
+                    self.error(&format!(
+                        "未恢复默认设置。无法将个人配置.ini 备份到 {}：\r\n{e}",
+                        crate::home().join("backups").display()
+                    ));
+                    return false;
+                }
             }
         } else if raw {
             draft.clone_from(original);
         } else {
+            let defaults = Config::from_text(include_str!("../assets/default.ini"));
             for field in &self.fields {
                 let key = field.key;
                 match field.kind {
@@ -929,9 +989,9 @@ impl Form {
                 IDCANCEL => return Ok(false),
                 IDOK => {
                     if self.collect(&mut draft) {
-                        match draft.save() {
+                        match persistence::save(original, &draft) {
                             Ok(()) => return Ok(true),
-                            Err(e) => self.error(&format!("无法保存个人配置.ini：{e}")),
+                            Err(e) => self.error(&format!("无法保存个人配置.ini：{e:#}")),
                         }
                     }
                 }
@@ -1041,33 +1101,39 @@ impl Field {
                 if value == cfg.get(key, default) {
                     return Ok(());
                 }
-                if !value.is_empty() {
-                    match rule {
-                        Rule::Sdk => ensure!(
-                            sdk::local_sdk(std::path::Path::new(value)),
-                            "请选择本机上已存在的 Everything64.dll 文件，或点击「自动识别」。"
-                        ),
-                        Rule::Hotkey => ensure!(
-                            hotkey(value).is_some(),
-                            "「{key}」格式有误。请录制组合键，或输入 ^g、!F2 等格式。"
-                        ),
-                        Rule::Number(min, max) => ensure!(
-                            value.parse::<i32>().is_ok_and(|n| (min..=max).contains(&n)),
-                            "「{key}」应为 {min} 到 {max} 之间的整数。"
-                        ),
-                        Rule::Query => {
-                            cfg.set(
-                                key,
-                                &value.lines().map(str::trim).collect::<Vec<_>>().join(" "),
-                            );
+                match rule {
+                    Rule::Number(min, max) => {
+                        if !widgets::accept_number(
+                            key,
+                            value,
+                            min,
+                            max,
+                            IsWindowEnabled(self.hwnd) != 0,
+                        )? {
                             return Ok(());
                         }
-                        Rule::Color => ensure!(
-                            crate::colorref(value).is_some(),
-                            "「{key}」请使用六位十六进制颜色，或点击选色。"
-                        ),
-                        Rule::Text => {}
                     }
+                    _ if value.is_empty() => {}
+                    Rule::Sdk => ensure!(
+                        sdk::local_sdk(std::path::Path::new(value)),
+                        "请选择本机上已存在的 Everything64.dll 文件，或点击「自动识别」。"
+                    ),
+                    Rule::Hotkey => ensure!(
+                        hotkey(value).is_some(),
+                        "「{key}」格式有误。请录制组合键，或输入 ^g、!F2 等格式。"
+                    ),
+                    Rule::Query => {
+                        cfg.set(
+                            key,
+                            &value.lines().map(str::trim).collect::<Vec<_>>().join(" "),
+                        );
+                        return Ok(());
+                    }
+                    Rule::Color => ensure!(
+                        crate::colorref(value).is_some(),
+                        "「{key}」请使用六位十六进制颜色，或点击选色。"
+                    ),
+                    Rule::Text => {}
                 }
                 cfg.set(key, value);
             }

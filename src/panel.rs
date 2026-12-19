@@ -17,7 +17,6 @@ use std::{
     collections::VecDeque,
     io,
     mem::size_of,
-    path::Path,
     ptr::{null, null_mut},
     rc::Rc,
     time::{Duration, Instant},
@@ -88,6 +87,7 @@ struct Ui {
     destroyed: Cell<bool>,
     theme_changed: Cell<bool>,
     tip_changed: Cell<bool>,
+    manual_layout: Cell<bool>,
 }
 
 impl Panel {
@@ -192,6 +192,7 @@ impl Panel {
                 destroyed: Cell::new(false),
                 theme_changed: Cell::new(false),
                 tip_changed: Cell::new(false),
+                manual_layout: Cell::new(false),
             });
             let tip = (!preview).then(|| Tooltip::new(hwnd));
             let mut panel = Self {
@@ -233,21 +234,7 @@ impl Panel {
     }
 
     fn place(&mut self) {
-        let (w, h) = {
-            let view = self.ui.view.borrow();
-            let s = &view.style;
-            let (min_w, min_h) = view.minimum();
-            let mut r = RECT {
-                right: s.px(self.follow.width).max(min_w),
-                bottom: s.px(self.follow.height).max(min_h),
-                ..Default::default()
-            };
-            unsafe {
-                AdjustWindowRectExForDpi(&mut r, s.flags(), 0, WS_EX_TOOLWINDOW, s.dpi);
-            }
-            (r.right - r.left, r.bottom - r.top)
-        };
-        self.follow.place(self.ui.hwnd, w, h);
+        self.follow.place(&self.ui);
         self.ui.resize();
     }
 
@@ -275,7 +262,7 @@ impl Panel {
     }
 
     pub fn tick(&mut self) -> Option<Action> {
-        if self.ui.closed.get() || !self.follow.sync(self.ui.hwnd) {
+        if self.ui.closed.get() || !self.follow.sync(&self.ui) {
             return Some(Action::Close);
         }
         if self.ui.theme_changed.replace(false) {
@@ -288,8 +275,18 @@ impl Panel {
         self.ui.events.borrow_mut().pop_front()
     }
 
-    pub fn results(&mut self, query: &str, rows: Vec<Entry>) {
-        let accepted = self.ui.data.borrow_mut().results(query, rows);
+    pub fn results(
+        &mut self,
+        query: &str,
+        rows: Vec<Entry>,
+        status: crate::sources::everything::Status,
+        elapsed: Duration,
+    ) {
+        let accepted = self
+            .ui
+            .data
+            .borrow_mut()
+            .results(query, rows, status, elapsed);
         if accepted {
             self.ui.refresh(false);
         }
@@ -480,21 +477,7 @@ impl Ui {
 
     fn position_edit(&self) {
         let edit = self.view.borrow().edit();
-        let extra = self.view.borrow().extra_height();
         unsafe {
-            if extra > 0 && self.preview.is_none() && IsIconic(self.hwnd) == 0 {
-                let mut r = RECT::default();
-                GetWindowRect(self.hwnd, &mut r);
-                SetWindowPos(
-                    self.hwnd,
-                    null_mut(),
-                    0,
-                    0,
-                    r.right - r.left,
-                    r.bottom - r.top + extra,
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
             SetWindowPos(
                 self.edit,
                 null_mut(),
@@ -835,15 +818,7 @@ impl Ui {
             1..=7 => {
                 let Some(path) = path else { return };
                 match command {
-                    1 => Action::Open(path),
-                    2 => {
-                        let p = Path::new(&path);
-                        if p.is_file() {
-                            Action::Open(p.parent().unwrap_or(p).to_string_lossy().into_owned())
-                        } else {
-                            Action::Open(path)
-                        }
-                    }
+                    1 | 2 => Action::Open(path),
                     3 => Action::Copy(path),
                     4 => Action::Paste(path),
                     5 => Action::Default(path),
@@ -908,9 +883,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             EndPaint(hwnd, &ps);
         }
         WM_SIZE => ui.resize(),
+        WM_MOVING | WM_SIZING => {
+            ui.manual_layout.set(true);
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
         WM_GETMINMAXINFO => {
-            let (x, y) = ui.view.borrow().minimum();
-            (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x, y };
+            let work = position::work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+            let view = ui.view.borrow();
+            let (cx, cy) = view.minimum();
+            let sz = position::outer_size(SIZE { cx, cy }, view.style.flags(), view.style.dpi);
+            (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT {
+                x: sz.cx.min(work.right - work.left),
+                y: sz.cy.min(work.bottom - work.top),
+            };
         }
         WM_NCHITTEST => {
             let default = DefWindowProcW(hwnd, msg, w, l);
@@ -920,22 +905,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             let p = client(hwnd, point(l));
             return ui.view.borrow().frame_hit(p).unwrap_or(HTCLIENT) as isize;
         }
-        WM_DPICHANGED => {
-            let r = *(l as *const RECT);
-            ui.restyle((w & 0xffff) as u32);
-            if ui.preview.is_some() {
-                return 0;
-            }
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
+        WM_DPICHANGED => ui.restyle((w & 0xffff) as u32),
         WM_SETTINGCHANGE | WM_THEMECHANGED => {
             ui.theme_changed.set(true);
             return DefWindowProcW(hwnd, msg, w, l);

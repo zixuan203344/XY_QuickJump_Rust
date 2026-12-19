@@ -92,9 +92,12 @@ fn content(s: &str) -> bool {
     !s.trim().is_empty() && !s.trim_start().starts_with(';')
 }
 impl Config {
+    pub fn existing() -> io::Result<Self> {
+        Ok(Self::from_text(&decode(&fs::read(home().join(CONFIG))?)?))
+    }
     pub fn load() -> io::Result<Self> {
-        match fs::read(home().join(CONFIG)) {
-            Ok(data) => Ok(Self::from_text(&decode(&data)?)),
+        match Self::existing() {
+            Ok(cfg) => Ok(cfg),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let cfg = Self::from_text(DEFAULT);
                 cfg.save()?;
@@ -188,11 +191,9 @@ impl Config {
     }
     pub fn common(&self, section: &str, exe: &str) -> Vec<Entry> {
         let clean = self.on("替换双斜杠单反斜杠双引号", false);
-        let show = self.on("失效路径显示设置", true);
         unique(
             self.lines(section)
-                .filter_map(|s| parse_entry(s, exe, clean))
-                .filter(|e| show || Path::new(&e.path).exists()),
+                .filter_map(|s| parse_entry(s, exe, clean)),
         )
     }
     pub fn add_common(&mut self, path: &str, exe: &str) {
@@ -233,7 +234,8 @@ impl Config {
 
 pub fn folder(id: &windows::core::GUID) -> Option<String> {
     unsafe {
-        let ptr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        // A redirected Desktop or Documents folder can be on an offline share.
+        let ptr = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None).ok()?;
         let text = ptr.to_string().ok();
         CoTaskMemFree(Some(ptr.0.cast()));
         text

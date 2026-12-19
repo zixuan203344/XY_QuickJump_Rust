@@ -64,7 +64,24 @@ impl<'a> WindowRule<'a> {
 }
 
 pub fn validate_window_rule(line: &str) -> Result<()> {
-    WindowRule::parse(line).map(|_| ())
+    if let Some(exception) = line.strip_prefix("例外：") {
+        let rule = WindowRule::parse(exception)?
+            .ok_or_else(|| anyhow::anyhow!("例外需要完整的窗口规则"))?;
+        ensure!(
+            rule.exe.is_some() && rule.class.is_some(),
+            "例外需要进程和类名"
+        );
+    } else {
+        WindowRule::parse(line)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub enum RuleAction {
+    Allow,
+    Block,
+    Remove,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +206,70 @@ impl Target {
             (mode, rest) = rest[i..].split_once(' ').unwrap();
         }
     }
+    // A point action targets a single window signature, never a matching
+    // process-wide or partial-title rule. Exceptions are visible in the editor.
+    fn exact_rule(&self, line: &str) -> bool {
+        let Ok(Some(rule)) = WindowRule::parse(line) else {
+            return false;
+        };
+        rule.exe
+            .as_deref()
+            .is_some_and(|s| self.exe.eq_ignore_ascii_case(s))
+            && rule
+                .class
+                .as_deref()
+                .is_some_and(|s| self.class.eq_ignore_ascii_case(s))
+            && rule.title.as_deref().unwrap_or("") == self.title.trim()
+    }
+    fn listed(&self, cfg: &Config, section: &str) -> bool {
+        let mut matched = false;
+        for line in cfg.lines(section) {
+            if let Some(except) = line.strip_prefix("例外：") {
+                if self.exact_rule(except) {
+                    return false;
+                }
+            } else if !matched && self.matches(line) {
+                matched = true;
+            }
+        }
+        matched
+    }
+    pub fn auto_blocked(&self, cfg: &Config) -> bool {
+        cfg.blocked(&self.exe) || self.listed(cfg, "窗口列表2")
+    }
+    pub fn edit_rule(&self, cfg: &mut Config, action: RuleAction) {
+        let rule = self.rule();
+        for (name, enable) in match action {
+            RuleAction::Allow => [("窗口列表1", true), ("窗口列表2", false)].as_slice(),
+            RuleAction::Block => [("窗口列表2", true)].as_slice(),
+            RuleAction::Remove => [("窗口列表1", false)].as_slice(),
+        } {
+            let mut lines: Vec<_> = cfg
+                .lines(name)
+                .filter(|s| {
+                    if let Some(except) = s.strip_prefix("例外：") {
+                        !self.exact_rule(except)
+                    } else {
+                        *enable || self.title.trim().is_empty() || !self.exact_rule(s)
+                    }
+                })
+                .map(String::from)
+                .collect();
+            let broad = lines
+                .iter()
+                .any(|s| !s.starts_with("例外：") && self.matches(s));
+            if *enable && !broad {
+                lines.push(rule.clone());
+            }
+            if !*enable && broad {
+                lines.push(format!("例外：{rule}"));
+            }
+            if !lines.iter().map(String::as_str).eq(cfg.lines(name)) {
+                cfg.set_lines(name, &lines);
+            }
+        }
+    }
+
     pub fn supported(&self, cfg: &Config) -> bool {
         if self.class == "#32770" || self.class == "Qt5QWindowIcon" {
             if dialog::detect(self.hwnd, &self.exe, &self.class) {
@@ -202,26 +283,64 @@ impl Target {
                 return false;
             }
         }
-        cfg.lines("窗口列表1").any(|s| self.matches(s))
+        self.listed(cfg, "窗口列表1")
     }
 }
 
-pub fn directory(path: &str, cfg: &Config) -> Result<String> {
+pub fn directory(path: &str, create: bool) -> Result<String> {
     let path = Path::new(path);
     ensure!(path.is_absolute(), "需要绝对目录：{}", path.display());
-    if path.is_file() {
-        return Ok(path.parent().unwrap().to_string_lossy().into_owned());
-    }
-    if !path.is_dir() && cfg.on("不存在时新建", false) {
-        fs::create_dir_all(path)?;
-    }
-    ensure!(path.is_dir(), "目录不存在或不可访问：{}", path.display());
-    Ok(path.to_string_lossy().into_owned())
+    let folder = match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => path.parent().unwrap(),
+        Ok(meta) if meta.is_dir() => path,
+        Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)?;
+            path
+        }
+        Err(e) => anyhow::bail!("无法访问目录 {}：{e}", path.display()),
+        _ => anyhow::bail!("不是目录：{}", path.display()),
+    };
+    Ok(folder.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn per_window_actions_do_not_remove_broad_rules() {
+        let t = Target {
+            hwnd: std::ptr::null_mut(),
+            pid: 1,
+            exe: "A.exe".into(),
+            class: "Picker".into(),
+            title: "保存".into(),
+        };
+        let other = Target {
+            title: "保存副本".into(),
+            ..t.clone()
+        };
+        let mut cfg =
+            Config::from_text("[窗口列表1]\n标题=保存\n[窗口列表2]\nahk_exe A.exe\n进程=B.exe");
+        assert!(t.auto_blocked(&cfg));
+        t.edit_rule(&mut cfg, RuleAction::Allow);
+        assert!(!t.auto_blocked(&cfg));
+        assert!(other.auto_blocked(&cfg));
+        assert!(cfg.lines("窗口列表2").any(|s| s == "ahk_exe A.exe"));
+        t.edit_rule(&mut cfg, RuleAction::Block);
+        assert!(t.auto_blocked(&cfg));
+        assert_eq!(
+            cfg.lines("窗口列表2").collect::<Vec<_>>(),
+            ["ahk_exe A.exe", "进程=B.exe"]
+        );
+        t.edit_rule(&mut cfg, RuleAction::Remove);
+        assert!(!t.supported(&cfg));
+        assert!(other.supported(&cfg));
+        t.edit_rule(&mut cfg, RuleAction::Allow);
+        assert!(t.supported(&cfg));
+        cfg.set("屏蔽xiaoyao程序列表", "A.exe");
+        assert!(t.auto_blocked(&cfg));
+    }
+
     #[test]
     fn rule_checks_all_fields() {
         let target = Target {

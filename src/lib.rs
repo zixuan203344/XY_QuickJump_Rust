@@ -1,6 +1,7 @@
 //! Shared data and navigation services; no dependency on the graphical frontend.
 pub mod config;
 pub mod dialog;
+pub mod path_task;
 pub mod sources;
 pub mod target;
 use anyhow::{ensure, Result};
@@ -12,12 +13,23 @@ use std::{
     time::SystemTime,
 };
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
-pub const CORE_CLASS: &str = "XYQuickJump.Rust.Core";
-pub const GUI_CLASS: &str = "XYQuickJump.Rust.Controller";
+// Both executables derive the same identity independently, including for
+// --stop/--reload. The absolute installation path must never enter a mutex name.
+fn instance_name(role: &str, dir: &Path, version: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    dir.as_os_str().to_ascii_lowercase().hash(&mut hasher);
+    format!("XYQuickJump.Rust.{role}.{version}.{:016x}", hasher.finish())
+}
+pub static CORE_CLASS: LazyLock<String> =
+    LazyLock::new(|| instance_name("Core", home(), env!("CARGO_PKG_VERSION")));
+pub static GUI_CLASS: LazyLock<String> =
+    LazyLock::new(|| instance_name("Controller", home(), env!("CARGO_PKG_VERSION")));
 pub const EVENT: u32 = WM_APP + 10;
 pub const PAUSE: u32 = WM_APP + 11;
 pub const RELOAD: u32 = WM_APP + 12;
 pub const FAILED: u32 = WM_APP + 13;
+pub const REARM: u32 = WM_APP + 14;
 pub fn window(class: &str) -> HWND {
     unsafe { FindWindowW(wide(class).as_ptr(), std::ptr::null()) }
 }
@@ -35,16 +47,12 @@ pub fn stamp() -> Option<SystemTime> {
         .modified()
         .ok()
 }
-pub fn jump(t: &target::Target, path: &str, cfg: &Config) -> Result<()> {
+/// Only pass a resolved folder here. History follows verified navigation, not
+/// resolution or the act of posting a key to another window.
+pub fn jump(t: &target::Target, folder: &str, cfg: &Config) -> Result<()> {
     ensure!(t.valid(), "目标窗口已关闭");
-    let folder = if path.contains("://") {
-        path.to_owned()
-    } else {
-        target::directory(path, cfg)?
-    };
-    ensure!(t.valid(), "目标窗口已关闭");
-    dialog::jump(t.hwnd, &folder, cfg)?;
-    config::record(&folder, cfg)?;
+    dialog::jump(t.hwnd, folder, cfg)?;
+    config::record(folder, cfg)?;
     Ok(())
 }
 pub fn default_path(cfg: &Config) -> Option<String> {
@@ -69,6 +77,13 @@ pub fn auto_path(cfg: &Config, opened: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn instance_identity_is_shared_only_by_the_same_install_and_version() {
+        let name = |dir: &str, version: &str| instance_name("Core", Path::new(dir), version);
+        assert_ne!(name(r"C:\工具", "1"), name(r"D:\工具", "1"));
+        assert_ne!(name(r"C:\工具", "1"), name(r"C:\工具", "2"));
+        assert_eq!(name(r"C:\QuickJump", "1"), name(r"c:\quickjump", "1"));
+    }
     #[test]
     fn manager_takes_precedence() {
         let mut c = Config::from_text(

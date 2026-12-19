@@ -477,10 +477,6 @@ impl View {
         l.list.y + l.row + l.foot.h + bar
     }
 
-    pub fn extra_height(&self) -> i32 {
-        (self.wrapped_minimum() - self.layout.screen.h).max(0)
-    }
-
     pub fn measure(&mut self, data: &Model, reset: bool) {
         if reset {
             self.top = 0;
@@ -570,7 +566,7 @@ impl View {
             self.line + 2,
         );
         let y = l.search.y + l.search.h + px(if s.modern { 7 } else { 3 });
-        let foot = if s.modern { self.line + px(9) } else { pad };
+        let foot = self.line + px(9);
         l.foot = Area::new(0, h - foot, w, foot);
         l.list = Area::new(pad, y, (w - pad * 2).max(1), (h - foot - y).max(1));
         l.row = if s.modern {
@@ -983,10 +979,16 @@ impl View {
                 }
             }
         }
-        if s.modern {
+        {
             c.fill(Area { h: 1, ..l.foot }, s.border, 0);
             let hint = if preview {
                 "仅供预览，保存后生效"
+            } else if data.awaiting {
+                "Everything · 正在查询…"
+            } else if data.deadline.is_some() && !data.query.is_empty() {
+                "正在筛选路径…"
+            } else if let Some(status) = data.status.as_deref() {
+                status
             } else if global && data.cfg.get("全局性菜单项功能", "复制到剪切板") == "直接打开"
             {
                 "↑↓ 选择   回车打开   Esc 关闭"

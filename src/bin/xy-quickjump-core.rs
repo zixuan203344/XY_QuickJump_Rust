@@ -19,6 +19,7 @@ use windows_sys::Win32::{
 };
 use xy_quickjump::{
     config::{hotkey, Config},
+    path_task::PathTask,
     target::Target,
     *,
 };
@@ -34,6 +35,8 @@ struct Monitor {
     local: bool,
     paused: bool,
     seen: HashMap<HWND, u32>,
+    pending: Option<(bool, PathTask)>,
+    auto_excluded: bool,
     since: Instant,
     checked: Instant,
     poll: Instant,
@@ -43,7 +46,7 @@ impl Monitor {
         let now = Instant::now();
         Ok(Self {
             hwnd,
-            gui: window(GUI_CLASS),
+            gui: window(&GUI_CLASS),
             keys: vec![],
             cfg: Config::load()?,
             modified: stamp(),
@@ -52,6 +55,8 @@ impl Monitor {
             local: false,
             paused: false,
             seen: HashMap::new(),
+            pending: None,
+            auto_excluded: false,
             since: now,
             checked: now,
             poll: now,
@@ -67,13 +72,15 @@ impl Monitor {
     fn reset(&mut self) {
         self.unbind();
         self.active = None;
+        self.pending = None;
+        self.auto_excluded = false;
         self.foreground = null_mut();
         self.local = false;
     }
     fn reload(&mut self) -> Result<()> {
         self.cfg = Config::load()?;
         self.modified = stamp();
-        self.gui = window(GUI_CLASS);
+        self.gui = window(&GUI_CLASS);
         self.reset();
         Ok(())
     }
@@ -124,7 +131,7 @@ impl Monitor {
             }
         }
     }
-    fn hotkey(&self, id: usize) -> Result<()> {
+    fn hotkey(&mut self, id: usize) -> Result<()> {
         let Some(t) = &self.active else { return Ok(()) };
         if self.paused
             || unsafe { GetForegroundWindow() } != t.hwnd
@@ -139,8 +146,12 @@ impl Monitor {
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("没有检测到打开的文件夹"))?;
             if unsafe { GetForegroundWindow() } == t.hwnd {
-                jump(t, path, &self.cfg)?;
+                self.pending = Some((
+                    false,
+                    PathTask::resolve(path.clone(), self.cfg.on("不存在时新建", false))?,
+                ));
             }
+            return Ok(());
         }
         self.send(id, t.hwnd);
         Ok(())
@@ -154,7 +165,7 @@ impl Monitor {
         if self.poll.elapsed() >= Duration::from_millis(600) {
             self.poll = Instant::now();
             self.seen.retain(|&hwnd, _| unsafe { IsWindow(hwnd) != 0 });
-            let gui = window(GUI_CLASS);
+            let gui = window(&GUI_CLASS);
             if self.gui != gui {
                 self.gui = gui;
                 self.paused = false;
@@ -197,19 +208,37 @@ impl Monitor {
             let local = t.supported(&self.cfg);
             if changed || self.local != local {
                 self.local = local;
+                self.auto_excluded = local && t.auto_blocked(&self.cfg);
                 self.bind();
             }
         }
         let t = self.active.as_ref().unwrap();
+        if let Some((automatic, task)) = &self.pending {
+            let Some(result) = task.poll() else {
+                return Ok(());
+            };
+            let automatic = *automatic;
+            self.pending = None;
+            if !t.valid() || unsafe { GetForegroundWindow() } != hwnd {
+                return Ok(());
+            }
+            let result = result.and_then(|path| jump(t, &path, &self.cfg));
+            if !automatic {
+                self.send(2, hwnd);
+                return result;
+            }
+            if let Err(e) = result {
+                self.error(&e.to_string());
+            }
+            self.finish_auto(hwnd, t.pid);
+            return Ok(());
+        }
         if !self.local
+            || self.auto_excluded
             || self.seen.get(&hwnd) == Some(&t.pid)
             || self.since.elapsed()
                 < Duration::from_millis(self.cfg.num("延迟自动弹出时间", 100).clamp(0, 60000) as u64)
         {
-            return Ok(());
-        }
-        self.seen.insert(hwnd, t.pid);
-        if self.cfg.lines("窗口列表2").any(|s| t.matches(s)) {
             return Ok(());
         }
         let opened = if self.cfg.on("自动跳转到文件管理器路径", false) {
@@ -217,19 +246,34 @@ impl Monitor {
         } else {
             vec![]
         };
-        if unsafe { GetForegroundWindow() } != hwnd {
+        let path = auto_path(&self.cfg, &opened);
+        if !t.valid() || unsafe { GetForegroundWindow() } != hwnd {
             return Ok(());
         }
-        if let Some(path) = auto_path(&self.cfg, &opened) {
-            if let Err(e) = jump(t, &path, &self.cfg) {
-                self.error(&e.to_string());
+        if let Some(path) = path {
+            match PathTask::resolve(path, self.cfg.on("不存在时新建", false)) {
+                Ok(task) => {
+                    self.pending = Some((true, task));
+                    return Ok(());
+                }
+                Err(e) => self.error(&e.to_string()),
             }
+        }
+        self.finish_auto(hwnd, t.pid);
+        Ok(())
+    }
+
+    fn finish_auto(&mut self, hwnd: HWND, pid: u32) {
+        // A focus change during source discovery, metadata or navigation must
+        // not consume a window's one automatic action.
+        if unsafe { GetForegroundWindow() } != hwnd {
+            return;
         }
         if self.cfg.on("自动弹出常驻窗口", true) || self.cfg.on("自动弹出菜单", false)
         {
             self.send(0, hwnd);
         }
-        Ok(())
+        self.seen.insert(hwnd, pid);
     }
     fn run(&mut self) -> Result<()> {
         unsafe {
@@ -249,6 +293,10 @@ impl Monitor {
                         Ok(())
                     }
                     RELOAD => self.reload(),
+                    REARM => {
+                        self.seen.remove(&(msg.wParam as HWND));
+                        Ok(())
+                    }
                     WM_CLOSE => return Ok(()),
                     _ => {
                         TranslateMessage(&msg);
@@ -272,9 +320,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
 }
 fn run() -> Result<()> {
     unsafe {
-        let class = wide(CORE_CLASS);
-        if let Some(arg) = env::args().nth(1) {
-            let hwnd = window(CORE_CLASS);
+        let class = wide(&CORE_CLASS);
+        let arg = env::args().nth(1);
+        if let Some(version) = arg
+            .as_deref()
+            .and_then(|s| s.strip_prefix("--gui-version="))
+        {
+            ensure!(
+                version == env!("CARGO_PKG_VERSION"),
+                "核心与图形程序版本不匹配"
+            );
+        } else if let Some(arg) = arg {
+            let hwnd = window(&CORE_CLASS);
             let msg = match arg.as_str() {
                 "--stop" => WM_CLOSE,
                 "--reload" => RELOAD,

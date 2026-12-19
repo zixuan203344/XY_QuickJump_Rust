@@ -2,6 +2,7 @@ use super::*;
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 struct Coordinates {
     frame: RECT,
@@ -123,6 +124,7 @@ fn bounds(target: HWND) -> RECT {
             size_of::<RECT>() as u32,
         ) != 0
             || r.right <= r.left
+            || r.bottom <= r.top
         {
             GetWindowRect(target, &mut r);
         }
@@ -141,15 +143,79 @@ pub(super) fn work_area(monitor: HMONITOR) -> RECT {
     info.rcWork
 }
 
+// Scale lengths, never virtual-desktop coordinates. Keep the source measurement
+// rather than rescaling an already rounded or work-area-limited window.
+pub(super) fn scale(n: i32, from: u32, to: u32) -> i32 {
+    ((i64::from(n) * i64::from(to) + i64::from(from) / 2) / i64::from(from)) as i32
+}
+
+pub(super) fn outer_size(client: SIZE, flags: u32, dpi: u32) -> SIZE {
+    if flags & WS_THICKFRAME == 0 {
+        return client;
+    }
+    let mut r = RECT {
+        right: client.cx,
+        bottom: client.cy,
+        ..Default::default()
+    };
+    unsafe {
+        AdjustWindowRectExForDpi(&mut r, flags, 0, WS_EX_TOOLWINDOW, dpi);
+    }
+    SIZE {
+        cx: r.right - r.left,
+        cy: r.bottom - r.top,
+    }
+}
+
+pub(super) fn fit(work: RECT, at: POINT, size: SIZE) -> Option<RECT> {
+    let w = size.cx.min(work.right - work.left);
+    let h = size.cy.min(work.bottom - work.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let left = at.x.clamp(work.left, work.right - w);
+    let top = at.y.clamp(work.top, work.bottom - h);
+    Some(RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    })
+}
+
+// Prefer the right edge. If neither side fits, overlap as little as possible.
+fn dock_x(work: RECT, parent: RECT, width: i32) -> i32 {
+    let right = work.right - parent.right;
+    if right < width && parent.left - work.left > right {
+        (parent.left - width).max(work.left)
+    } else {
+        parent.right.min(work.right - width)
+    }
+}
+
+fn dpi_for_monitor(monitor: HMONITOR, hwnd: HWND) -> u32 {
+    unsafe {
+        let (mut x, mut y) = (0, 0);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) == 0 {
+            x
+        } else {
+            GetDpiForWindow(hwnd)
+        }
+    }
+}
+
 pub(super) struct Follow {
     target: HWND,
     thread: u32,
     dock: bool,
+    parent_screen: bool,
     offset: POINT,
-    last: POINT,
+    last: RECT,
     pub origin: POINT,
     pub width: i32,
     pub height: i32,
+    width_dpi: u32,
+    height_dpi: u32,
 }
 
 impl Follow {
@@ -165,34 +231,49 @@ impl Follow {
         };
         let x = cfg.get("窗口初始坐标x", "父窗口X + 父窗口W");
         let y = cfg.get("窗口初始坐标y", "父窗口Y + 20");
-        let dock =
-            !target.is_null() && x.split_whitespace().collect::<String>() == "父窗口X+父窗口W";
+        let matches = |expr: &str, default: &str| {
+            expr.chars()
+                .filter(|ch| !ch.is_whitespace())
+                .eq(default.chars())
+        };
+        let dock = !target.is_null() && matches(x, "父窗口X+父窗口W");
         let mut origin = POINT {
             x: if dock {
                 r.left
             } else {
                 c.evaluate(x).unwrap_or(r.left)
             },
-            y: if dock && y.split_whitespace().collect::<String>() == "父窗口Y+20" {
+            y: if dock && matches(y, "父窗口Y+20") {
                 r.top + 20
             } else {
                 c.evaluate(y).unwrap_or(r.top + 20)
             },
         };
-        if target.is_null() || (!dock && origin.x == 0 && origin.y == 0) {
+        let mouse = target.is_null() || (!dock && origin.x == 0 && origin.y == 0);
+        if mouse {
             origin = c.mouse;
         }
-        // The provisional position determines the DPI assigned at CreateWindowEx.
+        let parent_screen = !mouse && (x.contains("父窗口") || y.contains("父窗口"));
+        // Only the provisional creation point is clipped. Relative expressions
+        // must recover their full offsets once the parent moves away from an edge.
+        let offset = POINT {
+            x: origin.x.saturating_sub(r.left),
+            y: origin.y.saturating_sub(r.top),
+        };
         let monitor = unsafe {
-            if dock {
+            if parent_screen {
                 MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST)
             } else {
                 MonitorFromPoint(origin, MONITOR_DEFAULTTONEAREST)
             }
         };
         let work = work_area(monitor);
-        origin.x = origin.x.clamp(work.left, (work.right - 1).max(work.left));
-        origin.y = origin.y.clamp(work.top, (work.bottom - 1).max(work.top));
+        if let Some(r) = fit(work, origin, SIZE { cx: 1, cy: 1 }) {
+            origin = POINT {
+                x: r.left,
+                y: r.top,
+            };
+        }
         Self {
             target,
             thread: if target.is_null() {
@@ -201,11 +282,9 @@ impl Follow {
                 unsafe { GetWindowThreadProcessId(target, null_mut()) }
             },
             dock,
-            offset: POINT {
-                x: if dock { 0 } else { origin.x - r.left },
-                y: origin.y - r.top,
-            },
-            last: origin,
+            parent_screen,
+            offset,
+            last: RECT::default(),
             origin,
             width: c
                 .evaluate(cfg.get("窗口初始宽度", "300"))
@@ -215,35 +294,128 @@ impl Follow {
                 .evaluate(cfg.get("窗口初始高度", "360"))
                 .unwrap_or(360)
                 .clamp(160, 16384),
+            width_dpi: 96,
+            height_dpi: 96,
         }
     }
 
-    pub fn place(&mut self, hwnd: HWND, width: i32, height: i32) {
-        unsafe {
-            let work = work_area(MonitorFromPoint(self.origin, MONITOR_DEFAULTTONEAREST));
-            let width = width.min(work.right - work.left);
-            let height = height.min(work.bottom - work.top);
-            if self.target.is_null() {
-                self.last.x = self.origin.x.min(work.right - width);
-                self.last.y = self.origin.y.min(work.bottom - height);
+    pub fn place(&mut self, ui: &Ui) {
+        ui.manual_layout.set(false);
+        self.sync(ui);
+    }
+
+    fn preferred(&self, dpi: u32) -> SIZE {
+        SIZE {
+            cx: scale(self.width, self.width_dpi, dpi),
+            cy: scale(self.height, self.height_dpi, dpi),
+        }
+    }
+
+    fn anchor(&self, x: i32, y: i32) -> POINT {
+        POINT {
+            x: x.saturating_add(self.offset.x),
+            y: y.saturating_add(self.offset.y),
+        }
+    }
+
+    fn layout(&mut self, work: RECT, frame: RECT, size: SIZE, drag: Option<RECT>) -> Option<RECT> {
+        let edge = if self.dock {
+            dock_x(work, frame, size.cx)
+        } else {
+            frame.left
+        };
+        if let Some(now) = drag {
+            if now.left != self.last.left {
+                self.offset.x = now.left - edge;
             }
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                self.last.x,
-                self.last.y,
-                width,
-                height,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-            self.sync(hwnd);
+            if now.top != self.last.top {
+                self.offset.y = now.top - frame.top;
+            }
+        }
+        let r = fit(work, self.anchor(edge, frame.top), size)?;
+        self.last = r;
+        Some(r)
+    }
+
+    fn position(&mut self, ui: &Ui, frame: RECT) {
+        let hwnd = ui.hwnd;
+        let mut now = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut now) } == 0 {
+            return;
+        }
+        // Only a native move/size operation changes the saved preferences.
+        // Windows can itself reposition us on DPI, taskbar or display changes.
+        let manual = ui.manual_layout.replace(false);
+        if manual {
+            let mut client = RECT::default();
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            if unsafe { GetClientRect(hwnd, &mut client) } != 0 {
+                if now.right - now.left != self.last.right - self.last.left {
+                    self.width = client.right;
+                    self.width_dpi = dpi;
+                }
+                if now.bottom - now.top != self.last.bottom - self.last.top {
+                    self.height = client.bottom;
+                    self.height_dpi = dpi;
+                }
+            }
+        }
+        let monitor = unsafe {
+            if self.parent_screen {
+                MonitorFromWindow(self.target, MONITOR_DEFAULTTONEAREST)
+            } else if self.target.is_null() && self.last.right > self.last.left {
+                // After a drag the largest part, not necessarily the top-left
+                // corner, is on the selected display. Keep it there next tick.
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            } else {
+                let at = if manual {
+                    POINT {
+                        x: now.left,
+                        y: now.top,
+                    }
+                } else {
+                    self.anchor(frame.left, frame.top)
+                };
+                MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST)
+            }
+        };
+        let work = work_area(monitor);
+        let dpi = dpi_for_monitor(monitor, hwnd);
+        let mut client = self.preferred(dpi);
+        let size = {
+            let view = ui.view.borrow();
+            let (w, h) = view.minimum();
+            let style = &view.style;
+            client.cx = client.cx.max(scale(w, style.dpi, dpi));
+            client.cy = client.cy.max(scale(h, style.dpi, dpi));
+            outer_size(client, style.flags(), dpi)
+        };
+        let Some(r) = self.layout(work, frame, size, manual.then_some(now)) else {
+            return;
+        };
+        if (now.left, now.top, now.right, now.bottom) != (r.left, r.top, r.right, r.bottom) {
+            unsafe {
+                // The old monitor's WM_GETMINMAXINFO can be larger than the new
+                // work area. This rectangle already includes the destination limits.
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                );
+            }
         }
     }
 
-    pub fn sync(&mut self, hwnd: HWND) -> bool {
+    pub fn sync(&mut self, ui: &Ui) -> bool {
+        let hwnd = ui.hwnd;
         let parent = self.target;
         unsafe {
             if parent.is_null() {
+                self.position(ui, RECT::default());
                 if IsWindowVisible(hwnd) == 0 {
                     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
@@ -268,53 +440,7 @@ impl Follow {
                 }
                 return true;
             }
-            let mut now = RECT::default();
-            GetWindowRect(hwnd, &mut now);
-            // Measure manual movement against the last requested position, not against
-            // the parent's edge. Otherwise clamping on one monitor causes permanent drift.
-            self.offset.x += now.left - self.last.x;
-            self.offset.y += now.top - self.last.y;
-            let r = bounds(parent);
-            let w = now.right - now.left;
-            let h = now.bottom - now.top;
-            let mut pos = POINT {
-                x: r.left + self.offset.x,
-                y: r.top + self.offset.y,
-            };
-            let monitor = if self.dock {
-                MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST)
-            } else {
-                MonitorFromPoint(pos, MONITOR_DEFAULTTONEAREST)
-            };
-            let area = work_area(monitor);
-            let max_x = (area.right - w).max(area.left);
-            let max_y = (area.bottom - h).max(area.top);
-            if self.dock {
-                let edge = if r.right > max_x && r.left - w >= area.left {
-                    r.left - w
-                } else {
-                    r.right.min(max_x)
-                };
-                pos.x = edge + self.offset.x;
-            }
-            pos.x = pos.x.clamp(area.left, max_x);
-            pos.y = pos.y.clamp(area.top, max_y);
-            if pos.x != now.left || pos.y != now.top {
-                SetWindowPos(
-                    hwnd,
-                    null_mut(),
-                    pos.x,
-                    pos.y,
-                    0,
-                    0,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
-                );
-                GetWindowRect(hwnd, &mut now);
-            }
-            self.last = POINT {
-                x: now.left,
-                y: now.top,
-            };
+            self.position(ui, bounds(parent));
             if IsWindowVisible(hwnd) == 0 {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
@@ -351,6 +477,109 @@ impl Follow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn docking_prefers_right_then_left_then_smallest_overlap() {
+        let work = rect(-1880, -900, 0, 120);
+        let frame = |x, right| rect(x, -300, right, 100);
+        assert_eq!(dock_x(work, frame(-1300, -300), 300), -300);
+        assert_eq!(dock_x(work, frame(-1580, -299), 300), -1880);
+        assert_eq!(dock_x(work, frame(-1700, -100), 300), -1880);
+        assert_eq!(dock_x(work, frame(-1870, -100), 300), -300);
+        assert_eq!(dock_x(work, work, 300), -300);
+    }
+
+    #[test]
+    fn moving_between_stacked_monitors_preserves_unclipped_size_and_offset() {
+        let large = rect(-100, 40, 1820, 1080);
+        let small = rect(-460, -650, 0, -48);
+        let mut panel = Follow {
+            target: null_mut(),
+            thread: 0,
+            dock: true,
+            parent_screen: true,
+            offset: POINT { x: 0, y: 20 },
+            last: RECT::default(),
+            origin: POINT::default(),
+            width: 301,
+            height: 361,
+            width_dpi: 96,
+            height_dpi: 96,
+        };
+        let place = |panel: &mut Follow, work, frame, dpi, drag| {
+            let r = panel
+                .layout(work, frame, panel.preferred(dpi), drag)
+                .unwrap();
+            (r.left, r.top, r.right, r.bottom)
+        };
+        let frame = rect(100, 100, 900, 600);
+        let upper = rect(-450, -200, -20, 300);
+        assert_eq!(
+            place(&mut panel, large, frame, 120, None),
+            (900, 120, 1276, 571)
+        );
+        assert_eq!(
+            place(&mut panel, small, upper, 192, None),
+            (-460, -650, 0, -48)
+        );
+        assert_eq!(
+            place(&mut panel, large, frame, 120, None),
+            (900, 120, 1276, 571)
+        );
+        // A manual drag survives a round trip through a screen too small for any offset.
+        let drag = rect(942, 108, 1318, 559);
+        assert_eq!(
+            place(&mut panel, large, frame, 120, Some(drag)),
+            (942, 108, 1318, 559)
+        );
+        assert_eq!(
+            place(&mut panel, small, upper, 192, None),
+            (-460, -650, 0, -48)
+        );
+        assert_eq!(
+            place(&mut panel, large, frame, 120, None),
+            (942, 108, 1318, 559)
+        );
+        // A manual resize is measured in physical pixels at that monitor's DPI.
+        panel.width = 457;
+        panel.width_dpi = 144;
+        assert_eq!(
+            place(&mut panel, large, frame, 96, None),
+            (942, 108, 1247, 469)
+        );
+        assert_eq!(
+            place(&mut panel, large, frame, 144, None),
+            (942, 108, 1399, 650)
+        );
+    }
+
+    #[test]
+    fn fit_clamps_both_axes_without_requiring_a_primary_monitor_origin() {
+        let work = rect(1960, -810, 2840, -10);
+        let size = SIZE { cx: 250, cy: 330 };
+        let a = fit(
+            work,
+            POINT {
+                x: i32::MIN,
+                y: -900,
+            },
+            size,
+        )
+        .unwrap();
+        assert_eq!((a.left, a.top), (1960, -810));
+        let b = fit(work, POINT { x: i32::MAX, y: 50 }, size).unwrap();
+        assert_eq!((b.right, b.bottom), (2840, -10));
+        assert!(fit(RECT::default(), POINT::default(), size).is_none());
+    }
 
     #[test]
     fn expression_handles_secondary_screen_and_invalid_input() {
