@@ -219,14 +219,14 @@ impl Form {
                     (
                         10,
                         "自动弹出（白名单）",
-                        "补充非标准对话框，每行一个窗口。",
+                        "补充未识别的对话框，每行一条。",
                         PICK_ALLOW,
                         "窗口列表1",
                     ),
                     (
                         165,
                         "屏蔽自动弹出（黑名单）",
-                        "例如：ahk_exe IDMan.exe",
+                        "禁用自动弹出和跳转，保留热键。",
                         PICK_BLOCK,
                         "窗口列表2",
                     ),
@@ -250,7 +250,7 @@ impl Form {
                     [176, 347, 551, 26],
                 )?;
                 self.label(
-                    "先移开设置窗口，再按「点选窗口」并单击目标。按 Esc 可取消。",
+                    "推荐：进程=示例.exe | 类名=#32770 | 标题=打开。可点选窗口，Esc 取消。",
                     [176, 380, 551, 22],
                 )?;
             }
@@ -441,31 +441,40 @@ impl Form {
                 self.choice(
                     cfg,
                     "深浅主题切换",
-                    "主题",
+                    "明暗模式",
                     &["跟随系统", "浅色", "深色"],
                     [460, 41, 267],
                 )?;
-                self.section("颜色与字体", 84)?;
-                self.color_field(cfg, "菜单背景颜色", "菜单背景色", 0, [176, 113, 266])?;
-                self.color_field(cfg, "现代UI强调色", "现代强调色", 1, [460, 113, 267])?;
-                self.color_field(cfg, "窗口背景颜色", "窗口背景色", 2, [176, 146, 266])?;
-                self.color_field(cfg, "窗口字体颜色", "文字颜色", 3, [460, 146, 267])?;
-                self.font_field(cfg, [176, 179, 266])?;
+                let names = super::PALETTES.map(|p| p.name);
+                self.choice(cfg, crate::palette::KEY, "配色主题", &names, [176, 74, 266])?;
+                for (i, name) in names[1..].iter().enumerate() {
+                    self.button(
+                        name,
+                        super::SWATCH + i as i32,
+                        [460 + i as i32 * 45, 74, 42, 26],
+                    )?;
+                }
+                self.section("颜色与字体", 115)?;
+                self.color_field(cfg, "菜单背景颜色", "菜单背景色", 0, [176, 144, 266])?;
+                self.color_field(cfg, "现代UI强调色", "现代强调色", 1, [460, 144, 267])?;
+                self.color_field(cfg, "窗口背景颜色", "窗口背景色", 2, [176, 177, 266])?;
+                self.color_field(cfg, "窗口字体颜色", "文字颜色", 3, [460, 177, 267])?;
+                self.font_field(cfg, [176, 210, 266])?;
                 self.field(
                     cfg,
                     "窗口字体大小",
                     "字号",
                     "9",
                     Number(6, 36),
-                    [460, 179, 267],
+                    [460, 210, 267],
                 )?;
                 self.label(
-                    "点击选色或输入 RRGGBB。字体可输入名称自动补全，留空使用默认值。",
-                    [176, 216, 551, 24],
+                    "手动颜色优先，清空后恢复主题色。字体可输入名称自动补全。",
+                    [176, 246, 551, 24],
                 )?;
-                self.section("透明度", 252)?;
+                self.section("透明度", 278)?;
                 self.opacity_fields(cfg)?;
-                self.label("255 表示完全不透明，数值越小越透明。\r\n悬停在数值框上滚动，每格调整 1；按住 Ctrl 每格调整 5。",[176,322,551,54])?;
+                self.label("255 表示完全不透明，数值越小越透明。\r\n悬停在数值框上滚动，每格调整 1；按住 Ctrl 每格调整 5。",[176,346,551,52])?;
             }
             Page::Buttons => {
                 self.section("跟随窗口顶部按钮", 12)?;

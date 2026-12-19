@@ -5,6 +5,7 @@ mod search;
 mod theme;
 mod widgets;
 
+use crate::palette::{self, PALETTES};
 use crate::panel::Preview;
 use crate::{
     config::{hotkey, Config},
@@ -21,9 +22,9 @@ use std::{
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::Gdi::*,
-        System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_OWNERDRAW, Threading::*},
+        System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_OWNERDRAW},
         UI::{
             Controls::{
                 EM_GETMODIFY, EM_LIMITTEXT, EM_REPLACESEL, EM_SCROLLCARET, EM_SETCUEBANNER,
@@ -49,6 +50,8 @@ const STYLE: u32 = WS_POPUP
     | WS_MAXIMIZEBOX
     | WS_THICKFRAME
     | DS_MODALFRAME as u32;
+const SWATCH: i32 = 100;
+const SWATCHES: std::ops::Range<i32> = SWATCH..SWATCH + PALETTES.len() as i32 - 1;
 const SEARCH: i32 = 90;
 const RESULTS: i32 = 91;
 const PREVIEW_CHANGED: u32 = WM_APP + 2;
@@ -243,6 +246,7 @@ impl Drop for Form {
         unsafe {
             self.preview.take();
             layout::detach(self.hwnd);
+            theme::select(self.hwnd, palette::DEFAULT);
             DestroyWindow(self.hwnd);
             for font in [self.font, self.heading_font] {
                 if !font.is_null() {
@@ -547,7 +551,7 @@ impl Form {
         cfg: &Config,
         key: &'static str,
         label: &str,
-        items: &'static [&'static str],
+        items: &[&'static str],
         [x, y, w]: [i32; 3],
     ) -> Result<()> {
         self.caption(label, x, y, 112)?;
@@ -610,6 +614,7 @@ impl Form {
             DestroyWindow(child);
         }
         self.fields.clear();
+        theme::select(self.hwnd, cfg.get(palette::KEY, palette::DEFAULT));
         self.sync_tabs();
         let reset = GetDlgItem(self.hwnd, RESET);
         EnableWindow(
@@ -776,6 +781,15 @@ impl Form {
                         if key == "界面风格" {
                             self.sync_opacity();
                         }
+                        if key == palette::KEY {
+                            theme::select(self.hwnd, &window_text(msg.lParam as HWND));
+                            RedrawWindow(
+                                self.hwnd,
+                                null(),
+                                null_mut(),
+                                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                            );
+                        }
                         let old = preview_inset(self.hwnd);
                         preview.update(key, |cfg| {
                             // Incomplete values during typing keep the last valid preview.
@@ -888,6 +902,11 @@ impl Form {
                             Err(e) => self.error(&format!("无法保存个人配置.ini：{e}")),
                         }
                     }
+                }
+                _ if SWATCHES.contains(&id) => {
+                    let combo = self.input(palette::KEY);
+                    SendMessageW(combo, CB_SETCURSEL, (id - SWATCH + 1) as usize, 0);
+                    PostMessageW(self.hwnd, PREVIEW_CHANGED, 0, combo as isize);
                 }
                 SEARCH => self.filter_settings(&mut draft)?,
                 RESULTS => self.open_result(&draft)?,
@@ -1010,7 +1029,11 @@ impl Field {
                         text.lines().any(|line| header(line) == Some("基础配置")),
                         "配置中缺少 [基础配置] 节，请检查后重试。"
                     );
-                    *cfg = Config::from_text(&text);
+                    let edited = Config::from_text(&text);
+                    for section in ["窗口列表1", "窗口列表2"] {
+                        validate_rules(section, edited.lines(section))?;
+                    }
+                    *cfg = edited;
                 } else {
                     let mut lines = Vec::new();
                     for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1019,6 +1042,9 @@ impl Field {
                             "列表中不能插入 INI 节名。请在「高级配置」页编辑完整配置。"
                         );
                         lines.push(line.to_owned());
+                    }
+                    if matches!(key, "窗口列表1" | "窗口列表2") {
+                        validate_rules(key, lines.iter().map(String::as_str))?;
                     }
                     cfg.set_lines(key, &lines);
                 }
@@ -1078,31 +1104,32 @@ unsafe fn choose_directory(owner: HWND) -> Result<Option<String>> {
     Ok(Some(path?))
 }
 
+fn validate_rules<'a>(section: &str, lines: impl Iterator<Item = &'a str>) -> Result<()> {
+    let group = if section == "窗口列表1" {
+        "白名单"
+    } else {
+        "黑名单"
+    };
+    for (i, line) in lines.enumerate() {
+        xy_quickjump::target::validate_window_rule(line)
+            .map_err(|e| anyhow::anyhow!("{group}第 {} 条规则：{e}\n{line}", i + 1))?;
+    }
+    Ok(())
+}
+
 unsafe fn window_rule(point: POINT, settings: HWND) -> Result<String> {
     let hwnd = GetAncestor(WindowFromPoint(point), GA_ROOT);
     ensure!(
         !hwnd.is_null() && hwnd != settings,
         "请先将设置窗口移开，再点选目标窗口。"
     );
-    let mut pid = 0;
-    GetWindowThreadProcessId(hwnd, &mut pid);
-    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-    ensure!(!process.is_null(), "无法读取目标程序，请检查访问权限。");
-    let mut path = vec![0u16; 32768];
-    let mut n = path.len() as u32;
-    let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut n);
-    CloseHandle(process);
-    ensure!(ok != 0, "无法获取目标程序名称。");
-    let path = String::from_utf16_lossy(&path[..n as usize]);
-    let exe = path.rsplit('\\').next().unwrap_or(&path);
-    let mut class = [0u16; 256];
-    let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-    ensure!(n > 0, "无法获取窗口类名。");
-    let class = String::from_utf16_lossy(&class[..n as usize]);
-    let title = window_text(hwnd).replace(['\r', '\n'], " ");
-    Ok(format!("{title} ahk_class {class} ahk_exe {exe}")
-        .trim_start()
-        .to_owned())
+    let target =
+        crate::Target::read(hwnd).ok_or_else(|| anyhow::anyhow!("请点选其他程序的窗口。"))?;
+    ensure!(
+        !target.exe.is_empty() && !target.class.is_empty(),
+        "无法读取窗口类名或进程名，请检查访问权限。"
+    );
+    Ok(target.rule())
 }
 
 unsafe fn record_key(key: u16) -> Option<String> {

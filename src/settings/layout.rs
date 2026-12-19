@@ -86,6 +86,13 @@ impl Space {
         } else if matches!(id, RESET | RESET_ALL | IDOK | IDCANCEL) {
             left += self.extra_w;
             top += dy;
+        } else if SWATCHES.contains(&id) {
+            let i = id - SWATCH;
+            let count = PALETTES.len() as i32 - 1;
+            let available = dx - dx / 2;
+            left += dx / 2 + i * available / count;
+            width += (i + 1) * available / count - i * available / count;
+            top += (y - 16) * dy.min(self.px(120)) / 370;
         } else if id == RESULTS {
             width += dx;
             height += dy;

@@ -3,6 +3,7 @@
 mod desktop;
 mod icon;
 mod menu;
+mod palette;
 mod panel;
 mod settings;
 use xy_quickjump::{

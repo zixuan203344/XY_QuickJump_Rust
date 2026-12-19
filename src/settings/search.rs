@@ -291,12 +291,12 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
             (
                 "窗口列表1",
                 "自动弹出（白名单）",
-                "允许 点选窗口 ahk_class ahk_exe",
+                "允许 点选窗口 标题 类名 进程 ahk_class ahk_exe",
             ),
             (
                 "窗口列表2",
                 "屏蔽自动弹出（黑名单）",
-                "阻止 点选窗口 ahk_class ahk_exe",
+                "阻止 点选窗口 标题 类名 进程 ahk_class ahk_exe",
             ),
             (
                 "屏蔽xiaoyao程序列表",
@@ -361,7 +361,16 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
         ],
         Page::Appearance => &[
             ("界面风格", "界面风格", "现代 经典"),
-            ("深浅主题切换", "主题", "跟随系统 浅色 深色 暗色 夜间模式"),
+            (
+                palette::KEY,
+                "配色主题",
+                "界面风格 默认 晴海 松石 紫藤 琥珀 蔷薇 青苔 蓝 绿 紫 橙 粉",
+            ),
+            (
+                "深浅主题切换",
+                "明暗模式",
+                "主题 跟随系统 浅色 深色 暗色 夜间模式",
+            ),
             ("菜单背景颜色", "菜单背景色", "选色 RGB"),
             ("现代UI强调色", "现代强调色", "颜色 选色 RGB"),
             ("窗口背景颜色", "窗口背景色", "选色 RGB"),

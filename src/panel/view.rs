@@ -1,4 +1,5 @@
 use super::*;
+use crate::palette::{self, mix, PALETTES};
 use model::title;
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
@@ -18,17 +19,8 @@ fn system_dark() -> bool {
     }
 }
 
-fn bgr(rgb: u32) -> u32 {
-    rgb.swap_bytes() >> 8
-}
-
 fn color(text: &str, fallback: u32) -> u32 {
     crate::colorref(text).unwrap_or(fallback)
-}
-
-fn mix(base: u32, tint: u32, parts: u32) -> u32 {
-    let channel = |mask: u32| ((base & mask) * (16 - parts) + (tint & mask) * parts) / 16 & mask;
-    channel(0xff) | channel(0xff00) | channel(0xff0000)
 }
 
 #[derive(PartialEq, Eq)]
@@ -61,34 +53,29 @@ impl Style {
             _ => system_dark(),
         };
         let modern = cfg.get("界面风格", "现代") != "经典";
-        let default_bg = match (dark, modern) {
-            (true, true) => bgr(0x1e2128),
-            (true, false) => bgr(0x202020),
-            (false, true) => bgr(0xf7f8fa),
-            (false, false) => unsafe { GetSysColor(COLOR_WINDOW) },
-        };
-        let bg = color(cfg.get("窗口背景颜色", ""), default_bg);
-        let fg = color(
-            cfg.get("窗口字体颜色", ""),
-            bgr(if dark { 0xe7eaf0 } else { 0x1f2329 }),
-        );
-        let accent = if modern {
-            color(
-                cfg.get("现代UI强调色", ""),
-                bgr(if dark { 0x78acff } else { 0x2864dc }),
-            )
-        } else {
-            unsafe { GetSysColor(COLOR_HIGHLIGHT) }
-        };
-        let surface = if modern {
+        let index = palette::index(cfg.get(palette::KEY, palette::DEFAULT));
+        let scheme = &PALETTES[index];
+        let tones = if dark { scheme.dark } else { scheme.light };
+        // Preserve the system colors of the original classic style for old INIs.
+        let default_bg = if !modern && index == 0 {
             if dark {
-                bgr(0x262b34)
+                0x202020
             } else {
-                bgr(0xffffff)
+                unsafe { GetSysColor(COLOR_WINDOW) }
             }
         } else {
-            bg
+            tones.background
         };
+        let bg = color(cfg.get("窗口背景颜色", ""), default_bg);
+        let fg = color(cfg.get("窗口字体颜色", ""), tones.text);
+        let accent = if modern {
+            color(cfg.get("现代UI强调色", ""), tones.accent)
+        } else if index == 0 {
+            unsafe { GetSysColor(COLOR_HIGHLIGHT) }
+        } else {
+            tones.accent
+        };
+        let surface = if modern { tones.surface } else { bg };
         let alpha = if modern {
             match cfg.num("现代UI透明度", 255) {
                 a @ 200..=254 => a as u8,

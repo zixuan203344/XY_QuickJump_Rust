@@ -20,7 +20,36 @@ const FOOT: u32 = rgb(0xf8fafc);
 const TEXT: u32 = rgb(0x1c304a);
 const MUTED: u32 = rgb(0x596b80);
 const LINE: u32 = rgb(0xdce4ee);
-const BLUE: u32 = rgb(0x195cc7);
+const PALETTE_ID: *const u16 = w!("XYQuickJump.SettingsPalette");
+
+pub(super) unsafe fn select(hwnd: HWND, name: &str) {
+    let index = palette::index(name);
+    if index == 0 {
+        RemovePropW(hwnd, PALETTE_ID);
+    } else {
+        SetPropW(hwnd, PALETTE_ID, index as _);
+    }
+}
+
+unsafe fn active(hwnd: HWND) -> usize {
+    GetPropW(hwnd, PALETTE_ID) as usize
+}
+
+fn accent(index: usize) -> u32 {
+    if index == 0 {
+        rgb(0x195cc7)
+    } else {
+        PALETTES[index].light.accent
+    }
+}
+
+fn rail(index: usize) -> u32 {
+    if index == 0 {
+        RAIL
+    } else {
+        PALETTES[index].light.background
+    }
+}
 
 unsafe fn px(hwnd: HWND, n: i32) -> i32 {
     let scale = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i32;
@@ -44,7 +73,7 @@ pub(super) unsafe fn background(hwnd: HWND, dc: HDC) {
             right: sidebar,
             ..r
         },
-        RAIL,
+        rail(active(hwnd)),
     );
     fill(
         dc,
@@ -103,7 +132,7 @@ pub(super) unsafe fn heading(hwnd: HWND, l: LPARAM) -> isize {
     let mut r = item.rcItem;
     let saved = SaveDC(dc);
     if item.CtlID == BRAND as u32 {
-        fill(dc, r, RAIL);
+        fill(dc, r, rail(active(hwnd)));
         let icon = SendMessageW(hwnd, WM_GETICON, ICON_BIG as usize, 0);
         let size = px(hwnd, 28);
         DrawIconEx(
@@ -121,7 +150,7 @@ pub(super) unsafe fn heading(hwnd: HWND, l: LPARAM) -> isize {
         text(dc, item.hwndItem, r, TEXT, DT_LEFT);
     } else {
         fill(dc, r, WHITE);
-        let width = text(dc, item.hwndItem, r, BLUE, DT_LEFT);
+        let width = text(dc, item.hwndItem, r, accent(active(hwnd)), DT_LEFT);
         r.left += width + px(hwnd, 12);
         r.top = (r.top + r.bottom) / 2;
         r.bottom = r.top + 1;
@@ -146,7 +175,9 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
     let group = (GROUP..GROUP + 6).contains(&id);
     let foot = matches!(id, IDOK | IDCANCEL | RESET | RESET_ALL);
     let color = (widgets::PICK..widgets::PICK + 4).contains(&id);
+    let swatch = SWATCHES.contains(&id);
     if !(nav
+        || swatch
         || group
         || foot
         || color
@@ -161,8 +192,10 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
     let selected = (nav || group) && SendMessageW(child, BM_GETCHECK, 0, 0) != 0;
     let hot = state & CDIS_HOT != 0;
     let pressed = state & CDIS_SELECTED != 0;
+    let index = active(hwnd);
+    let accent = accent(index);
     let base = if nav {
-        RAIL
+        rail(index)
     } else if foot {
         FOOT
     } else {
@@ -170,19 +203,32 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
     };
     let (bg, border, ink) = if state & CDIS_DISABLED != 0 {
         (base, LINE, rgb(0x96a2b1))
+    } else if swatch {
+        let n = (id - SWATCH + 1) as usize;
+        let colors = PALETTES[n].light;
+        if n == index || pressed || hot {
+            (colors.accent, colors.accent, WHITE)
+        } else {
+            (colors.background, colors.background, colors.accent)
+        }
     } else if id == IDOK {
         let c = if pressed {
-            rgb(0x114895)
+            palette::mix(accent, 0, 4)
         } else if hot {
-            rgb(0x2572e9)
+            palette::mix(accent, WHITE, 1)
         } else {
-            BLUE
+            accent
         };
         (c, c, WHITE)
     } else if selected {
-        (rgb(0xdceaff), rgb(0xdceaff), BLUE)
+        let fill = palette::mix(base, accent, 2);
+        (fill, fill, accent)
     } else if pressed || hot {
-        (rgb(0xeaf2ff), rgb(0x9dbded), BLUE)
+        (
+            palette::mix(WHITE, accent, 1),
+            palette::mix(WHITE, accent, 6),
+            accent,
+        )
     } else if nav {
         (base, base, TEXT)
     } else {
@@ -205,7 +251,7 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
                 top: px(hwnd, 7),
                 bottom: r.bottom - px(hwnd, 7),
             };
-            fill(dc, marker, BLUE);
+            fill(dc, marker, accent);
         }
         r.left += px(hwnd, 17);
     }
