@@ -1,0 +1,286 @@
+use crate::{config::Config, wide, Target};
+use anyhow::{ensure, Result};
+use std::{
+    env, io,
+    mem::{size_of, zeroed},
+    path::Path,
+    ptr::{null, null_mut},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    System::{DataExchange::*, LibraryLoader::*, Memory::*, Registry::*, Threading::*},
+    UI::{Shell::*, WindowsAndMessaging::*},
+};
+use xy_quickjump::GUI_CLASS as CLASS;
+
+pub const TRAY: u32 = WM_APP + 1;
+pub const SETTINGS: u32 = WM_APP + 2;
+pub const UPDATE: u32 = WM_APP + 3;
+pub fn alert(text: &str) {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(text).as_ptr(),
+            wide("XY 快速跳转").as_ptr(),
+            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+        );
+    }
+}
+fn check(ok: i32) -> io::Result<()> {
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn open(path: &Path) -> Result<()> {
+    ensure!(path.is_dir(), "目录不存在：{}", path.display());
+    shell("open", path)
+}
+fn shell(verb: &str, path: &Path) -> Result<()> {
+    unsafe {
+        let code = ShellExecuteW(
+            null_mut(),
+            wide(verb).as_ptr(),
+            wide(&path.to_string_lossy()).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as isize;
+        ensure!(code > 32, "启动失败（{code}）：{}", path.display());
+        Ok(())
+    }
+}
+pub fn elevate(cfg: &Config) -> Result<bool> {
+    if cfg.on("管理员启动", false) && unsafe { IsUserAnAdmin() } == 0 {
+        shell("runas", &env::current_exe()?)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+pub fn startup(cfg: &Config) -> io::Result<()> {
+    unsafe {
+        let enabled = cfg.on("开机自启", false);
+        let exe = if cfg.on("只保留核心后台", false) {
+            crate::home().join("xy-quickjump-core.exe")
+        } else {
+            env::current_exe()?
+        };
+        let mut key = null_mut();
+        let code = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            wide(r"Software\Microsoft\Windows\CurrentVersion\Run").as_ptr(),
+            0,
+            null(),
+            0,
+            KEY_SET_VALUE,
+            null(),
+            &mut key,
+            null_mut(),
+        );
+        if code != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        let name = wide("XYQuickJumpRust");
+        let code = if enabled {
+            let cmd = wide(&format!("\"{}\"", exe.display()));
+            RegSetValueExW(
+                key,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                cmd.as_ptr().cast(),
+                (cmd.len() * 2) as u32,
+            )
+        } else {
+            RegDeleteValueW(key, name.as_ptr())
+        };
+        RegCloseKey(key);
+        if code == ERROR_SUCCESS || (!enabled && code == ERROR_FILE_NOT_FOUND) {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(code as i32))
+        }
+    }
+}
+
+pub fn copy(owner: HWND, text: &str) -> io::Result<()> {
+    unsafe {
+        let text = wide(text);
+        check(OpenClipboard(owner))?;
+        let result = (|| {
+            let mem = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2);
+            if mem.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let data = GlobalLock(mem).cast::<u16>();
+            if !data.is_null() {
+                std::ptr::copy_nonoverlapping(text.as_ptr(), data, text.len());
+                GlobalUnlock(mem);
+                if EmptyClipboard() != 0 && !SetClipboardData(13, mem).is_null() {
+                    return Ok(());
+                }
+            }
+            let err = io::Error::last_os_error();
+            GlobalFree(mem);
+            Err(err)
+        })();
+        CloseClipboard();
+        result
+    }
+}
+pub fn paste(target: &Target) -> Result<()> {
+    unsafe {
+        ensure!(target.valid(), "目标窗口已关闭");
+        SetForegroundWindow(target.hwnd);
+        let mut info: GUITHREADINFO = zeroed();
+        info.cbSize = size_of::<GUITHREADINFO>() as u32;
+        check(GetGUIThreadInfo(
+            GetWindowThreadProcessId(target.hwnd, null_mut()),
+            &mut info,
+        ))?;
+        ensure!(
+            !info.hwndFocus.is_null() && GetAncestor(info.hwndFocus, GA_ROOT) == target.hwnd,
+            "请先选中目标输入框"
+        );
+        check(PostMessageW(info.hwndFocus, WM_PASTE, 0, 0))?;
+        Ok(())
+    }
+}
+fn taskbar_message() -> u32 {
+    static MSG: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| unsafe {
+        RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())
+    });
+    *MSG
+}
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // Shell callbacks are sent synchronously. Dispatch through the outer loop to avoid
+    // borrowing the application recursively inside TrackPopupMenu and Ole calls.
+    match msg {
+        TRAY => {
+            PostMessageW(hwnd, UPDATE, w, l);
+            0
+        }
+        m if m >= 0xc000 && m == taskbar_message() => {
+            PostMessageW(hwnd, m, 0, 0);
+            0
+        }
+        WM_CLOSE | WM_ENDSESSION => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+pub struct Desktop {
+    pub hwnd: HWND,
+    icon: NOTIFYICONDATAW,
+    visible: bool,
+    pub taskbar: u32,
+    _mutex: HANDLE,
+}
+impl Desktop {
+    pub fn create() -> Result<Option<Self>> {
+        unsafe {
+            let class = wide(CLASS);
+            let mutex = CreateMutexW(null(), 0, class.as_ptr());
+            if mutex.is_null() {
+                return Err(io::Error::last_os_error().into());
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(mutex);
+                let other = FindWindowW(class.as_ptr(), null());
+                if !other.is_null() {
+                    PostMessageW(other, SETTINGS, 0, 0);
+                }
+                return Ok(None);
+            }
+            let instance = GetModuleHandleW(null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance,
+                lpszClassName: class.as_ptr(),
+                ..zeroed()
+            };
+            ensure!(
+                RegisterClassW(&wc) != 0,
+                "注册主窗口失败：{}",
+                io::Error::last_os_error()
+            );
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                wide("XY QuickJump Rust").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            ensure!(
+                !hwnd.is_null(),
+                "创建主窗口失败：{}",
+                io::Error::last_os_error()
+            );
+            let mut icon = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                uCallbackMessage: TRAY,
+                hIcon: LoadIconW(instance, 1 as _),
+                ..zeroed()
+            };
+            let tip = wide("XY 快速跳转 · Rust");
+            icon.szTip[..tip.len()].copy_from_slice(&tip);
+            let taskbar = taskbar_message();
+            ensure!(SetTimer(hwnd, 1, 50, None) != 0, "无法创建窗口监视定时器");
+            Ok(Some(Self {
+                hwnd,
+                icon,
+                visible: false,
+                taskbar,
+                _mutex: mutex,
+            }))
+        }
+    }
+    pub fn tray(&mut self, show: bool) {
+        unsafe {
+            if self.visible == show {
+                return;
+            }
+            self.visible =
+                Shell_NotifyIconW(if show { NIM_ADD } else { NIM_DELETE }, &self.icon) != 0 && show;
+        }
+    }
+    pub fn notify(&self, text: &str) {
+        unsafe {
+            if !self.visible {
+                alert(text);
+                return;
+            }
+            let mut data = self.icon;
+            data.uFlags = NIF_INFO;
+            data.dwInfoFlags = NIIF_INFO;
+            for (unit, ch) in data.szInfo.iter_mut().take(255).zip(text.encode_utf16()) {
+                *unit = ch;
+            }
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+}
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        self.tray(false);
+        unsafe {
+            KillTimer(self.hwnd, 1);
+            DestroyWindow(self.hwnd);
+            CloseHandle(self._mutex);
+        }
+    }
+}

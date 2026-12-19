@@ -1,0 +1,877 @@
+//! One working copy shared by the structured pages and the complete INI editor.
+mod pages;
+
+use crate::{
+    config::{hotkey, Config},
+    wide,
+};
+use anyhow::{bail, ensure, Result};
+use pages::{Page, PAGES};
+use std::{
+    io,
+    mem::size_of,
+    ptr::{null, null_mut},
+};
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::{CloseHandle, HWND, LPARAM, POINT, WPARAM},
+        Graphics::Gdi::*,
+        System::{LibraryLoader::GetModuleHandleW, Threading::*},
+        UI::{
+            Controls::{
+                EM_GETMODIFY, EM_LIMITTEXT, EM_REPLACESEL, EM_SCROLLCARET, EM_SETMODIFY, EM_SETSEL,
+            },
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+const TITLE: &str = "XiaoYao 快速跳转 · 设置";
+const WIDTH: i32 = 760;
+const HEIGHT: i32 = 520;
+const STYLE: u32 = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | DS_MODALFRAME as u32;
+const ACTION: u32 = WM_APP + 1;
+const RESET: i32 = 10;
+const BROWSE: i32 = 11;
+const ADD: i32 = 12;
+const PICK_ALLOW: i32 = 13;
+const PICK_BLOCK: i32 = 14;
+const NAV: i32 = 20;
+const GROUP: i32 = 40;
+const RECORD: i32 = 50;
+const SHORTCUTS: [&str; 6] = [
+    "热键",
+    "一键跳转热键",
+    "常驻搜索窗口呼出热键",
+    "菜单全局热键",
+    "常驻窗口全局热键",
+    "给dc发送热键",
+];
+
+// No menu, custom class, title or static controls. Dialog templates start on a DWORD boundary.
+#[repr(C, align(4))]
+struct Template {
+    header: DLGTEMPLATE,
+    strings: [u16; 3],
+}
+
+// Keep state in the modal loop, never behind a pointer borrowed by reentrant Win32 callbacks.
+unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, _: LPARAM) -> isize {
+    let id = match msg {
+        WM_CLOSE => IDCANCEL,
+        WM_COMMAND if wp >> 16 == BN_CLICKED as usize && wp != 0 => wp as i32,
+        _ => return 0,
+    };
+    PostMessageW(hwnd, ACTION, id as usize, 0);
+    1
+}
+
+pub fn show(cfg: &Config) -> Result<bool> {
+    unsafe {
+        let template = Template {
+            header: DLGTEMPLATE {
+                style: STYLE,
+                ..Default::default()
+            },
+            strings: [0; 3],
+        };
+        let instance = GetModuleHandleW(null());
+        let hwnd =
+            CreateDialogIndirectParamW(instance, &template.header, null_mut(), Some(dialog), 0);
+        if hwnd.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut ui = Form {
+            hwnd,
+            font: null_mut(),
+            scale: 96,
+            page: Page::General,
+            group: 0,
+            fields: Vec::new(),
+            children: Vec::new(),
+            permanent: 0,
+        };
+        SetWindowTextW(hwnd, wide(TITLE).as_ptr());
+        let icon = LoadIconW(instance, 1usize as _);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
+        ui.position()?;
+        ui.frame()?;
+        ui.render(cfg)?;
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(GetDlgItem(hwnd, NAV));
+        ui.run(cfg)
+    }
+}
+
+struct Form {
+    hwnd: HWND,
+    font: HFONT,
+    scale: i32,
+    page: Page,
+    group: usize,
+    fields: Vec<Field>,
+    children: Vec<HWND>,
+    permanent: usize,
+}
+
+impl Drop for Form {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.hwnd);
+            if !self.font.is_null() {
+                DeleteObject(self.font);
+            }
+        }
+    }
+}
+
+struct Field {
+    hwnd: HWND,
+    key: &'static str,
+    kind: Kind,
+}
+#[derive(Clone, Copy)]
+enum Kind {
+    Check { default: bool, numeric: bool },
+    Value(&'static str, Rule),
+    Lines,
+    Ini,
+}
+#[derive(Clone, Copy)]
+enum Rule {
+    Text,
+    Number(i32, i32),
+    Hotkey,
+    Query,
+}
+
+impl Form {
+    fn px(&self, value: i32) -> i32 {
+        (value * self.scale + 48) / 96
+    }
+
+    unsafe fn position(&mut self) -> Result<()> {
+        let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut mi) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let work = mi.rcWork;
+        let (w, h) = (work.right - work.left, work.bottom - work.top);
+        let dpi = GetDpiForWindow(self.hwnd);
+        let mut border = Default::default();
+        if AdjustWindowRectExForDpi(&mut border, STYLE, 0, WS_EX_DLGMODALFRAME, dpi) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let (dx, dy) = (border.right - border.left, border.bottom - border.top);
+        self.scale = (dpi as i32)
+            .min((w - dx) * 96 / WIDTH)
+            .min((h - dy) * 96 / HEIGHT);
+        let (width, height) = (self.px(WIDTH) + dx, self.px(HEIGHT) + dy);
+        SetWindowPos(
+            self.hwnd,
+            null_mut(),
+            work.left + (w - width) / 2,
+            work.top + (h - height) / 2,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        self.font = CreateFontW(
+            -self.px(15),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            w!("Microsoft YaHei UI"),
+        );
+        if self.font.is_null() {
+            bail!("无法创建设置窗口字体。");
+        }
+        Ok(())
+    }
+
+    unsafe fn control(
+        &mut self,
+        class: *const u16,
+        text: &str,
+        style: u32,
+        id: i32,
+        [x, y, w, h]: [i32; 4],
+    ) -> Result<HWND> {
+        let hwnd = CreateWindowExW(
+            0,
+            class,
+            wide(text).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            self.px(x),
+            self.px(y),
+            self.px(w),
+            self.px(h),
+            self.hwnd,
+            id as _,
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if hwnd.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        self.children.push(hwnd);
+        SendMessageW(hwnd, WM_SETFONT, self.font as usize, 1);
+        Ok(hwnd)
+    }
+
+    unsafe fn frame(&mut self) -> Result<()> {
+        for (i, &(_, name)) in PAGES.iter().enumerate() {
+            self.tab(
+                name,
+                NAV + i as i32,
+                i == 0,
+                [16, 14 + i as i32 * 41, 126, 35],
+            )?;
+        }
+        self.control(
+            w!("BUTTON"),
+            "保存(&S)",
+            WS_TABSTOP | WS_GROUP | BS_DEFPUSHBUTTON as u32,
+            IDOK,
+            [544, 475, 96, 32],
+        )?;
+        SendMessageW(self.hwnd, DM_SETDEFID, IDOK as usize, 0);
+        self.button("取消", IDCANCEL, [648, 475, 96, 32])?;
+        self.button("恢复本页默认", RESET, [16, 475, 126, 32])?;
+        self.label(
+            "切换页面保留修改，保存后自动重新加载。",
+            [160, 481, 376, 24],
+        )?;
+        self.permanent = self.children.len();
+        Ok(())
+    }
+
+    unsafe fn tab(&mut self, label: &str, id: i32, first: bool, rect: [i32; 4]) -> Result<()> {
+        let style = (BS_AUTORADIOBUTTON | BS_PUSHLIKE) as u32
+            | if first { WS_GROUP | WS_TABSTOP } else { 0 };
+        self.control(w!("BUTTON"), label, style, id, rect)?;
+        Ok(())
+    }
+    unsafe fn button(&mut self, label: &str, id: i32, rect: [i32; 4]) -> Result<()> {
+        self.control(w!("BUTTON"), label, WS_TABSTOP, id, rect)?;
+        Ok(())
+    }
+    unsafe fn label(&mut self, text: &str, rect: [i32; 4]) -> Result<()> {
+        self.control(w!("STATIC"), text, 0, 0, rect)?;
+        Ok(())
+    }
+    unsafe fn box_at(&mut self, title: &str, y: i32, h: i32) -> Result<()> {
+        self.control(
+            w!("BUTTON"),
+            title,
+            BS_GROUPBOX as u32 | WS_GROUP,
+            0,
+            [160, y, 584, h],
+        )?;
+        Ok(())
+    }
+    unsafe fn check(
+        &mut self,
+        cfg: &Config,
+        key: &'static str,
+        label: &str,
+        default: bool,
+        [x, y, w]: [i32; 3],
+    ) -> Result<()> {
+        let hwnd = self.control(
+            w!("BUTTON"),
+            label,
+            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+            0,
+            [x, y, w, 26],
+        )?;
+        SendMessageW(hwnd, BM_SETCHECK, cfg.on(key, default) as usize, 0);
+        let numeric =
+            key.starts_with("自定义_") || key.starts_with("常用路径开关") || key == "悬停提示状态";
+        self.fields.push(Field {
+            hwnd,
+            key,
+            kind: Kind::Check { default, numeric },
+        });
+        Ok(())
+    }
+    unsafe fn edit(
+        &mut self,
+        key: &'static str,
+        value: &str,
+        kind: Kind,
+        rect: [i32; 4],
+    ) -> Result<()> {
+        let mut style = WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32;
+        if matches!(kind, Kind::Lines | Kind::Ini | Kind::Value(_, Rule::Query)) {
+            style |= (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL;
+            if matches!(kind, Kind::Value(_, Rule::Query)) {
+                style &= !(ES_AUTOHSCROLL as u32);
+            } else {
+                style |= WS_HSCROLL;
+            }
+        }
+        let hwnd = self.control(w!("EDIT"), "", style, 0, rect)?;
+        SendMessageW(hwnd, EM_LIMITTEXT, 0, 0);
+        if SetWindowTextW(hwnd, wide(value).as_ptr()) == 0 {
+            bail!("无法载入编辑内容：{key}");
+        }
+        self.fields.push(Field { hwnd, key, kind });
+        Ok(())
+    }
+    unsafe fn field(
+        &mut self,
+        cfg: &Config,
+        key: &'static str,
+        label: &str,
+        default: &'static str,
+        rule: Rule,
+        [x, y, w]: [i32; 3],
+    ) -> Result<()> {
+        self.label(label, [x, y + 3, 124, 24])?;
+        self.edit(
+            key,
+            cfg.get(key, default),
+            Kind::Value(default, rule),
+            [x + 124, y, w - 124, 26],
+        )
+    }
+    unsafe fn choice(
+        &mut self,
+        cfg: &Config,
+        key: &'static str,
+        label: &str,
+        items: &'static [&'static str],
+        [x, y, w]: [i32; 3],
+    ) -> Result<()> {
+        self.label(label, [x, y + 3, 124, 24])?;
+        let current = cfg.get(key, items[0]);
+        let style = if key == "初始文本框内容" {
+            CBS_DROPDOWN | CBS_AUTOHSCROLL
+        } else {
+            CBS_DROPDOWNLIST
+        };
+        let hwnd = self.control(
+            w!("COMBOBOX"),
+            "",
+            style as u32 | WS_TABSTOP | WS_VSCROLL,
+            0,
+            [x + 124, y, w - 124, 210],
+        )?;
+        for item in items {
+            SendMessageW(hwnd, CB_ADDSTRING, 0, wide(item).as_ptr() as isize);
+        }
+        let pos = items.iter().position(|s| *s == current).unwrap_or_else(|| {
+            SendMessageW(hwnd, CB_ADDSTRING, 0, wide(current).as_ptr() as isize) as usize
+        });
+        SendMessageW(hwnd, CB_SETCURSEL, pos, 0);
+        self.fields.push(Field {
+            hwnd,
+            key,
+            kind: Kind::Value(items[0], Rule::Text),
+        });
+        Ok(())
+    }
+    unsafe fn lines(&mut self, cfg: &Config, key: &'static str, rect: [i32; 4]) -> Result<()> {
+        self.edit(
+            key,
+            &cfg.lines(key).collect::<Vec<_>>().join("\r\n"),
+            Kind::Lines,
+            rect,
+        )
+    }
+    unsafe fn shortcut(&mut self, cfg: &Config, index: usize, label: &str, y: i32) -> Result<()> {
+        let default = if index == 5 { "^+{F12}" } else { "" };
+        self.field(
+            cfg,
+            SHORTCUTS[index],
+            label,
+            default,
+            Rule::Hotkey,
+            [176, y, 421],
+        )?;
+        self.button("录制", RECORD + index as i32, [607, y - 1, 120, 28])
+    }
+
+    unsafe fn render(&mut self, cfg: &Config) -> Result<()> {
+        for child in self.children.drain(self.permanent..) {
+            DestroyWindow(child);
+        }
+        self.fields.clear();
+        self.sync_tabs();
+        let reset = GetDlgItem(self.hwnd, RESET);
+        EnableWindow(reset, (self.page != Page::About) as i32);
+        SetWindowTextW(
+            reset,
+            if self.page == Page::Advanced {
+                w!("撤销全部修改")
+            } else {
+                w!("恢复本页默认")
+            },
+        );
+        self.draw_page(cfg)
+    }
+    unsafe fn sync_tabs(&self) {
+        for (i, &(page, _)) in PAGES.iter().enumerate() {
+            SendMessageW(
+                GetDlgItem(self.hwnd, NAV + i as i32),
+                BM_SETCHECK,
+                (page == self.page) as usize,
+                0,
+            );
+        }
+        if self.page == Page::Favorites {
+            for i in 0..6 {
+                let tab = GetDlgItem(self.hwnd, GROUP + i);
+                if !tab.is_null() {
+                    SendMessageW(tab, BM_SETCHECK, (self.group == i as usize) as usize, 0);
+                }
+            }
+        }
+    }
+    unsafe fn reset(&self, draft: &mut Config, original: &Config) -> bool {
+        let raw = self.page == Page::Advanced;
+        let prompt = if raw {
+            "放弃所有页面的修改，恢复到打开设置时的内容？"
+        } else {
+            "将本页（当前分组）的设置和列表恢复为初始值？其他页面不变，保存后生效。"
+        };
+        if MessageBoxW(
+            self.hwnd,
+            wide(prompt).as_ptr(),
+            wide(TITLE).as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) != IDYES
+        {
+            return false;
+        }
+        if raw {
+            draft.clone_from(original);
+        } else {
+            let defaults = Config::from_text(include_str!("../assets/default.ini"));
+            for field in &self.fields {
+                let key = field.key;
+                match field.kind {
+                    Kind::Lines => draft.set_lines(
+                        key,
+                        &defaults.lines(key).map(str::to_owned).collect::<Vec<_>>(),
+                    ),
+                    Kind::Check { default, numeric } => {
+                        draft.set(key, switch(defaults.on(key, default), numeric))
+                    }
+                    Kind::Value(..) => draft.set(key, defaults.get(key, "")),
+                    Kind::Ini => unreachable!(),
+                }
+            }
+        }
+        true
+    }
+
+    // Do not round-trip untouched values through their controls: missing keys, legacy
+    // switch spellings, section comments and unknown options must survive editing.
+    unsafe fn collect(&self, draft: &mut Config) -> bool {
+        for field in &self.fields {
+            if let Err(e) = field.apply(draft) {
+                self.sync_tabs();
+                self.error(&e.to_string());
+                SetFocus(field.hwnd);
+                return false;
+            }
+        }
+        true
+    }
+    unsafe fn error(&self, text: &str) {
+        MessageBoxW(
+            self.hwnd,
+            wide(text).as_ptr(),
+            wide(TITLE).as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+    fn input(&self, key: &str) -> HWND {
+        self.fields
+            .iter()
+            .find(|f| f.key == key)
+            .map_or(null_mut(), |f| f.hwnd)
+    }
+    unsafe fn browse(&self, append: bool) -> Result<()> {
+        if let Some(path) = choose_directory(self.hwnd)? {
+            let hwnd = self.input(if append {
+                pages::FAVORITES[self.group].0
+            } else {
+                "默认路径"
+            });
+            if append {
+                append_line(hwnd, &path);
+            } else {
+                SetWindowTextW(hwnd, wide(&path).as_ptr());
+            }
+            SetFocus(hwnd);
+        }
+        Ok(())
+    }
+
+    unsafe fn run(&mut self, original: &Config) -> Result<bool> {
+        let mut draft = original.clone();
+        let mut recording: Option<(HWND, HWND)> = None;
+        let mut picking: Option<HWND> = None;
+        let mut msg = MSG::default();
+        while IsWindow(self.hwnd) != 0 {
+            match GetMessageW(&mut msg, null_mut(), 0, 0) {
+                -1 => return Err(io::Error::last_os_error().into()),
+                0 => return Ok(false),
+                _ => {}
+            }
+            let keydown = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let key = msg.wParam as u16;
+            if let Some(target) = picking {
+                let clicked = msg.message == WM_LBUTTONDOWN && msg.hwnd == self.hwnd;
+                if clicked
+                    || GetCapture() != self.hwnd
+                    || (keydown && key == VK_ESCAPE)
+                    || msg.message == WM_RBUTTONDOWN
+                {
+                    picking = None;
+                    if GetCapture() == self.hwnd {
+                        ReleaseCapture();
+                    }
+                    SetWindowTextW(self.hwnd, wide(TITLE).as_ptr());
+                    if clicked {
+                        match window_rule(msg.pt, self.hwnd) {
+                            Ok(rule) => {
+                                append_line(target, &rule);
+                                SetFocus(target);
+                            }
+                            Err(e) => self.error(&e.to_string()),
+                        }
+                        continue;
+                    }
+                    if keydown && key == VK_ESCAPE {
+                        continue;
+                    }
+                } else if msg.message == WM_MOUSEMOVE {
+                    SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
+                    continue;
+                } else if keydown {
+                    continue;
+                }
+            }
+            if let Some((button, edit)) = recording {
+                if GetFocus() != button || msg.message == ACTION && msg.hwnd == self.hwnd {
+                    recording = None;
+                    SetWindowTextW(button, w!("录制"));
+                } else if keydown {
+                    if key != VK_ESCAPE {
+                        let Some(shortcut) = record_key(key) else {
+                            continue;
+                        };
+                        SetWindowTextW(edit, wide(&shortcut).as_ptr());
+                    }
+                    recording = None;
+                    SetWindowTextW(button, w!("录制"));
+                    SetFocus(edit);
+                    continue;
+                }
+            }
+            let id = if msg.hwnd == self.hwnd && msg.message == ACTION {
+                msg.wParam as i32
+            } else if keydown
+                && IsChild(self.hwnd, msg.hwnd) != 0
+                && GetKeyState(VK_CONTROL as i32) < 0
+                && key == VK_S
+            {
+                IDOK
+            } else {
+                if keydown
+                    && key == VK_A
+                    && GetKeyState(VK_CONTROL as i32) < 0
+                    && self
+                        .fields
+                        .iter()
+                        .any(|f| f.hwnd == msg.hwnd && !matches!(f.kind, Kind::Check { .. }))
+                {
+                    SendMessageW(msg.hwnd, EM_SETSEL, 0, -1);
+                    continue;
+                }
+                if IsDialogMessageW(self.hwnd, &msg) == 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                continue;
+            };
+            match id {
+                IDCANCEL => return Ok(false),
+                IDOK => {
+                    if self.collect(&mut draft) {
+                        match draft.save() {
+                            Ok(()) => return Ok(true),
+                            Err(e) => self.error(&format!("无法保存个人配置.ini：{e}")),
+                        }
+                    }
+                }
+                RESET => {
+                    if self.reset(&mut draft, original) {
+                        self.render(&draft)?;
+                    }
+                }
+                BROWSE | ADD => {
+                    if let Err(e) = self.browse(id == ADD) {
+                        self.error(&format!("无法选择文件夹：{e}"));
+                    }
+                }
+                PICK_ALLOW | PICK_BLOCK => {
+                    picking = Some(self.input(if id == PICK_ALLOW {
+                        "窗口列表1"
+                    } else {
+                        "窗口列表2"
+                    }));
+                    SetCapture(self.hwnd);
+                    SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
+                    SetWindowTextW(self.hwnd, w!("单击目标窗口以添加规则，按 Esc 取消"));
+                }
+                _ if (RECORD..RECORD + SHORTCUTS.len() as i32).contains(&id) => {
+                    let button = GetDlgItem(self.hwnd, id);
+                    SetFocus(button);
+                    SetWindowTextW(button, w!("请按组合键…"));
+                    recording = Some((button, self.input(SHORTCUTS[(id - RECORD) as usize])));
+                }
+                _ if (NAV..NAV + PAGES.len() as i32).contains(&id) => {
+                    let page = PAGES[(id - NAV) as usize].0;
+                    if page != self.page && self.collect(&mut draft) {
+                        self.page = page;
+                        self.render(&draft)?;
+                    }
+                }
+                _ if (GROUP..GROUP + 6).contains(&id) => {
+                    let group = (id - GROUP) as usize;
+                    if self.group != group && self.collect(&mut draft) {
+                        self.group = group;
+                        self.render(&draft)?;
+                        SetFocus(GetDlgItem(self.hwnd, id));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn switch(enabled: bool, numeric: bool) -> &'static str {
+    let values = if numeric {
+        ["0", "1"]
+    } else {
+        ["关闭", "开启"]
+    };
+    values[enabled as usize]
+}
+
+fn header(line: &str) -> Option<&str> {
+    line.trim()
+        .strip_prefix('[')?
+        .strip_suffix(']')
+        .map(str::trim)
+}
+
+impl Field {
+    unsafe fn apply(&self, cfg: &mut Config) -> Result<()> {
+        let key = self.key;
+        match self.kind {
+            Kind::Check { default, numeric } => {
+                let checked = SendMessageW(self.hwnd, BM_GETCHECK, 0, 0) != 0;
+                if checked != cfg.on(key, default) {
+                    cfg.set(key, switch(checked, numeric));
+                }
+            }
+            Kind::Value(default, rule) => {
+                let text = window_text(self.hwnd);
+                let value = text.trim();
+                if value == cfg.get(key, default) {
+                    return Ok(());
+                }
+                if !value.is_empty() {
+                    match rule {
+                        Rule::Hotkey => ensure!(
+                            hotkey(value).is_some(),
+                            "「{key}」格式有误。请录制组合键，或输入 ^g、!F2 等格式。"
+                        ),
+                        Rule::Number(min, max) => ensure!(
+                            value.parse::<i32>().is_ok_and(|n| (min..=max).contains(&n)),
+                            "「{key}」应为 {min} 到 {max} 之间的整数。"
+                        ),
+                        Rule::Query => {
+                            cfg.set(
+                                key,
+                                &value.lines().map(str::trim).collect::<Vec<_>>().join(" "),
+                            );
+                            return Ok(());
+                        }
+                        Rule::Text => {}
+                    }
+                }
+                cfg.set(key, value);
+            }
+            Kind::Lines | Kind::Ini => {
+                if SendMessageW(self.hwnd, EM_GETMODIFY, 0, 0) == 0 {
+                    return Ok(());
+                }
+                let text = window_text(self.hwnd);
+                if matches!(self.kind, Kind::Ini) {
+                    ensure!(
+                        text.lines().any(|line| header(line) == Some("基础配置")),
+                        "配置中缺少 [基础配置] 节，请检查后重试。"
+                    );
+                    *cfg = Config::from_text(&text);
+                } else {
+                    let mut lines = Vec::new();
+                    for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                        ensure!(
+                            header(line).is_none(),
+                            "列表中不能插入 INI 节名。请在「高级配置」页编辑完整配置。"
+                        );
+                        lines.push(line.to_owned());
+                    }
+                    cfg.set_lines(key, &lines);
+                }
+                SendMessageW(self.hwnd, EM_SETMODIFY, 0, 0);
+            }
+        }
+        Ok(())
+    }
+}
+
+unsafe fn window_text(hwnd: HWND) -> String {
+    let mut buf = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
+    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+unsafe fn append_line(hwnd: HWND, line: &str) {
+    let old = window_text(hwnd);
+    if old.lines().any(|s| s.trim().eq_ignore_ascii_case(line)) {
+        return;
+    }
+    let sep = if old.is_empty() || old.ends_with('\n') {
+        ""
+    } else {
+        "\r\n"
+    };
+    let end = GetWindowTextLengthW(hwnd);
+    SendMessageW(hwnd, EM_SETSEL, end as usize, end as isize);
+    SendMessageW(
+        hwnd,
+        EM_REPLACESEL,
+        1,
+        wide(&format!("{sep}{line}")).as_ptr() as isize,
+    );
+    SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
+}
+
+unsafe fn choose_directory(owner: HWND) -> Result<Option<String>> {
+    use windows::Win32::{
+        Foundation::{ERROR_CANCELLED, HWND as Owner},
+        System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
+        UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+            SIGDN_FILESYSPATH,
+        },
+    };
+    let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+    dlg.SetOptions(dlg.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+    if let Err(e) = dlg.Show(Some(Owner(owner))) {
+        if e.code() == ERROR_CANCELLED.to_hresult() {
+            return Ok(None);
+        }
+        return Err(e.into());
+    }
+    let value = dlg.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+    let path = value.to_string();
+    CoTaskMemFree(Some(value.0.cast()));
+    Ok(Some(path?))
+}
+
+unsafe fn window_rule(point: POINT, settings: HWND) -> Result<String> {
+    let hwnd = GetAncestor(WindowFromPoint(point), GA_ROOT);
+    ensure!(
+        !hwnd.is_null() && hwnd != settings,
+        "请先将设置窗口移开，再点选目标窗口。"
+    );
+    let mut pid = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    ensure!(!process.is_null(), "无法读取目标程序，请检查访问权限。");
+    let mut path = vec![0u16; 32768];
+    let mut n = path.len() as u32;
+    let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut n);
+    CloseHandle(process);
+    ensure!(ok != 0, "无法获取目标程序名称。");
+    let path = String::from_utf16_lossy(&path[..n as usize]);
+    let exe = path.rsplit('\\').next().unwrap_or(&path);
+    let mut class = [0u16; 256];
+    let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+    ensure!(n > 0, "无法获取窗口类名。");
+    let class = String::from_utf16_lossy(&class[..n as usize]);
+    let title = window_text(hwnd).replace(['\r', '\n'], " ");
+    Ok(format!("{title} ahk_class {class} ahk_exe {exe}")
+        .trim_start()
+        .to_owned())
+}
+
+unsafe fn record_key(key: u16) -> Option<String> {
+    let mut s = String::new();
+    let down = |vk: u16| GetKeyState(vk as i32) < 0;
+    if down(VK_CONTROL) {
+        s.push('^');
+    }
+    if down(VK_MENU) {
+        s.push('!');
+    }
+    if down(VK_SHIFT) {
+        s.push('+');
+    }
+    if down(VK_LWIN) || down(VK_RWIN) {
+        s.push('#');
+    }
+    let name = match key {
+        VK_A..=VK_Z | VK_0..=VK_9 => (key as u8 as char).to_ascii_lowercase().to_string(),
+        VK_F1..=VK_F24 => format!("F{}", key - VK_F1 + 1),
+        VK_NUMPAD0..=VK_NUMPAD9 => format!("Numpad{}", key - VK_NUMPAD0),
+        _ => match key {
+            VK_SPACE => "Space",
+            VK_TAB => "Tab",
+            VK_RETURN => "Enter",
+            VK_HOME => "Home",
+            VK_END => "End",
+            VK_PRIOR => "PgUp",
+            VK_NEXT => "PgDn",
+            VK_INSERT => "Insert",
+            VK_DELETE => "Delete",
+            VK_UP => "Up",
+            VK_DOWN => "Down",
+            VK_LEFT => "Left",
+            VK_RIGHT => "Right",
+            VK_BACK => "Backspace",
+            VK_APPS => "AppsKey",
+            _ => return None,
+        }
+        .to_owned(),
+    };
+    s.push_str(&name);
+    Some(s)
+}

@@ -1,0 +1,1016 @@
+mod model;
+mod position;
+mod view;
+
+use crate::{
+    config::{Config, Entry},
+    wide, Groups,
+};
+use anyhow::{ensure, Result};
+use model::{Command, Model};
+pub use position::coordinate;
+use position::Follow;
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    io,
+    mem::size_of,
+    path::Path,
+    ptr::{null, null_mut},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use view::{Hit, Style, View};
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        Graphics::{
+            Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE},
+            Gdi::*,
+        },
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            Controls::{
+                InitCommonControlsEx, SetWindowTheme, EM_GETSEL, EM_SETCUEBANNER, EM_SETSEL,
+                ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_TRACK,
+                TTF_TRANSPARENT, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE,
+                TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+                WM_MOUSELEAVE,
+            },
+            HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+#[derive(Debug)]
+pub enum Action {
+    Close,
+    Execute(String),
+    Copy(String),
+    Paste(String),
+    Open(String),
+    Add(String),
+    Remove(String),
+    Default(String),
+    Block,
+    Exclude,
+    Include,
+    Settings,
+    Search(String),
+    Refresh,
+    More,
+}
+
+pub struct Panel {
+    ui: Rc<Ui>,
+    follow: Follow,
+    tip: Tooltip,
+}
+
+// The procedure never receives &mut Panel. GWLP_USERDATA points to this stable
+// allocation, and a dispatch holds its own Rc across nested modal message loops.
+// Mutable borrows end before any call that can synchronously send window messages.
+struct Ui {
+    hwnd: HWND,
+    edit: HWND,
+    global: bool,
+    data: RefCell<Model>,
+    view: RefCell<View>,
+    events: RefCell<VecDeque<Action>>,
+    closed: Cell<bool>,
+    destroyed: Cell<bool>,
+    theme_changed: Cell<bool>,
+    tip_changed: Cell<bool>,
+}
+
+impl Panel {
+    pub fn new(target: HWND, global: bool, cfg: &Config, groups: Groups) -> Result<Self> {
+        let follow = Follow::new(target, cfg);
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let class = WNDCLASSW {
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                lpszClassName: w!("XYQuickJump.Rust.Panel"),
+                ..Default::default()
+            };
+            ensure!(
+                RegisterClassW(&class) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS,
+                "注册常驻窗口失败：{}",
+                io::Error::last_os_error()
+            );
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_WIN95_CLASSES,
+            });
+            let title = if global {
+                w!("快速跳转 · 全局")
+            } else {
+                w!("常用路径跳转")
+            };
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.lpszClassName,
+                title,
+                WS_POPUP | WS_CLIPCHILDREN,
+                follow.origin.x,
+                follow.origin.y,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            ensure!(
+                !hwnd.is_null(),
+                "创建常驻窗口失败：{}",
+                io::Error::last_os_error()
+            );
+            let edit = CreateWindowExW(
+                0,
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                0,
+                0,
+                1,
+                1,
+                hwnd,
+                null_mut(),
+                instance,
+                null(),
+            );
+            if edit.is_null() {
+                let e = io::Error::last_os_error();
+                DestroyWindow(hwnd);
+                return Err(e.into());
+            }
+            SendMessageW(edit, EM_SETCUEBANNER, 1, w!("搜索路径…") as isize);
+            let style = Style::read(cfg, GetDpiForWindow(hwnd));
+            let ui = Rc::new(Ui {
+                hwnd,
+                edit,
+                global,
+                data: RefCell::new(Model::new(cfg, groups)),
+                view: RefCell::new(View::new(style)),
+                events: RefCell::new(VecDeque::new()),
+                closed: Cell::new(false),
+                destroyed: Cell::new(false),
+                theme_changed: Cell::new(false),
+                tip_changed: Cell::new(false),
+            });
+            let tip = Tooltip::new(hwnd);
+            let mut panel = Self { ui, follow, tip };
+            let raw = Rc::into_raw(panel.ui.clone());
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+            if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != raw as isize {
+                drop(Rc::from_raw(raw));
+                anyhow::bail!("初始化常驻窗口失败：{}", io::Error::last_os_error());
+            }
+            panel.ui.apply_style();
+            panel.place();
+            panel.ui.refresh(true);
+            Ok(panel)
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.ui.hwnd
+    }
+
+    pub fn favorite_group(&self) -> Option<usize> {
+        let data = self.ui.data.borrow();
+        (data.query.is_empty() && (data.active == 1 || data.active >= 5)).then_some(data.active)
+    }
+
+    pub fn focus(&self) {
+        unsafe {
+            SetForegroundWindow(self.ui.hwnd);
+            SetFocus(self.ui.edit);
+            SendMessageW(self.ui.edit, EM_SETSEL, 0, -1);
+        }
+    }
+
+    fn place(&mut self) {
+        let (w, h) = {
+            let view = self.ui.view.borrow();
+            let s = &view.style;
+            let (min_w, min_h) = view.minimum();
+            let mut r = RECT {
+                right: s.px(self.follow.width).max(min_w),
+                bottom: s.px(self.follow.height).max(min_h),
+                ..Default::default()
+            };
+            unsafe {
+                AdjustWindowRectExForDpi(&mut r, s.flags(), 0, WS_EX_TOOLWINDOW, s.dpi);
+            }
+            (r.right - r.left, r.bottom - r.top)
+        };
+        self.follow.place(self.ui.hwnd, w, h);
+        self.ui.resize();
+    }
+
+    pub fn update(&mut self, cfg: &Config, groups: Groups) {
+        let reposition = {
+            let data = self.ui.data.borrow();
+            [
+                "窗口初始坐标x",
+                "窗口初始坐标y",
+                "窗口初始宽度",
+                "窗口初始高度",
+                "界面风格",
+                "隐藏标题栏",
+            ]
+            .iter()
+            .any(|key| data.cfg.get(key, "") != cfg.get(key, ""))
+        };
+        self.ui.data.borrow_mut().update(cfg, groups);
+        self.ui.restyle(unsafe { GetDpiForWindow(self.ui.hwnd) });
+        if reposition {
+            self.follow = Follow::new(self.follow.target(), cfg);
+            self.place();
+        }
+        self.ui.refresh(false);
+    }
+
+    pub fn tick(&mut self) -> Option<Action> {
+        if self.ui.closed.get() || !self.follow.sync(self.ui.hwnd) {
+            return Some(Action::Close);
+        }
+        if self.ui.theme_changed.replace(false) {
+            self.ui.restyle(unsafe { GetDpiForWindow(self.ui.hwnd) });
+        }
+        self.ui.search(false);
+        self.tip.tick(&self.ui);
+        self.ui.events.borrow_mut().pop_front()
+    }
+
+    pub fn results(&mut self, query: &str, rows: Vec<Entry>) {
+        let accepted = self.ui.data.borrow_mut().results(query, rows);
+        if accepted {
+            self.ui.refresh(false);
+        }
+    }
+
+    pub fn key(&mut self, msg: &MSG) -> bool {
+        let ui = &self.ui;
+        if msg.hwnd != ui.hwnd && msg.hwnd != ui.edit {
+            return false;
+        }
+        if msg.message == WM_MOUSEWHEEL || msg.message == WM_MOUSEHWHEEL {
+            ui.wheel(msg.message, msg.wParam, msg.lParam);
+            return true;
+        }
+        if msg.message != WM_KEYDOWN {
+            return false;
+        }
+        let key = msg.wParam as u16;
+        let ctrl = pressed(VK_CONTROL);
+        let shift = pressed(VK_SHIFT);
+        match key {
+            VK_ESCAPE => ui.closed.set(true),
+            VK_RETURN => {
+                if msg.lParam & (1 << 30) == 0 {
+                    ui.search(true);
+                    ui.activate();
+                }
+            }
+            VK_TAB => ui.cycle(shift),
+            VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => ui.navigate(key),
+            VK_HOME | VK_END if ctrl || ui.data.borrow().query.is_empty() => ui.navigate(key),
+            VK_APPS => ui.context(None),
+            VK_F10 if shift => ui.context(None),
+            VK_F5 => ui.push(Action::Refresh),
+            VK_F if ctrl => self.focus(),
+            VK_A if ctrl => unsafe {
+                SendMessageW(ui.edit, EM_SETSEL, 0, -1);
+            },
+            VK_C if ctrl => {
+                let selection = unsafe { SendMessageW(ui.edit, EM_GETSEL, 0, 0) as u32 };
+                if selection >> 16 != selection & 0xffff {
+                    return false;
+                }
+                ui.with_path(Action::Copy);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        if !self.ui.destroyed.get() {
+            unsafe {
+                DestroyWindow(self.ui.hwnd);
+            }
+        }
+    }
+}
+
+fn pressed(key: u16) -> bool {
+    unsafe { GetKeyState(key as i32) < 0 }
+}
+fn point(l: LPARAM) -> POINT {
+    POINT {
+        x: l as i16 as i32,
+        y: (l >> 16) as i16 as i32,
+    }
+}
+fn client(hwnd: HWND, mut p: POINT) -> POINT {
+    unsafe {
+        ScreenToClient(hwnd, &mut p);
+    }
+    p
+}
+
+impl Ui {
+    fn push(&self, action: Action) {
+        self.events.borrow_mut().push_back(action);
+    }
+    fn redraw(&self) {
+        unsafe {
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+
+    fn apply_style(&self) {
+        let (flags, alpha, dark, font, modern) = {
+            let v = self.view.borrow();
+            (
+                v.style.flags(),
+                v.style.alpha,
+                v.style.dark as i32,
+                v.font(),
+                v.style.modern,
+            )
+        };
+        unsafe {
+            let old = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            SetWindowLongW(self.hwnd, GWL_STYLE, (flags | (old & WS_VISIBLE)) as i32);
+            let new_ex = if alpha < 255 {
+                ex | WS_EX_LAYERED
+            } else {
+                ex & !WS_EX_LAYERED
+            };
+            if new_ex != ex {
+                SetWindowLongW(self.hwnd, GWL_EXSTYLE, new_ex as i32);
+            }
+            if alpha < 255 {
+                SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA);
+            }
+            DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                (&dark as *const i32).cast(),
+                4,
+            );
+            if !modern {
+                SetWindowRgn(self.hwnd, null_mut(), 0);
+            }
+            SetWindowTheme(
+                self.edit,
+                if dark != 0 {
+                    w!("DarkMode_Explorer")
+                } else {
+                    w!("Explorer")
+                },
+                null(),
+            );
+            SendMessageW(self.edit, WM_SETFONT, font as usize, 1);
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    fn restyle(&self, dpi: u32) {
+        let next = Style::read(&self.data.borrow().cfg, dpi);
+        if self.view.borrow().style == next {
+            return;
+        }
+        let old = self.view.replace(View::new(next));
+        self.apply_style();
+        drop(old);
+        self.resize();
+        self.refresh(false);
+    }
+
+    fn resize(&self) {
+        let mut r = RECT::default();
+        unsafe {
+            GetClientRect(self.hwnd, &mut r);
+        }
+        let radius = {
+            let mut v = self.view.borrow_mut();
+            v.resize(r.right, r.bottom);
+            if v.style.modern {
+                v.style.px(15)
+            } else {
+                0
+            }
+        };
+        self.position_edit();
+        unsafe {
+            if radius > 0 && r.right > 0 && r.bottom > 0 {
+                let region = CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, radius, radius);
+                if !region.is_null() && SetWindowRgn(self.hwnd, region, 0) == 0 {
+                    DeleteObject(region);
+                }
+            }
+        }
+        self.tip_changed.set(true);
+        self.redraw();
+    }
+
+    fn position_edit(&self) {
+        let edit = self.view.borrow().edit();
+        unsafe {
+            SetWindowPos(
+                self.edit,
+                null_mut(),
+                edit.x,
+                edit.y,
+                edit.w,
+                edit.h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn refresh(&self, reset: bool) {
+        // The tab strip gains or loses a row when the visible categories change.
+        let old_y = self.view.borrow().edit().y;
+        self.view.borrow_mut().measure(&self.data.borrow(), reset);
+        if self.view.borrow().edit().y != old_y {
+            self.position_edit();
+        }
+        self.tip_changed.set(true);
+        self.redraw();
+    }
+
+    fn input(&self) {
+        let text = unsafe {
+            let length = GetWindowTextLengthW(self.edit) + 1;
+            let mut buf = vec![0u16; length as usize];
+            let n = GetWindowTextW(self.edit, buf.as_mut_ptr(), length);
+            String::from_utf16_lossy(&buf[..n as usize])
+        };
+        let text = text.trim();
+        if self.data.borrow().query == text {
+            return;
+        }
+        self.data.borrow_mut().changed(text.to_owned());
+        self.events
+            .borrow_mut()
+            .retain(|a| !matches!(a, Action::Search(_)));
+        self.search(false);
+        self.redraw();
+    }
+
+    fn search(&self, immediate: bool) {
+        {
+            let mut data = self.data.borrow_mut();
+            let Some(deadline) = data.deadline else {
+                return;
+            };
+            if !immediate && Instant::now() < deadline {
+                return;
+            }
+            data.search();
+            if data.awaiting {
+                self.push(Action::Search(data.query.clone()));
+            }
+        }
+        self.refresh(true);
+    }
+
+    fn with_path(&self, action: fn(String) -> Action) {
+        if let Some(path) = self.data.borrow().path() {
+            self.push(action(path.to_owned()));
+        }
+    }
+
+    fn activate(&self) {
+        let action = if pressed(VK_SHIFT) {
+            Action::Copy
+        } else if pressed(VK_CONTROL) {
+            Action::Open
+        } else if !self.global {
+            Action::Execute
+        } else if self
+            .data
+            .borrow()
+            .cfg
+            .get("全局性菜单项功能", "复制到剪切板")
+            == "直接打开"
+        {
+            Action::Open
+        } else {
+            Action::Copy
+        };
+        self.with_path(action);
+    }
+
+    fn navigate(&self, key: u16) {
+        self.search(true);
+        let page = self.view.borrow().page() as usize;
+        let next = {
+            let data = self.data.borrow();
+            let n = data.len();
+            if n == 0 {
+                return;
+            }
+            let row = data.selected.unwrap_or(0);
+            match key {
+                VK_UP => {
+                    if row == 0 {
+                        n - 1
+                    } else {
+                        row - 1
+                    }
+                }
+                VK_DOWN => data.selected.map_or(0, |i| (i + 1) % n),
+                VK_PRIOR => row.saturating_sub(page),
+                VK_NEXT => (row + page).min(n - 1),
+                VK_END => n - 1,
+                _ => 0,
+            }
+        };
+        self.select(next);
+    }
+
+    fn select(&self, index: usize) {
+        self.data.borrow_mut().selected = Some(index);
+        let mut view = self.view.borrow_mut();
+        view.reveal(index);
+        view.hover = Hit::Empty;
+        drop(view);
+        self.tip_changed.set(true);
+        self.redraw();
+    }
+
+    fn cycle(&self, reverse: bool) {
+        let next = {
+            let data = self.data.borrow();
+            let n = data.buttons.len();
+            let current = data
+                .buttons
+                .iter()
+                .position(|b| b.command == Command::Group(data.active))
+                .unwrap_or(if reverse { 0 } else { n.saturating_sub(1) });
+            (1..=n).find_map(|step| {
+                let i = if reverse {
+                    (current + n - step) % n
+                } else {
+                    (current + step) % n
+                };
+                match data.buttons[i].command {
+                    Command::Group(g) => Some(g),
+                    _ => None,
+                }
+            })
+        };
+        if let Some(g) = next {
+            self.group(g);
+        }
+    }
+
+    fn group(&self, group: usize) {
+        {
+            let mut data = self.data.borrow_mut();
+            data.active = group;
+            data.query.clear();
+            data.search();
+        }
+        self.events
+            .borrow_mut()
+            .retain(|a| !matches!(a, Action::Search(_) | Action::Refresh));
+        unsafe {
+            SetWindowTextW(self.edit, w!(""));
+            SetFocus(self.edit);
+        }
+        self.refresh(true);
+        self.push(Action::Refresh);
+    }
+
+    fn click(&self, p: POINT, double: bool) {
+        let hit = self.view.borrow().hit(p);
+        self.tip_changed.set(true);
+        match hit {
+            Hit::Close => self.closed.set(true),
+            Hit::More => self.push(Action::More),
+            Hit::Clear => unsafe {
+                SetWindowTextW(self.edit, w!(""));
+                SetFocus(self.edit);
+            },
+            Hit::Edit => unsafe {
+                SetFocus(self.edit);
+            },
+            Hit::Arrow(dir) => {
+                let mut view = self.view.borrow_mut();
+                let by = view.style.px(80) * dir;
+                view.shift_tabs(by);
+                drop(view);
+                self.redraw();
+            }
+            Hit::Button(i) => {
+                let command = self.data.borrow().buttons[i].command;
+                match command {
+                    Command::Group(g) => self.group(g),
+                    Command::Paste => self.with_path(Action::Paste),
+                    Command::More => self.push(Action::More),
+                }
+            }
+            Hit::Scroll(horizontal) => {
+                self.view.borrow_mut().drag_bar(horizontal, p, true);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.redraw();
+            }
+            Hit::Row(i) => {
+                if self.data.borrow().deadline.is_some() {
+                    self.search(true);
+                    return;
+                }
+                let single = !self.global && self.data.borrow().cfg.on("单击运行跳转", false);
+                let was_selected = self.data.borrow().selected == Some(i);
+                self.select(i);
+                if (single && !double) || (!single && double && was_selected) {
+                    self.activate();
+                }
+                unsafe {
+                    SetFocus(self.edit);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_move(&self, p: POINT) {
+        {
+            let mut v = self.view.borrow_mut();
+            if let Some((horizontal, _)) = v.drag {
+                v.drag_bar(horizontal, p, false);
+            } else {
+                let hit = v.hit(p);
+                if v.hover == hit {
+                    return;
+                }
+                v.hover = hit;
+            }
+        }
+        unsafe {
+            TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            });
+        }
+        self.tip_changed.set(true);
+        self.redraw();
+    }
+
+    fn wheel(&self, message: u32, w: WPARAM, l: LPARAM) {
+        let p = client(self.hwnd, point(l));
+        let mut v = self.view.borrow_mut();
+        v.wheel += (w >> 16) as i16 as i32;
+        let steps = v.wheel / WHEEL_DELTA as i32;
+        v.wheel %= WHEEL_DELTA as i32;
+        if steps == 0 {
+            return;
+        }
+        let dx = steps * v.style.px(50);
+        if matches!(v.hit(p), Hit::Button(_) | Hit::Arrow(_)) {
+            v.shift_tabs(if message == WM_MOUSEHWHEEL { dx } else { -dx });
+        } else if message == WM_MOUSEHWHEEL || w & 4 != 0 {
+            v.scroll(if message == WM_MOUSEHWHEEL { dx } else { -dx }, 0);
+        } else {
+            v.scroll(0, -3 * steps);
+        }
+        v.hover = v.hit(p);
+        drop(v);
+        self.tip_changed.set(true);
+        self.redraw();
+    }
+
+    fn context(&self, screen: Option<POINT>) {
+        let pos = if let Some(p) = screen {
+            let local = client(self.hwnd, p);
+            let hit = self.view.borrow().hit(local);
+            if let Hit::Row(row) = hit {
+                self.select(row);
+            }
+            p
+        } else {
+            let e = self.view.borrow().edit();
+            let mut p = POINT {
+                x: e.x,
+                y: e.y + e.h,
+            };
+            unsafe {
+                ClientToScreen(self.hwnd, &mut p);
+            }
+            p
+        };
+        let path = self.data.borrow().path().map(str::to_owned);
+        let menu = unsafe { CreatePopupMenu() };
+        if menu.is_null() {
+            return;
+        }
+        let add = |id: usize, label: &str| unsafe {
+            AppendMenuW(
+                menu,
+                if id == 0 { MF_SEPARATOR } else { MF_STRING },
+                id,
+                wide(label).as_ptr(),
+            );
+        };
+        if path.is_some() {
+            add(1, "打开(&O)");
+            add(2, "打开所在路径");
+            add(3, "复制到剪贴板(&C)\tCtrl+C");
+            add(4, "直接复制粘贴(&V)");
+            add(0, "");
+            add(5, "设为默认路径(&D)");
+            add(6, "添加到常用(&A)");
+            add(7, "从常用中移除(&R)");
+            add(0, "");
+        }
+        if !self.global {
+            add(8, "允许当前窗口自动弹出");
+            add(9, "禁止当前窗口自动弹出");
+            add(10, "在该程序中禁用快速跳转");
+            add(0, "");
+        }
+        add(11, "刷新\tF5");
+        add(12, "设置(&S)");
+        add(13, "更多功能");
+        add(14, "关闭\tEsc");
+        let command = unsafe {
+            let id = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                pos.x,
+                pos.y,
+                0,
+                self.hwnd,
+                null(),
+            );
+            DestroyMenu(menu);
+            id
+        };
+        let action = match command {
+            1..=7 => {
+                let Some(path) = path else { return };
+                match command {
+                    1 => Action::Open(path),
+                    2 => {
+                        let p = Path::new(&path);
+                        if p.is_file() {
+                            Action::Open(p.parent().unwrap_or(p).to_string_lossy().into_owned())
+                        } else {
+                            Action::Open(path)
+                        }
+                    }
+                    3 => Action::Copy(path),
+                    4 => Action::Paste(path),
+                    5 => Action::Default(path),
+                    6 => Action::Add(path),
+                    _ => Action::Remove(path),
+                }
+            }
+            8 => Action::Include,
+            9 => Action::Exclude,
+            10 => Action::Block,
+            11 => Action::Refresh,
+            12 => Action::Settings,
+            13 => Action::More,
+            14 => Action::Close,
+            _ => return,
+        };
+        self.push(action);
+    }
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Ui;
+    if raw.is_null() {
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+    Rc::increment_strong_count(raw);
+    let ui = Rc::from_raw(raw);
+    match msg {
+        WM_CLOSE => ui.closed.set(true),
+        WM_NCDESTROY => {
+            ui.destroyed.set(true);
+            ui.closed.set(true);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Rc::from_raw(raw));
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let focused = GetFocus() == ui.edit;
+            ui.view
+                .borrow_mut()
+                .paint(dc, &ui.data.borrow(), focused, ui.global);
+            EndPaint(hwnd, &ps);
+        }
+        WM_SIZE => ui.resize(),
+        WM_GETMINMAXINFO => {
+            let (x, y) = ui.view.borrow().minimum();
+            (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x, y };
+        }
+        WM_NCHITTEST => {
+            let default = DefWindowProcW(hwnd, msg, w, l);
+            if default != HTCLIENT as isize {
+                return default;
+            }
+            let p = client(hwnd, point(l));
+            return ui.view.borrow().frame_hit(p).unwrap_or(HTCLIENT) as isize;
+        }
+        WM_DPICHANGED => {
+            let r = *(l as *const RECT);
+            ui.restyle((w & 0xffff) as u32);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            ui.theme_changed.set(true);
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        WM_SETFOCUS => {
+            SetFocus(ui.edit);
+        }
+        WM_CTLCOLOREDIT => {
+            let view = ui.view.borrow();
+            let dc = w as HDC;
+            SetTextColor(dc, view.style.fg);
+            SetBkColor(dc, view.style.surface);
+            SetDCBrushColor(dc, view.style.surface);
+            return GetStockObject(DC_BRUSH) as isize;
+        }
+        WM_COMMAND if l as HWND == ui.edit => match (w >> 16) as u32 {
+            EN_CHANGE => ui.input(),
+            EN_SETFOCUS | EN_KILLFOCUS => ui.redraw(),
+            _ => {}
+        },
+        WM_MOUSEMOVE => ui.mouse_move(point(l)),
+        WM_MOUSELEAVE => {
+            ui.view.borrow_mut().hover = Hit::Empty;
+            ui.tip_changed.set(true);
+            ui.redraw();
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => ui.wheel(msg, w, l),
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => ui.click(point(l), msg == WM_LBUTTONDBLCLK),
+        WM_LBUTTONUP => {
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+        }
+        WM_CAPTURECHANGED => {
+            ui.view.borrow_mut().drag = None;
+            ui.redraw();
+        }
+        WM_CONTEXTMENU if w as HWND == hwnd => ui.context((l != -1).then(|| point(l))),
+        _ => return DefWindowProcW(hwnd, msg, w, l),
+    }
+    0
+}
+
+struct Tooltip {
+    hwnd: HWND,
+    tool: TTTOOLINFOW,
+    text: Vec<u16>,
+    due: Option<Instant>,
+    shown: bool,
+}
+
+impl Tooltip {
+    unsafe fn new(owner: HWND) -> Self {
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            TOOLTIPS_CLASSW,
+            null(),
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+            0,
+            0,
+            0,
+            0,
+            owner,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        let tool = TTTOOLINFOW {
+            cbSize: size_of::<TTTOOLINFOW>() as u32,
+            hwnd: owner,
+            uId: 1,
+            uFlags: TTF_TRACK | TTF_ABSOLUTE | TTF_TRANSPARENT,
+            lpszText: w!("") as *mut u16,
+            ..Default::default()
+        };
+        SendMessageW(
+            hwnd,
+            TTM_ADDTOOLW,
+            0,
+            (&tool as *const TTTOOLINFOW) as isize,
+        );
+        SendMessageW(hwnd, TTM_SETMAXTIPWIDTH, 0, 700);
+        Self {
+            hwnd,
+            tool,
+            text: Vec::new(),
+            due: None,
+            shown: false,
+        }
+    }
+
+    fn tick(&mut self, ui: &Ui) {
+        let info = (&self.tool as *const TTTOOLINFOW) as isize;
+        if ui.tip_changed.replace(false) {
+            if self.shown {
+                unsafe {
+                    SendMessageW(self.hwnd, TTM_TRACKACTIVATE, 0, info);
+                }
+                self.shown = false;
+            }
+            self.due = None;
+            if !matches!(
+                ui.view.borrow().hover,
+                Hit::Empty | Hit::Header | Hit::Edit | Hit::Scroll(_)
+            ) {
+                let data = ui.data.borrow();
+                if data.cfg.on("悬停提示状态", true) {
+                    let delay = data.cfg.num("延迟悬停显示", 300).max(0) as u64;
+                    self.due = Some(Instant::now() + Duration::from_millis(delay));
+                }
+            }
+        }
+        let Some(due) = self.due else { return };
+        if due > Instant::now() {
+            return;
+        }
+        self.due = None;
+        let mut p = POINT::default();
+        unsafe {
+            GetCursorPos(&mut p);
+            if WindowFromPoint(p) != ui.hwnd {
+                return;
+            }
+        }
+        let hit = ui.view.borrow().hover;
+        {
+            let data = ui.data.borrow();
+            let text = match hit {
+                Hit::Row(i) => data.get(i).map(|e| e.path.as_str()),
+                Hit::Button(i) => data.buttons.get(i).map(|b| match b.command {
+                    Command::Group(g) => data.groups[g].0.as_str(),
+                    Command::Paste => "复制并粘贴到目标窗口",
+                    Command::More => "更多功能",
+                }),
+                Hit::Close => Some("关闭 (Esc)"),
+                Hit::More => Some("更多功能"),
+                Hit::Clear if !data.query.is_empty() => Some("清空搜索"),
+                Hit::Arrow(_) => Some("滚动分类"),
+                _ => None,
+            };
+            let Some(text) = text else { return };
+            self.text.clear();
+            self.text.extend(text.encode_utf16().chain([0]));
+        }
+        self.tool.lpszText = self.text.as_mut_ptr();
+        let pos = (p.x + 12) as u16 as isize | (((p.y + 20) as u16 as isize) << 16);
+        unsafe {
+            SendMessageW(self.hwnd, TTM_UPDATETIPTEXTW, 0, info);
+            SendMessageW(self.hwnd, TTM_TRACKPOSITION, 0, pos);
+            SendMessageW(self.hwnd, TTM_TRACKACTIVATE, 1, info);
+        }
+        self.shown = true;
+    }
+}

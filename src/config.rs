@@ -1,0 +1,519 @@
+use crate::{home, wide};
+use chrono::Local;
+use std::{collections::HashSet, env, fs, io, ops::Range, path::Path};
+use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
+use windows_sys::Win32::{
+    Globalization::*, Storage::FileSystem::*, UI::Input::KeyboardAndMouse::*,
+};
+
+const BASE: &str = "基础配置";
+const DEFAULT: &str = include_str!("../assets/default.ini");
+const CONFIG: &str = "个人配置.ini";
+const HISTORY: &str = "ICO/历史跳转.ini";
+
+fn decode(bytes: &[u8]) -> io::Result<String> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "无效的配置文件编码");
+    if let Some(data) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        if data.len() % 2 != 0 {
+            return Err(invalid());
+        }
+        return char::decode_utf16(
+            data.chunks_exact(2)
+                .map(|v| u16::from_le_bytes([v[0], v[1]])),
+        )
+        .collect::<Result<_, _>>()
+        .map_err(|_| invalid());
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Ok(s.trim_start_matches('\u{feff}').to_owned());
+    }
+    // 旧脚本默认使用系统 ANSI 代码页；解码失败时绝不覆盖原文件。
+    unsafe {
+        let len = i32::try_from(bytes.len()).map_err(|_| invalid())?;
+        let mut buf = vec![0u16; bytes.len()];
+        let n = MultiByteToWideChar(
+            CP_ACP,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            buf.as_mut_ptr(),
+            len,
+        );
+        if n == 0 {
+            return Err(invalid());
+        }
+        String::from_utf16(&buf[..n as usize]).map_err(|_| invalid())
+    }
+}
+
+pub fn replace(path: &Path, text: &str) -> io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut data = Vec::with_capacity(text.len() + 2);
+    for word in std::iter::once(0xfeff).chain(text.encode_utf16()) {
+        data.extend_from_slice(&word.to_le_bytes());
+    }
+    let result = fs::write(&tmp, data).and_then(|_| unsafe {
+        if MoveFileExW(
+            wide(&tmp.to_string_lossy()).as_ptr(),
+            wide(&path.to_string_lossy()).as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+#[derive(Clone)]
+pub struct Config {
+    raw: Vec<String>,
+    base: Range<usize>,
+}
+fn header(line: &str) -> Option<&str> {
+    line.trim()
+        .strip_prefix('[')?
+        .strip_suffix(']')
+        .map(str::trim)
+}
+fn section(raw: &[String], name: &str) -> Option<Range<usize>> {
+    let start = raw.iter().position(|s| header(s) == Some(name))? + 1;
+    let end = raw[start..]
+        .iter()
+        .position(|s| header(s).is_some())
+        .map_or(raw.len(), |i| i + start);
+    Some(start..end)
+}
+fn content(s: &str) -> bool {
+    !s.trim().is_empty() && !s.trim_start().starts_with(';')
+}
+impl Config {
+    pub fn load() -> io::Result<Self> {
+        match fs::read(home().join(CONFIG)) {
+            Ok(data) => Ok(Self::from_text(&decode(&data)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let cfg = Self::from_text(DEFAULT);
+                cfg.save()?;
+                Ok(cfg)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    pub fn save(&self) -> io::Result<()> {
+        replace(&home().join(CONFIG), &self.text())
+    }
+    pub fn from_text(text: &str) -> Self {
+        let raw: Vec<_> = text
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(String::from)
+            .collect();
+        let base = section(&raw, BASE).unwrap_or_default();
+        Self { raw, base }
+    }
+    pub fn text(&self) -> String {
+        self.raw.join("\r\n") + "\r\n"
+    }
+    pub fn lines(&self, name: &str) -> impl Iterator<Item = &str> {
+        self.raw[section(&self.raw, name).unwrap_or_default()]
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| content(s))
+    }
+    pub fn get<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
+        self.raw[self.base.clone()]
+            .iter()
+            .find_map(|s| {
+                let (k, v) = s.split_once('=')?;
+                k.trim().eq_ignore_ascii_case(key).then(|| v.trim())
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or(default)
+    }
+    pub fn on(&self, key: &str, default: bool) -> bool {
+        match self.get(key, "") {
+            "开启" | "是" | "1" | "true" => true,
+            "关闭" | "否" | "0" | "false" => false,
+            _ => default,
+        }
+    }
+    pub fn num(&self, key: &str, default: i32) -> i32 {
+        self.get(key, "").parse().unwrap_or(default)
+    }
+    pub fn set(&mut self, key: &str, value: &str) {
+        let line = format!("{key}={value}");
+        if let Some(old) = self.raw[self.base.clone()].iter_mut().find(|s| {
+            s.split_once('=')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+        }) {
+            *old = line;
+            return;
+        }
+        if self.base.start == 0 {
+            self.raw.push(format!("[{BASE}]"));
+            self.base = self.raw.len()..self.raw.len();
+        }
+        self.raw.insert(self.base.end, line);
+        self.base.end += 1;
+    }
+    pub fn set_lines(&mut self, name: &str, lines: &[String]) {
+        if let Some(range) = section(&self.raw, name) {
+            let mut entries = lines.iter();
+            let mut new = Vec::new();
+            for line in &self.raw[range.clone()] {
+                if !content(line) {
+                    new.push(line.clone());
+                } else if let Some(s) = entries.next() {
+                    new.push(s.clone());
+                }
+            }
+            new.extend(entries.cloned());
+            self.raw.splice(range, new);
+        } else {
+            self.raw.push(format!("[{name}]"));
+            self.raw.extend_from_slice(lines);
+        }
+        self.base = section(&self.raw, BASE).unwrap_or_default();
+    }
+    pub fn blocked(&self, exe: &str) -> bool {
+        !exe.is_empty()
+            && self
+                .get("屏蔽xiaoyao程序列表", "")
+                .split([',', '，'])
+                .any(|s| exe.eq_ignore_ascii_case(s.trim()))
+    }
+    pub fn common(&self, section: &str, exe: &str) -> Vec<Entry> {
+        let clean = self.on("替换双斜杠单反斜杠双引号", false);
+        let show = self.on("失效路径显示设置", true);
+        unique(
+            self.lines(section)
+                .filter_map(|s| parse_entry(s, exe, clean))
+                .filter(|e| show || Path::new(&e.path).exists()),
+        )
+    }
+    pub fn add_common(&mut self, path: &str, exe: &str) {
+        let id = identity(path);
+        let clean = self.on("替换双斜杠单反斜杠双引号", false);
+        if self
+            .lines("常用路径")
+            .filter_map(|s| parse_entry(s, exe, clean))
+            .any(|e| identity(&e.path) == id)
+        {
+            return;
+        }
+        let mut lines = vec![path.to_owned()];
+        lines.extend(self.lines("常用路径").map(String::from));
+        self.set_lines("常用路径", &lines);
+    }
+    pub fn remove_common(&mut self, path: &str, exe: &str, group: Option<usize>) {
+        let clean = self.on("替换双斜杠单反斜杠双引号", false);
+        let id = identity(path);
+        for index in group.unwrap_or(0)..=group.unwrap_or(5) {
+            let section = if index == 0 {
+                "常用路径".to_owned()
+            } else {
+                format!("常用路径{index}")
+            };
+            let mut lines: Vec<_> = self.lines(&section).map(String::from).collect();
+            let len = lines.len();
+            let matches = |line: &String| {
+                parse_entry(line, exe, clean).is_some_and(|e| identity(&e.path) == id)
+            };
+            lines.retain(|line| !matches(line));
+            if lines.len() != len {
+                self.set_lines(&section, &lines);
+            }
+        }
+    }
+}
+
+pub fn folder(id: &windows::core::GUID) -> Option<String> {
+    unsafe {
+        let ptr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let text = ptr.to_string().ok();
+        CoTaskMemFree(Some(ptr.0.cast()));
+        text
+    }
+}
+fn variable(name: &str) -> Option<String> {
+    let format = match name.to_ascii_lowercase().as_str() {
+        "a_desktop" => return folder(&FOLDERID_Desktop),
+        "a_mydocuments" => return folder(&FOLDERID_Documents),
+        "a_programs" => return folder(&FOLDERID_Programs),
+        "a_startup" => return folder(&FOLDERID_Startup),
+        "a_appdata" => return folder(&FOLDERID_RoamingAppData),
+        "a_appdatacommon" => return folder(&FOLDERID_ProgramData),
+        "a_desktopcommon" => return folder(&FOLDERID_PublicDesktop),
+        "a_windir" => return env::var("WINDIR").ok(),
+        "a_scriptdir" | "a_workingdir" => return Some(home().to_string_lossy().into_owned()),
+        "a_temp" => return Some(env::temp_dir().to_string_lossy().into_owned()),
+        "a_username" => return env::var("USERNAME").ok(),
+        "a_computername" => return env::var("COMPUTERNAME").ok(),
+        "a_yyyy" => "%Y",
+        "a_mm" => "%m",
+        "a_dd" => "%d",
+        "a_hour" => "%H",
+        "a_min" => "%M",
+        "a_sec" => "%S",
+        "a_now" => "%Y%m%d%H%M%S",
+        _ => return env::var(name).ok(),
+    };
+    Some(Local::now().format(format).to_string())
+}
+pub fn expand(mut text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    while let Some((prefix, rest)) = text.split_once('%') {
+        let Some((name, tail)) = rest.split_once('%') else {
+            break;
+        };
+        out.push_str(prefix);
+        if name.is_empty() {
+            out.push('%');
+        } else if let Some(v) = variable(name) {
+            out.push_str(&v);
+        } else {
+            out.push('%');
+            out.push_str(name);
+            out.push('%');
+        }
+        text = tail;
+    }
+    out.push_str(text);
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub path: String,
+    pub alias: String,
+}
+impl Entry {
+    pub fn plain(path: String) -> Self {
+        Self {
+            path,
+            alias: String::new(),
+        }
+    }
+    pub fn label(&self, cfg: &Config) -> String {
+        let name = if !self.alias.is_empty() {
+            &self.alias
+        } else {
+            self.path
+                .trim_end_matches(['\\', '/'])
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&self.path)
+        };
+        if cfg.on("只显示文件夹名", false) {
+            name.to_owned()
+        } else if !self.alias.is_empty() || cfg.on("文件夹名显示在前", false) {
+            format!("{name}  ·  {}", self.path)
+        } else {
+            self.path.clone()
+        }
+    }
+}
+fn parse_entry(line: &str, exe: &str, clean: bool) -> Option<Entry> {
+    let line = if line
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("ahk_exe "))
+    {
+        let (filter, path) = line[8..].split_once('=')?;
+        if !filter.trim().eq_ignore_ascii_case(exe) {
+            return None;
+        }
+        path.trim()
+    } else {
+        line
+    };
+    let (raw, alias) = line
+        .rsplit_once('?')
+        .filter(|(p, _)| *p != r"\\" && !line.contains("://"))
+        .unwrap_or((line, ""));
+    let mut path = expand(raw.trim());
+    if clean && !path.contains("://") {
+        path = path.replace('"', "").replace('/', r"\");
+        let unc = path.starts_with(r"\\");
+        path = path
+            .split('\\')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(r"\");
+        if unc {
+            path.insert_str(0, r"\\");
+        }
+        if path.ends_with(':') {
+            path.push('\\');
+        }
+    }
+    (!path.is_empty()).then(|| Entry {
+        path,
+        alias: alias.trim().to_owned(),
+    })
+}
+pub fn identity(s: &str) -> String {
+    s.trim()
+        .trim_end_matches(['\\', '/'])
+        .replace('/', r"\")
+        .to_lowercase()
+}
+pub fn unique(entries: impl IntoIterator<Item = Entry>) -> Vec<Entry> {
+    let mut seen = HashSet::new();
+    entries
+        .into_iter()
+        .filter(|e| !e.path.trim().is_empty() && seen.insert(identity(&e.path)))
+        .collect()
+}
+pub fn history() -> io::Result<Vec<Entry>> {
+    match fs::read(home().join(HISTORY)) {
+        Ok(data) => Ok(unique(
+            decode(&data)?
+                .lines()
+                .map(|s| Entry::plain(s.trim().to_owned())),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+fn recent(path: &str, old: Vec<Entry>, limit: usize) -> Vec<Entry> {
+    let mut list = unique(std::iter::once(Entry::plain(path.to_owned())).chain(old));
+    list.truncate(limit);
+    list
+}
+pub fn record(path: &str, cfg: &Config) -> io::Result<()> {
+    let limit = cfg.num("历史跳转保留数", 5).max(0) as usize;
+    let rows = recent(path, history()?, limit);
+    fs::create_dir_all(home().join("ICO"))?;
+    replace(
+        &home().join(HISTORY),
+        &rows
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect::<Vec<_>>()
+            .join("\r\n"),
+    )
+}
+
+pub fn hotkey(text: &str) -> Option<(u32, u32)> {
+    let mut key = text.trim();
+    let mut mods = 0;
+    while let Some(c) = key.as_bytes().first() {
+        mods |= match c {
+            b'^' => MOD_CONTROL,
+            b'!' => MOD_ALT,
+            b'+' => MOD_SHIFT,
+            b'#' => MOD_WIN,
+            _ => break,
+        };
+        key = &key[1..];
+    }
+    let k = key.trim_matches(['{', '}']).to_ascii_uppercase();
+    let vk = match k.as_str() {
+        "SPACE" => VK_SPACE,
+        "TAB" => VK_TAB,
+        "ENTER" => VK_RETURN,
+        "ESC" | "ESCAPE" => VK_ESCAPE,
+        "HOME" => VK_HOME,
+        "END" => VK_END,
+        "PGUP" => VK_PRIOR,
+        "PGDN" => VK_NEXT,
+        "INSERT" | "INS" => VK_INSERT,
+        "DELETE" | "DEL" => VK_DELETE,
+        "UP" => VK_UP,
+        "DOWN" => VK_DOWN,
+        "LEFT" => VK_LEFT,
+        "RIGHT" => VK_RIGHT,
+        "BACKSPACE" => VK_BACK,
+        "APPSKEY" => VK_APPS,
+        _ if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0] as u16,
+        _ if k.starts_with('F') => {
+            VK_F1
+                + k[1..]
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|n| (1..=24).contains(n))?
+                - 1
+        }
+        _ if k.starts_with("NUMPAD") => {
+            VK_NUMPAD0 + k[6..].parse::<u16>().ok().filter(|n| *n < 10)?
+        }
+        _ => return None,
+    };
+    Some((mods, vk as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn utf16_and_utf8() {
+        let s = "[常用路径]\r\nD:\\资料";
+        let data: Vec<_> = std::iter::once(0xfeff)
+            .chain(s.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode(&data).unwrap(), s);
+        assert_eq!(decode(s.as_bytes()).unwrap(), s);
+        assert!(decode(&data[..data.len() - 1]).is_err());
+    }
+    #[test]
+    fn scoped_paths_and_comments() {
+        let mut c=Config::from_text("[常用路径]\n;说明\nahk_exe QQ.exe=D:\\a=b?文档\nahk_exe Other.exe=D:\\a=b\n[基础配置]\n未知=保留\n空=\n");
+        assert_eq!(
+            c.common("常用路径", "qq.EXE"),
+            [Entry {
+                path: r"D:\a=b".into(),
+                alias: "文档".into()
+            }]
+        );
+        c.remove_common(r"d:\A=B\", "qq.exe", None);
+        c.set("默认路径", r"C:\");
+        assert_eq!(
+            c.lines("常用路径").collect::<Vec<_>>(),
+            [r"ahk_exe Other.exe=D:\a=b"]
+        );
+        assert!(c.text().contains(";说明"));
+        assert_eq!(c.get("未知", ""), "保留");
+        assert_eq!(c.get("空", "回退"), "回退");
+    }
+    #[test]
+    fn normalize_unc_and_roots() {
+        for (s, p) in [
+            (
+                r#""\\server\share\\foo/bar"?共享"#,
+                r"\\server\share\foo\bar",
+            ),
+            (r"C:\\", r"C:\"),
+            (r"\\?\C:\long", r"\\?\C:\long"),
+            ("ftp://host/a", "ftp://host/a"),
+        ] {
+            assert_eq!(parse_entry(s, "", true).unwrap().path, p);
+        }
+    }
+    #[test]
+    fn mru_is_case_insensitive_and_bounded() {
+        let old = [r"D:\b", r"C:\a", r"D:\c"]
+            .map(|s| Entry::plain(s.into()))
+            .to_vec();
+        let now = recent(r"c:\A\", old, 2);
+        assert_eq!(
+            now.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+            [r"c:\A\", r"D:\b"]
+        );
+        assert!(recent("C:\\", now, 0).is_empty());
+    }
+    #[test]
+    fn keys() {
+        assert_eq!(
+            hotkey("^+{F12}"),
+            Some((MOD_CONTROL | MOD_SHIFT, VK_F12 as u32))
+        );
+        assert_eq!(hotkey("^g"), Some((MOD_CONTROL, 71)));
+        assert_eq!(hotkey("^F25"), None);
+        assert_eq!(hotkey(""), None);
+    }
+}

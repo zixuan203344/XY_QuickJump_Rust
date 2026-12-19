@@ -1,0 +1,360 @@
+use crate::{
+    config::{folder, Config, Entry},
+    panel::coordinate,
+    wide, Groups, Target,
+};
+use std::{mem::zeroed, ptr::null};
+use windows::Win32::UI::Shell::*;
+use windows_sys::Win32::{
+    Foundation::*,
+    Storage::FileSystem::GetLogicalDrives,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+pub enum Command {
+    Choose(String),
+    Copy(String),
+    Open(String),
+    Add(String),
+    Settings,
+    Style,
+    About,
+    Home,
+    Reload,
+    Suspend,
+    Quit,
+    Toggle(&'static str),
+    ShowDefault,
+    Block,
+    Include,
+    Exclude,
+    Unlist,
+    Info,
+    Close,
+}
+use Command::*;
+struct Menu {
+    root: HMENU,
+    items: Vec<Command>,
+    icons: Vec<windows_sys::Win32::Graphics::Gdi::HBITMAP>,
+}
+impl Menu {
+    fn new() -> Self {
+        Self {
+            root: unsafe { CreatePopupMenu() },
+            items: vec![],
+            icons: vec![],
+        }
+    }
+    fn add(&mut self, parent: HMENU, label: &str, action: Command) {
+        self.items.push(action);
+        unsafe {
+            AppendMenuW(parent, MF_STRING, self.items.len(), wide(label).as_ptr());
+        }
+    }
+    fn sub(&self, label: &str) -> HMENU {
+        unsafe {
+            let sub = CreatePopupMenu();
+            AppendMenuW(self.root, MF_POPUP, sub as usize, wide(label).as_ptr());
+            sub
+        }
+    }
+    fn divider(&self) {
+        unsafe {
+            AppendMenuW(self.root, MF_SEPARATOR, 0, null());
+        }
+    }
+    fn rows(
+        &mut self,
+        parent: HMENU,
+        rows: &[Entry],
+        cfg: &Config,
+        keys: &mut impl Iterator<Item = char>,
+    ) {
+        let mut names = std::collections::HashMap::<String, usize>::new();
+        for row in rows {
+            let name = row.label(cfg).replace('&', "&&");
+            let count = names.entry(name.clone()).or_default();
+            *count += 1;
+            let label = if *count > 1 {
+                format!("{name} ({count})")
+            } else {
+                name
+            };
+            let label = match keys.next() {
+                Some(c) => format!("(&{c}) {label}"),
+                None => label,
+            };
+            self.add(parent, &label, Choose(row.path.clone()));
+            if cfg.on("是否加载图标", true) {
+                self.icon(parent);
+            }
+        }
+    }
+    fn icon(&mut self, parent: HMENU) {
+        unsafe {
+            use windows_sys::Win32::{
+                Graphics::Gdi::*,
+                UI::Shell::{
+                    SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON,
+                    SHGFI_USEFILEATTRIBUTES,
+                },
+            };
+            if self.icons.is_empty() {
+                let mut info: SHFILEINFOW = zeroed();
+                if SHGetFileInfoW(
+                    wide("folder").as_ptr(),
+                    16,
+                    &mut info,
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+                ) == 0
+                {
+                    return;
+                }
+                let screen = GetDC(std::ptr::null_mut());
+                let dc = CreateCompatibleDC(screen);
+                let size = GetSystemMetrics(SM_CXSMICON);
+                let mut bmi: BITMAPINFO = zeroed();
+                bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bmi.bmiHeader.biWidth = size;
+                bmi.bmiHeader.biHeight = -size;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                let mut bits = std::ptr::null_mut();
+                let bitmap =
+                    CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+                if !bitmap.is_null() {
+                    let old = SelectObject(dc, bitmap);
+                    DrawIconEx(
+                        dc,
+                        0,
+                        0,
+                        info.hIcon,
+                        size,
+                        size,
+                        0,
+                        std::ptr::null_mut(),
+                        DI_NORMAL,
+                    );
+                    SelectObject(dc, old);
+                    self.icons.push(bitmap);
+                }
+                DestroyIcon(info.hIcon);
+                DeleteDC(dc);
+                ReleaseDC(std::ptr::null_mut(), screen);
+            }
+            if let Some(&bitmap) = self.icons.first() {
+                let data = MENUITEMINFOW {
+                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_BITMAP,
+                    hbmpItem: bitmap,
+                    ..zeroed()
+                };
+                SetMenuItemInfoW(parent, self.items.len() as u32, 0, &data);
+            }
+        }
+    }
+    fn group(&mut self, label: &str, rows: &[Entry], cfg: &Config) {
+        if !rows.is_empty() {
+            let sub = self.sub(label);
+            self.rows(
+                sub,
+                rows,
+                cfg,
+                &mut "1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars(),
+            );
+        }
+    }
+    fn settings(&mut self, parent: HMENU, cfg: &Config, local: bool) {
+        if local {
+            for (key, label) in [
+                ("自动跳转到默认路径", "自动跳到默认路径"),
+                ("历史路径设为默认路径", "历史路径设为默认"),
+                ("自动跳转到文件管理器路径", "自动跳到文件管理器路径"),
+            ] {
+                self.add(parent, label, Toggle(key));
+                if cfg.on(key, false) {
+                    unsafe {
+                        CheckMenuItem(parent, self.items.len() as u32, MF_CHECKED);
+                    }
+                }
+            }
+            self.add(parent, "查看默认路径", ShowDefault);
+            self.add(parent, "允许当前窗口自动弹出", Include);
+            self.add(parent, "禁止当前窗口自动弹出", Exclude);
+            self.add(parent, "从自动弹出列表移除", Unlist);
+            self.add(parent, "在该程序中禁用", Block);
+            self.add(parent, "窗口信息", Info);
+        }
+        self.add(parent, "设置(&D)", Settings);
+        self.add(parent, "重载(&R)", Reload);
+        self.add(parent, "退出(&E)", Quit);
+    }
+    fn run(mut self, owner: HWND, point: POINT) -> Command {
+        unsafe {
+            SetForegroundWindow(owner);
+            let id = TrackPopupMenu(
+                self.root,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                point.x,
+                point.y,
+                0,
+                owner,
+                null(),
+            );
+            PostMessageW(owner, WM_NULL, 0, 0);
+            if id <= 0 {
+                return Close;
+            }
+            match self.items.swap_remove(id as usize - 1) {
+                Choose(s) if GetAsyncKeyState(VK_SHIFT as i32) < 0 => Copy(s),
+                Choose(s) if GetAsyncKeyState(VK_CONTROL as i32) < 0 => Open(s),
+                cmd => cmd,
+            }
+        }
+    }
+}
+impl Drop for Menu {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyMenu(self.root);
+            for icon in self.icons.drain(..) {
+                windows_sys::Win32::Graphics::Gdi::DeleteObject(icon);
+            }
+        }
+    }
+}
+fn mouse() -> POINT {
+    unsafe {
+        let mut p = zeroed();
+        GetCursorPos(&mut p);
+        p
+    }
+}
+pub fn tray(owner: HWND, suspended: bool) -> Command {
+    let mut m = Menu::new();
+    for (label, cmd) in [
+        ("设置(&D)", Settings),
+        ("切换界面风格(&U)", Style),
+        ("关于(&G)", About),
+        ("程序目录(&F)", Home),
+    ] {
+        m.add(m.root, label, cmd);
+    }
+    m.divider();
+    m.add(m.root, "重载(&R)", Reload);
+    m.add(
+        m.root,
+        if suspended {
+            "恢复(&S)"
+        } else {
+            "停用(&S)"
+        },
+        Suspend,
+    );
+    m.add(m.root, "退出(&E)", Quit);
+    m.run(owner, mouse())
+}
+pub fn more(owner: HWND, cfg: &Config, local: bool) -> Command {
+    let mut m = Menu::new();
+    m.settings(m.root, cfg, local);
+    m.run(owner, mouse())
+}
+fn computer() -> Vec<Entry> {
+    let mut entries: Vec<_> = [
+        FOLDERID_Desktop,
+        FOLDERID_Documents,
+        FOLDERID_Downloads,
+        FOLDERID_Pictures,
+        FOLDERID_Music,
+        FOLDERID_Videos,
+    ]
+    .iter()
+    .filter_map(folder)
+    .map(Entry::plain)
+    .collect();
+    let mask = unsafe { GetLogicalDrives() };
+    entries.extend(
+        (0..26)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| Entry::plain(format!("{}:\\", (b'A' + i) as char))),
+    );
+    entries
+}
+pub fn paths(owner: HWND, cfg: &Config, target: &Target, global: bool, groups: &Groups) -> Command {
+    let mut m = Menu::new();
+    let hint = if global {
+        cfg.get("全局性菜单项功能", "复制到剪切板")
+    } else {
+        "跳转"
+    };
+    unsafe {
+        AppendMenuW(
+            m.root,
+            MF_DISABLED | MF_GRAYED,
+            0,
+            wide(&format!("{hint}   ·   Shift 复制   Ctrl 打开")).as_ptr(),
+        );
+    }
+    let mut keys = "1234567890IJKLNQRUVWXYZ".chars();
+    if let Some((active, rest)) = groups[0].1.split_first() {
+        m.rows(
+            m.root,
+            std::slice::from_ref(active),
+            cfg,
+            &mut std::iter::once('A'),
+        );
+        m.rows(m.root, rest, cfg, &mut keys);
+        m.add(m.root, "(&T) 将当前路径加入常用", Add(active.path.clone()));
+    } else if !global {
+        if let Some(path) = crate::dialog::current(target.hwnd) {
+            m.add(m.root, "(&T) 将当前路径加入常用", Add(path));
+        }
+    }
+    m.divider();
+    let common = &groups[1].1;
+    let count = common
+        .len()
+        .min(cfg.num("常用路径最多显示数量", 9).max(0) as usize);
+    m.rows(m.root, &common[..count], cfg, &mut keys);
+    m.group("(&M) 更多常用", &common[count..], cfg);
+    for ((name, rows), c) in groups.iter().skip(5).zip("BDEFG".chars()) {
+        m.group(&format!("(&{c}) {}", name.replace('&', "&&")), rows, cfg);
+    }
+    if cfg.on("显示此电脑子菜单", true) {
+        m.group("(&P) 此电脑", &computer(), cfg);
+    }
+    m.group("(&H) 历史打开", &groups[2].1, cfg);
+    m.group("(&O) DO 收藏夹", &groups[4].1, cfg);
+    m.divider();
+    let sub = m.sub("(&S) 更多设置");
+    m.settings(sub, cfg, !global);
+    m.add(m.root, "(&C) 关闭菜单", Close);
+    let mut p = mouse();
+    if !global {
+        let mut rect = RECT::default();
+        unsafe {
+            GetWindowRect(target.hwnd, &mut rect);
+        }
+        let at = |key: &str, base: i32, mouse: i32| {
+            let v = cfg.get(key, "鼠标位置");
+            if v.contains("鼠标位置") {
+                mouse
+            } else {
+                coordinate(v, target.hwnd)
+                    .map(|n| {
+                        if v.contains("父窗口X") || v.contains("父窗口Y") {
+                            n
+                        } else {
+                            base.saturating_add(n)
+                        }
+                    })
+                    .unwrap_or(mouse)
+            }
+        };
+        p.x = at("弹出位置X坐标", rect.left, p.x);
+        p.y = at("弹出位置Y坐标", rect.top, p.y);
+    }
+    m.run(owner, p)
+}

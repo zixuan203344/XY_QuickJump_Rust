@@ -1,0 +1,996 @@
+use super::*;
+use model::title;
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+fn system_dark() -> bool {
+    let mut light = 1u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut light as *mut u32).cast(),
+            &mut 4,
+        ) == 0
+            && light == 0
+    }
+}
+
+fn bgr(rgb: u32) -> u32 {
+    rgb.swap_bytes() >> 8
+}
+
+fn color(text: &str, fallback: u32) -> u32 {
+    let digits = text
+        .trim_start_matches('#')
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    if digits.len() == 6 {
+        if let Ok(rgb) = u32::from_str_radix(digits, 16) {
+            return bgr(rgb);
+        }
+    }
+    fallback
+}
+
+fn mix(base: u32, tint: u32, parts: u32) -> u32 {
+    let channel = |mask: u32| ((base & mask) * (16 - parts) + (tint & mask) * parts) / 16 & mask;
+    channel(0xff) | channel(0xff00) | channel(0xff0000)
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Style {
+    pub modern: bool,
+    pub caption: bool,
+    pub dark: bool,
+    pub alpha: u8,
+    pub fg: u32,
+    pub surface: u32,
+    pub dpi: u32,
+    bg: u32,
+    accent: u32,
+    subtle: u32,
+    border: u32,
+    hover: u32,
+    selection: u32,
+    face: String,
+    points: i32,
+    line: i32,
+    names: bool,
+    max_name: i32,
+}
+
+impl Style {
+    pub fn read(cfg: &Config, dpi: u32) -> Self {
+        let dark = match cfg.get("深浅主题切换", "跟随系统") {
+            "深色" => true,
+            "浅色" => false,
+            _ => system_dark(),
+        };
+        let modern = cfg.get("界面风格", "现代") != "经典";
+        let default_bg = match (dark, modern) {
+            (true, true) => bgr(0x1e2128),
+            (true, false) => bgr(0x202020),
+            (false, true) => bgr(0xf7f8fa),
+            (false, false) => unsafe { GetSysColor(COLOR_WINDOW) },
+        };
+        let bg = color(cfg.get("窗口背景颜色", ""), default_bg);
+        let fg = color(
+            cfg.get("窗口字体颜色", ""),
+            bgr(if dark { 0xe7eaf0 } else { 0x1f2329 }),
+        );
+        let accent = if modern {
+            color(
+                cfg.get("现代UI强调色", ""),
+                bgr(if dark { 0x78acff } else { 0x2864dc }),
+            )
+        } else {
+            unsafe { GetSysColor(COLOR_HIGHLIGHT) }
+        };
+        let surface = if modern {
+            if dark {
+                bgr(0x262b34)
+            } else {
+                bgr(0xffffff)
+            }
+        } else {
+            bg
+        };
+        let alpha = if modern {
+            match cfg.num("现代UI透明度", 255) {
+                a @ 200..=254 => a as u8,
+                _ => 255,
+            }
+        } else {
+            cfg.num("窗口透明度", 245).clamp(0, 255) as u8
+        };
+        Self {
+            modern,
+            dark,
+            alpha,
+            fg,
+            bg,
+            accent,
+            surface,
+            dpi,
+            caption: !cfg.on("隐藏标题栏", false),
+            subtle: mix(surface, fg, 10),
+            border: mix(surface, fg, 3),
+            hover: mix(surface, accent, 2),
+            selection: if modern {
+                mix(surface, accent, 3)
+            } else {
+                accent
+            },
+            face: cfg.get("窗口字体名称", "Microsoft YaHei UI").to_owned(),
+            points: cfg.num("窗口字体大小", 9).clamp(6, 36),
+            line: cfg.num("窗口文本行距", 20).clamp(1, 200),
+            names: cfg.on("文件夹名显示在前", false),
+            max_name: cfg.num("名称列最大宽度", 200).clamp(1, 4096),
+        }
+    }
+
+    pub fn px(&self, n: i32) -> i32 {
+        (n * self.dpi as i32 + 48) / 96
+    }
+
+    pub fn flags(&self) -> u32 {
+        let frame = if self.modern {
+            0
+        } else if self.caption {
+            WS_THICKFRAME | WS_CAPTION | WS_SYSMENU
+        } else {
+            WS_THICKFRAME
+        };
+        WS_POPUP | WS_CLIPCHILDREN | frame
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Area {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Area {
+    fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+    fn rect(self) -> RECT {
+        RECT {
+            left: self.x,
+            top: self.y,
+            right: self.x + self.w,
+            bottom: self.y + self.h,
+        }
+    }
+    fn contains(self, p: POINT) -> bool {
+        p.x >= self.x && p.x < self.x + self.w && p.y >= self.y && p.y < self.y + self.h
+    }
+    fn inset(self, x: i32, y: i32) -> Self {
+        Self::new(self.x + x, self.y + y, self.w - x * 2, self.h - y * 2)
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hit {
+    #[default]
+    Empty,
+    Header,
+    Close,
+    More,
+    Clear,
+    Edit,
+    Button(usize),
+    Arrow(i32),
+    Row(usize),
+    Scroll(bool),
+}
+
+struct Font(HFONT);
+impl Font {
+    fn new(style: &Style, weight: u32) -> Self {
+        unsafe {
+            Self(CreateFontW(
+                -((style.points * style.dpi as i32 + 36) / 72),
+                0,
+                0,
+                0,
+                weight as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32,
+                DEFAULT_PITCH as u32,
+                wide(&style.face).as_ptr(),
+            ))
+        }
+    }
+}
+impl Drop for Font {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.0);
+        }
+    }
+}
+
+// The memory DC retains the bitmap between frames. Select the original bitmap back
+// before deleting it, and keep only one temporary UTF-16 buffer for all visible text.
+struct Canvas {
+    dc: HDC,
+    original: HGDIOBJ,
+    size: (i32, i32),
+    text: Vec<u16>,
+}
+
+impl Canvas {
+    fn new() -> Self {
+        let dc = unsafe { CreateCompatibleDC(null_mut()) };
+        unsafe {
+            SetBkMode(dc, TRANSPARENT as i32);
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SelectObject(dc, GetStockObject(NULL_PEN));
+        }
+        Self {
+            dc,
+            original: null_mut(),
+            size: (0, 0),
+            text: Vec::new(),
+        }
+    }
+
+    fn prepare(&mut self, dest: HDC, w: i32, h: i32) -> bool {
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        if self.size != (w, h) {
+            unsafe {
+                let bitmap = CreateCompatibleBitmap(dest, w, h);
+                if bitmap.is_null() {
+                    return false;
+                }
+                let old = SelectObject(self.dc, bitmap);
+                if self.original.is_null() {
+                    self.original = old;
+                } else {
+                    DeleteObject(old);
+                }
+            }
+            self.size = (w, h);
+        }
+        true
+    }
+
+    fn width(&mut self, text: &str) -> i32 {
+        self.text.clear();
+        self.text.extend(text.encode_utf16());
+        let mut sz = SIZE::default();
+        unsafe {
+            GetTextExtentPoint32W(self.dc, self.text.as_ptr(), self.text.len() as i32, &mut sz);
+        }
+        sz.cx
+    }
+
+    fn label(&mut self, rect: Area, text: &str, color: u32, flags: u32) {
+        if rect.w <= 0 || rect.h <= 0 || text.is_empty() {
+            return;
+        }
+        self.text.clear();
+        self.text.extend(text.encode_utf16());
+        unsafe {
+            SetTextColor(self.dc, color);
+            DrawTextW(
+                self.dc,
+                self.text.as_ptr(),
+                self.text.len() as i32,
+                &mut rect.rect(),
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | flags,
+            );
+        }
+    }
+
+    fn fill(&self, rect: Area, color: u32, radius: i32) {
+        if rect.w <= 0 || rect.h <= 0 {
+            return;
+        }
+        unsafe {
+            SetDCBrushColor(self.dc, color);
+            if radius == 0 {
+                FillRect(self.dc, &rect.rect(), GetStockObject(DC_BRUSH));
+            } else {
+                RoundRect(
+                    self.dc,
+                    rect.x,
+                    rect.y,
+                    rect.x + rect.w,
+                    rect.y + rect.h,
+                    radius * 2,
+                    radius * 2,
+                );
+            }
+        }
+    }
+
+    fn clip(&self, r: Area) {
+        unsafe {
+            SaveDC(self.dc);
+            IntersectClipRect(self.dc, r.x, r.y, r.x + r.w, r.y + r.h);
+        }
+    }
+    fn restore(&self) {
+        unsafe {
+            RestoreDC(self.dc, -1);
+        }
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.original.is_null() {
+                DeleteObject(SelectObject(self.dc, self.original));
+            }
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Bar {
+    track: Area,
+    thumb: Area,
+    travel: i32,
+    range: i32,
+}
+
+impl Bar {
+    fn new(track: Area, horizontal: bool, page: i32, range: i32, offset: i32, min: i32) -> Self {
+        let length = if horizontal { track.w } else { track.h };
+        let size = ((length as i64 * page as i64 / (page + range) as i64) as i32)
+            .max(min)
+            .min(length);
+        let travel = length - size;
+        let start = (travel as i64 * offset as i64 / range as i64) as i32;
+        let thumb = if horizontal {
+            Area {
+                x: track.x + start,
+                w: size,
+                ..track
+            }
+        } else {
+            Area {
+                y: track.y + start,
+                h: size,
+                ..track
+            }
+        };
+        Self {
+            track,
+            thumb,
+            travel,
+            range,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Layout {
+    screen: Area,
+    header: Area,
+    more: Area,
+    close: Area,
+    tabs: Area,
+    arrows: [Area; 2],
+    search: Area,
+    clear: Area,
+    edit: Area,
+    list: Area,
+    foot: Area,
+    row: i32,
+    page: i32,
+    bars: [Option<Bar>; 2],
+}
+
+pub(super) struct View {
+    pub style: Style,
+    canvas: Canvas,
+    body: Font,
+    bold: Font,
+    line: i32,
+    layout: Layout,
+    tabs: Vec<(i32, i32)>,
+    tabs_end: i32,
+    tab_offset: i32,
+    column: i32,
+    extent: i32,
+    count: i32,
+    top: i32,
+    left: i32,
+    pub hover: Hit,
+    pub drag: Option<(bool, i32)>,
+    pub wheel: i32,
+}
+
+impl View {
+    pub fn new(style: Style) -> Self {
+        let canvas = Canvas::new();
+        let body = Font::new(&style, FW_NORMAL);
+        let bold = Font::new(&style, FW_BOLD);
+        let mut metrics = TEXTMETRICW::default();
+        unsafe {
+            SelectObject(canvas.dc, body.0);
+            GetTextMetricsW(canvas.dc, &mut metrics);
+        }
+        Self {
+            style,
+            canvas,
+            body,
+            bold,
+            line: metrics.tmHeight.max(1),
+            layout: Layout::default(),
+            tabs: Vec::new(),
+            tabs_end: 0,
+            tab_offset: 0,
+            column: 0,
+            extent: 0,
+            count: 0,
+            top: 0,
+            left: 0,
+            hover: Hit::Empty,
+            drag: None,
+            wheel: 0,
+        }
+    }
+
+    pub fn font(&self) -> HFONT {
+        self.body.0
+    }
+    pub fn page(&self) -> i32 {
+        self.layout.page.max(1)
+    }
+    pub fn edit(&self) -> Area {
+        self.layout.edit
+    }
+    pub fn minimum(&self) -> (i32, i32) {
+        let s = &self.style;
+        let lines = if s.modern {
+            4 + s.caption as i32 + s.names as i32
+        } else {
+            3
+        };
+        (s.px(220), (self.line * lines + s.px(92)).max(s.px(160)))
+    }
+
+    pub fn measure(&mut self, data: &Model, reset: bool) {
+        if reset {
+            self.top = 0;
+            self.left = 0;
+        }
+        self.count = data.len() as i32;
+        self.hover = Hit::Empty;
+        let s = &self.style;
+        self.tabs.clear();
+        self.tabs_end = 0;
+        for b in &data.buttons {
+            let w = (self.canvas.width(&b.text) + s.px(14)).clamp(s.px(32), s.px(144));
+            self.tabs.push((self.tabs_end, w));
+            self.tabs_end += w + s.px(if s.modern { 3 } else { 1 });
+        }
+        self.column = 0;
+        self.extent = 0;
+        if !s.modern {
+            for i in 0..data.len() {
+                if let Some(entry) = data.get(i) {
+                    if s.names {
+                        self.column = self.column.max(self.canvas.width(title(entry)) + s.px(12));
+                    }
+                    self.extent = self.extent.max(self.canvas.width(&entry.path) + s.px(12));
+                }
+            }
+            self.column = self.column.min(s.px(s.max_name));
+            self.extent += self.column;
+        }
+        self.resize(self.layout.screen.w, self.layout.screen.h);
+        if reset {
+            if let Some(tab) = data
+                .buttons
+                .iter()
+                .position(|b| b.command == Command::Group(data.active))
+            {
+                self.reveal_tab(tab);
+            }
+        }
+    }
+
+    pub fn resize(&mut self, w: i32, h: i32) {
+        let s = &self.style;
+        let px = |n| s.px(n);
+        let pad = px(if s.modern { 10 } else { 3 });
+        let head = if s.modern && s.caption {
+            self.line + px(20)
+        } else {
+            0
+        };
+        let top = if head == 0 { pad } else { head };
+        let mut l = Layout {
+            screen: Area::new(0, 0, w, h),
+            header: Area::new(0, 0, w, head),
+            ..Default::default()
+        };
+        if head > 0 {
+            l.close = Area::new(w - pad - px(26), (head - px(26)) / 2, px(26), px(26));
+            l.more = Area {
+                x: l.close.x - px(30),
+                ..l.close
+            };
+        }
+        l.tabs = Area::new(
+            pad,
+            top,
+            w - 2 * pad,
+            if self.tabs.is_empty() {
+                0
+            } else {
+                self.line + px(9)
+            },
+        );
+        if self.tabs_end > l.tabs.w {
+            let arrow = px(21);
+            l.arrows = [
+                Area { w: arrow, ..l.tabs },
+                Area {
+                    x: w - pad - arrow,
+                    w: arrow,
+                    ..l.tabs
+                },
+            ];
+            l.tabs = l.tabs.inset(arrow, 0);
+        }
+        self.tab_offset = self.tab_offset.clamp(0, (self.tabs_end - l.tabs.w).max(0));
+        let gap = if l.tabs.h == 0 {
+            0
+        } else {
+            px(if s.modern { 7 } else { 3 })
+        };
+        l.search = Area::new(
+            pad,
+            top + l.tabs.h + gap,
+            w - 2 * pad,
+            self.line + px(if s.modern { 14 } else { 8 }),
+        );
+        l.clear = Area::new(w - pad - px(26), l.search.y, px(26), l.search.h);
+        l.edit = Area::new(
+            pad + px(7),
+            l.search.y + (l.search.h - self.line) / 2 - 1,
+            (l.search.w - px(34)).max(1),
+            self.line + 2,
+        );
+        let y = l.search.y + l.search.h + px(if s.modern { 7 } else { 3 });
+        let foot = if s.modern { self.line + px(9) } else { pad };
+        l.foot = Area::new(0, h - foot, w, foot);
+        l.list = Area::new(pad, y, (w - pad * 2).max(1), (h - foot - y).max(1));
+        l.row = if s.modern {
+            self.line * (1 + s.names as i32) + px((6 + (s.line - 20) / 2).clamp(3, 16))
+        } else {
+            px(s.line).max(self.line + 2)
+        };
+        let bar = px(if s.modern { 9 } else { 13 });
+        let overflow = self.count > l.list.h / l.row;
+        if self.extent > l.list.w - if overflow { bar } else { 0 } {
+            l.list.h = (l.list.h - bar).max(1);
+        }
+        l.page = (l.list.h / l.row).max(1);
+        if self.count > l.page {
+            l.list.w = (l.list.w - bar).max(1);
+        }
+        self.layout = l;
+        self.scroll(0, 0);
+    }
+
+    fn reveal_tab(&mut self, tab: usize) {
+        if let Some(&(x, w)) = self.tabs.get(tab) {
+            let width = self.layout.tabs.w;
+            self.tab_offset = self.tab_offset.max(x + w - width).min(x);
+        }
+    }
+
+    pub fn shift_tabs(&mut self, by: i32) {
+        self.tab_offset =
+            (self.tab_offset + by).clamp(0, (self.tabs_end - self.layout.tabs.w).max(0));
+    }
+
+    pub fn scroll(&mut self, dx: i32, dy: i32) {
+        let l = &mut self.layout;
+        let x_max = (self.extent - l.list.w).max(0);
+        let y_max = (self.count - l.page).max(0);
+        self.left = (self.left + dx).clamp(0, x_max);
+        self.top = (self.top + dy).clamp(0, y_max);
+        let t = self.style.px(if self.style.modern { 9 } else { 13 });
+        let min = self.style.px(18);
+        l.bars[0] = (y_max > 0).then(|| {
+            Bar::new(
+                Area::new(l.list.x + l.list.w, l.list.y, t, l.list.h),
+                false,
+                l.page,
+                y_max,
+                self.top,
+                min,
+            )
+        });
+        l.bars[1] = (x_max > 0).then(|| {
+            Bar::new(
+                Area::new(l.list.x, l.list.y + l.list.h, l.list.w, t),
+                true,
+                l.list.w,
+                x_max,
+                self.left,
+                min,
+            )
+        });
+    }
+
+    pub fn reveal(&mut self, row: usize) {
+        let row = row as i32;
+        self.scroll(0, row - row.clamp(self.top, self.top + self.page() - 1));
+    }
+
+    pub fn drag_bar(&mut self, horizontal: bool, p: POINT, start: bool) {
+        let Some(bar) = self.layout.bars[horizontal as usize] else {
+            return;
+        };
+        if bar.travel == 0 {
+            return;
+        }
+        let (cursor, track, thumb, size) = if horizontal {
+            (p.x, bar.track.x, bar.thumb.x, bar.thumb.w)
+        } else {
+            (p.y, bar.track.y, bar.thumb.y, bar.thumb.h)
+        };
+        if start {
+            self.drag = Some((
+                horizontal,
+                if bar.thumb.contains(p) {
+                    cursor - thumb
+                } else {
+                    size / 2
+                },
+            ));
+        }
+        if let Some((_, anchor)) = self.drag {
+            let value = ((cursor - track - anchor).clamp(0, bar.travel) as i64 * bar.range as i64
+                / bar.travel as i64) as i32;
+            if horizontal {
+                self.scroll(value - self.left, 0);
+            } else {
+                self.scroll(0, value - self.top);
+            }
+        }
+    }
+
+    fn button(&self, i: usize) -> Area {
+        let (offset, w) = self.tabs[i];
+        Area {
+            x: self.layout.tabs.x + offset - self.tab_offset,
+            w,
+            ..self.layout.tabs
+        }
+    }
+
+    pub fn hit(&self, p: POINT) -> Hit {
+        let l = &self.layout;
+        if l.close.contains(p) {
+            return Hit::Close;
+        }
+        if l.more.contains(p) {
+            return Hit::More;
+        }
+        if l.header.contains(p) {
+            return Hit::Header;
+        }
+        if l.clear.contains(p) {
+            return Hit::Clear;
+        }
+        if l.search.contains(p) {
+            return Hit::Edit;
+        }
+        for (i, a) in l.arrows.iter().enumerate() {
+            if a.contains(p) {
+                return Hit::Arrow(if i == 0 { -1 } else { 1 });
+            }
+        }
+        if l.tabs.contains(p) {
+            for i in 0..self.tabs.len() {
+                if self.button(i).contains(p) {
+                    return Hit::Button(i);
+                }
+            }
+        }
+        for (i, bar) in l.bars.iter().enumerate() {
+            if bar.is_some_and(|b| b.track.contains(p)) {
+                return Hit::Scroll(i == 1);
+            }
+        }
+        if l.list.contains(p) {
+            let i = self.top + (p.y - l.list.y) / l.row;
+            if i < self.count {
+                return Hit::Row(i as usize);
+            }
+        }
+        Hit::Empty
+    }
+
+    pub fn frame_hit(&self, p: POINT) -> Option<u32> {
+        let l = &self.layout;
+        if self.style.modern {
+            let edge = self.style.px(5);
+            let left = p.x < edge;
+            let top = p.y < edge;
+            let right = p.x >= l.screen.w - edge;
+            let bottom = p.y >= l.screen.h - edge;
+            if left || top || right || bottom {
+                return Some(match (left, right, top, bottom) {
+                    (true, _, true, _) => HTTOPLEFT,
+                    (true, _, _, true) => HTBOTTOMLEFT,
+                    (_, true, true, _) => HTTOPRIGHT,
+                    (_, true, _, true) => HTBOTTOMRIGHT,
+                    (true, _, _, _) => HTLEFT,
+                    (_, true, _, _) => HTRIGHT,
+                    (_, _, true, _) => HTTOP,
+                    _ => HTBOTTOM,
+                });
+            }
+        }
+        if self.hit(p) == Hit::Header
+            || (!self.style.caption && self.hit(p) == Hit::Empty && !l.list.contains(p))
+        {
+            return Some(HTCAPTION);
+        }
+        None
+    }
+
+    pub fn paint(&mut self, dc: HDC, data: &Model, edit_focus: bool, global: bool) {
+        let s = &self.style;
+        let l = &self.layout;
+        let px = |n| s.px(n);
+        let radius = if s.modern { px(6) } else { 0 };
+        let (w, h) = (l.screen.w, l.screen.h);
+        let c = &mut self.canvas;
+        if !c.prepare(dc, w, h) {
+            return;
+        }
+        c.fill(l.screen, s.border, radius);
+        c.fill(l.screen.inset(1, 1), s.bg, radius);
+        if l.header.h > 0 {
+            let mark = Area::new(px(10), (l.header.h - px(23)) / 2, px(23), px(23));
+            c.fill(mark, s.accent, radius);
+            c.label(mark, "↗", 0xffffff, DT_CENTER);
+            unsafe {
+                SelectObject(c.dc, self.bold.0);
+            }
+            let heading = if global {
+                "快速跳转 · 全局"
+            } else {
+                "快速跳转"
+            };
+            c.label(
+                Area::new(px(42), 0, l.more.x - px(44), l.header.h),
+                heading,
+                s.fg,
+                DT_END_ELLIPSIS,
+            );
+            unsafe {
+                SelectObject(c.dc, self.body.0);
+            }
+        }
+        for (hit, rect, text) in [
+            (Hit::Close, l.close, "×"),
+            (Hit::More, l.more, "⋯"),
+            (Hit::Arrow(-1), l.arrows[0], "‹"),
+            (Hit::Arrow(1), l.arrows[1], "›"),
+        ] {
+            if hit == self.hover {
+                c.fill(rect, s.hover, radius);
+            }
+            c.label(rect, text, s.fg, DT_CENTER);
+        }
+        c.clip(l.tabs);
+        for (i, button) in data.buttons.iter().enumerate() {
+            let (x, w) = self.tabs[i];
+            let r = Area {
+                x: l.tabs.x + x - self.tab_offset,
+                w,
+                ..l.tabs
+            };
+            if r.x >= l.tabs.x + l.tabs.w || r.x + r.w <= l.tabs.x {
+                continue;
+            }
+            let active = button.command == Command::Group(data.active);
+            let bg = if active {
+                s.accent
+            } else if self.hover == Hit::Button(i) {
+                s.hover
+            } else {
+                s.surface
+            };
+            if !s.modern {
+                c.fill(r, s.border, 0);
+            }
+            c.fill(r.inset(1, 1), bg, radius);
+            let ink = if active { contrast(s.accent) } else { s.fg };
+            c.label(
+                r.inset(px(3), 0),
+                &button.text,
+                ink,
+                DT_CENTER | DT_END_ELLIPSIS,
+            );
+        }
+        c.restore();
+        c.fill(
+            l.search,
+            if edit_focus { s.accent } else { s.border },
+            radius,
+        );
+        c.fill(l.search.inset(1, 1), s.surface, radius);
+        if !data.query.is_empty() {
+            c.label(
+                l.clear,
+                "×",
+                if self.hover == Hit::Clear {
+                    s.accent
+                } else {
+                    s.subtle
+                },
+                DT_CENTER,
+            );
+        }
+        c.fill(l.list, s.surface, radius);
+        c.clip(l.list);
+        if self.count == 0 {
+            let text = if data.awaiting || data.deadline.is_some() {
+                "搜索中…"
+            } else if data.query.is_empty() {
+                "没有可显示的路径"
+            } else {
+                "没有匹配的路径"
+            };
+            c.label(l.list, text, s.subtle, DT_CENTER);
+        }
+        for i in self.top..self.count.min(self.top + l.page + 1) {
+            let Some(entry) = data.get(i as usize) else {
+                continue;
+            };
+            let r = Area {
+                y: l.list.y + (i - self.top) * l.row,
+                h: l.row,
+                ..l.list
+            };
+            let selected = data.selected == Some(i as usize);
+            if selected || self.hover == Hit::Row(i as usize) {
+                c.fill(r, if selected { s.selection } else { s.hover }, radius);
+            }
+            let ink = if !selected {
+                s.fg
+            } else if s.modern {
+                s.accent
+            } else {
+                contrast(s.accent)
+            };
+            if s.modern {
+                let x = r.x + px(10);
+                let y = r.y + r.h / 2;
+                c.fill(Area::new(x, y - px(6), px(7), px(4)), ink, px(1));
+                c.fill(Area::new(x, y - px(4), px(15), px(10)), ink, px(2));
+                c.fill(
+                    Area::new(x + px(2), y - px(2), px(11), px(6)),
+                    if selected { s.selection } else { s.surface },
+                    px(1),
+                );
+                let a = Area {
+                    x: r.x + px(33),
+                    w: r.w - px(40),
+                    ..r
+                };
+                let name = title(entry);
+                if s.names && name != entry.path {
+                    unsafe {
+                        SelectObject(c.dc, self.bold.0);
+                    }
+                    c.label(Area { h: r.h / 2, ..a }, name, ink, DT_END_ELLIPSIS);
+                    unsafe {
+                        SelectObject(c.dc, self.body.0);
+                    }
+                    c.label(
+                        Area {
+                            y: r.y + r.h / 2,
+                            h: r.h - r.h / 2,
+                            ..a
+                        },
+                        &entry.path,
+                        s.subtle,
+                        DT_PATH_ELLIPSIS | DT_END_ELLIPSIS,
+                    );
+                } else {
+                    c.label(a, &entry.path, ink, DT_PATH_ELLIPSIS | DT_END_ELLIPSIS);
+                }
+            } else {
+                let x = r.x - self.left + px(5);
+                if s.names {
+                    c.label(
+                        Area {
+                            x,
+                            w: self.column - px(6),
+                            ..r
+                        },
+                        title(entry),
+                        ink,
+                        DT_END_ELLIPSIS,
+                    );
+                }
+                c.label(
+                    Area {
+                        x: x + self.column,
+                        w: self.extent - self.column,
+                        ..r
+                    },
+                    &entry.path,
+                    ink,
+                    0,
+                );
+            }
+        }
+        c.restore();
+        for (i, bar) in l.bars.iter().enumerate() {
+            let Some(bar) = bar else { continue };
+            let active = self.drag.is_some_and(|(axis, _)| axis == (i == 1))
+                || self.hover == Hit::Scroll(i == 1);
+            if !s.modern {
+                c.fill(bar.track, s.hover, 0);
+            }
+            let thumb = if i == 1 {
+                bar.thumb.inset(0, px(2))
+            } else {
+                bar.thumb.inset(px(2), 0)
+            };
+            c.fill(
+                thumb,
+                if active {
+                    s.accent
+                } else {
+                    mix(s.surface, s.fg, 6)
+                },
+                radius,
+            );
+        }
+        if s.modern {
+            c.fill(Area { h: 1, ..l.foot }, s.border, 0);
+            let hint = if global && data.cfg.get("全局性菜单项功能", "复制到剪切板") == "直接打开"
+            {
+                "↑↓ 选择   回车打开   Esc 关闭"
+            } else if global {
+                "↑↓ 选择   回车复制   Esc 关闭"
+            } else {
+                "↑↓ 选择   回车跳转   Esc 关闭   右键更多"
+            };
+            c.label(l.foot.inset(px(10), 0), hint, s.subtle, DT_END_ELLIPSIS);
+        }
+        unsafe {
+            BitBlt(dc, 0, 0, w, h, c.dc, 0, 0, SRCCOPY);
+        }
+    }
+}
+
+fn contrast(c: u32) -> u32 {
+    if (c & 255) * 299 + ((c >> 8) & 255) * 587 + (c >> 16) * 114 > 150000 {
+        0x141414
+    } else {
+        0xffffff
+    }
+}
