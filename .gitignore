@@ -1,6 +1,8 @@
 # Cargo、Windows 发布包和本地调试产物。保留 Cargo.lock 和 assets/。
 /target/
 /dist/
+/backups/
+/.dist-*/
 /release/
 /xy-quickjump.exe
 /xy-quickjump-core.exe
