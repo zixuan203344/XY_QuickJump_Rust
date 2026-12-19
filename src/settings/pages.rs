@@ -563,16 +563,13 @@ impl Form {
                     Number(0, i32::MAX),
                     [460, 74, 267],
                 )?;
-                self.label(
-                    "需要先运行 Everything。未运行时仍可在已收集的路径中搜索。",
-                    [176, 111, 551, 24],
-                )?;
-                self.section("Everything 排除条件", 147)?;
+                self.sdk_field(cfg)?;
+                self.section("Everything 排除条件", 201)?;
                 self.edit(
                     "ev排除列表",
                     cfg.get("ev排除列表", ""),
                     Kind::Value("", Query),
-                    [176, 177, 551, 146],
+                    [176, 231, 551, 97],
                 )?;
                 self.label("按 Everything 语法输入。可分行编辑，保存时自动用空格连接。\r\n例如排除系统目录与回收站：\r\n!C:\\Windows* !?:\\$RECYCLE.BIN*",[176,335,551,66])?;
             }

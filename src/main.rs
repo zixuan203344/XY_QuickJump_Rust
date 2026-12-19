@@ -123,7 +123,7 @@ struct Session {
 }
 struct Search {
     send: Sender<(usize, String, Config)>,
-    recv: Receiver<(usize, String, Vec<Entry>)>,
+    recv: Receiver<(usize, String, Config, Vec<Entry>)>,
 }
 impl Search {
     fn new() -> Self {
@@ -132,14 +132,15 @@ impl Search {
         // The Everything SDK has process-wide query state. Keep it on one worker and
         // discard superseded queries for the same panel before starting the next IPC.
         std::thread::spawn(move || {
+            let mut engine = sources::everything::Engine::default();
             while let Ok((id, q, cfg)) = requests.recv() {
                 let mut pending = HashMap::from([(id, (q, cfg))]);
                 for (id, q, cfg) in requests.try_iter() {
                     pending.insert(id, (q, cfg));
                 }
                 for (id, (q, cfg)) in pending {
-                    let rows = unique(sources::search(&q, &cfg).into_iter().map(Entry::plain));
-                    if results.send((id, q, rows)).is_err() {
+                    let rows = unique(engine.search(&q, &cfg).into_iter().map(Entry::plain));
+                    if results.send((id, q, cfg, rows)).is_err() {
                         return;
                     }
                 }
@@ -439,7 +440,10 @@ impl App {
         if self.paused {
             return Ok(());
         }
-        for (id, q, rows) in self.search.recv.try_iter() {
+        for (id, q, cfg, rows) in self.search.recv.try_iter() {
+            if !sources::everything::same_settings(&cfg, &self.cfg) {
+                continue;
+            }
             if let Some(p) = self
                 .panels
                 .iter_mut()

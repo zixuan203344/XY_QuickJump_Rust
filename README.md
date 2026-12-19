@@ -23,7 +23,7 @@ Windows x64 文件对话框快速跳转。用 Rust、Win32、Shell COM 和 UI Au
 .\dist\xy-quickjump.exe --settings
 ```
 
-发布目录为 `dist/`，包含两个已嵌入图标的 EXE 和 `辅助/` 下的 `Everything64.dll`、`get_tabs.lua`。完整部署复制整个目录；仅需后台时可单独复制 `xy-quickjump-core.exe`。`target/` 是构建缓存，不用于分发。重新打包前请退出程序；脚本仅更新这四个文件，若直接在发布目录运行过，分享前请移走个人配置和历史。
+发布目录为 `dist/`，包含两个已嵌入图标的 EXE 和 `plugin/` 下的 `Everything64.dll`、`get_tabs.lua`。完整部署复制整个目录；仅需后台时可单独复制 `xy-quickjump-core.exe`。`target/` 是构建缓存，不用于分发。重新打包前请退出程序；脚本仅更新这四个文件，若直接在发布目录运行过，分享前请移走个人配置和历史。
 
 依赖已缓存时可运行 `.\package.ps1 -Offline`。只构建核心：`cargo build --release --locked --bin xy-quickjump-core`。运行 `cargo test --locked` 执行单元测试。
 
@@ -91,7 +91,8 @@ ahk_exe QQ.exe=D:\接收文件
 ## 可选集成与限制
 
 - 资源管理器使用 Shell COM。Directory Opus 使用 `dopusrt.exe`、标签信息与 `favorites.ofv`；Total Commander、XYplorer 使用窗口消息和剪贴板；Q-Dir 提取控件中的目录。
-- Double Commander 新增 `cm_ExecuteScript` 按钮，参数为 `辅助\get_tabs.lua` 的完整路径，绑定 `Ctrl+Shift+F12`，在杂项中启用标题栏显示当前目录。
-- Everything 需运行 64 位 SDK 可连接的实例并保留 `辅助\Everything64.dll`；1.5a 可将 `alpha_instance` 设为 `false`。
+- Double Commander 新增 `cm_ExecuteScript` 按钮，参数为 `plugin\get_tabs.lua` 的完整路径，绑定 `Ctrl+Shift+F12`，在杂项中启用标题栏显示当前目录。升级时请同步更新原按钮中的脚本路径。
+- 「设置 → 搜索」默认自动识别正在运行的 Everything，在其安装目录和 SDK 子目录查找 `Everything64.dll`，找不到时使用程序旁的 `plugin\Everything64.dll`。自动模式显示实际路径，但不把本机路径写死在配置中。
+- 可点击「浏览」或填写本机 `Everything64.dll` 的绝对路径，保存后优先使用该文件。点击「自动识别」或清空路径可恢复自动模式。DLL 是 SDK，不是 Everything 主程序；仍需启动 Everything。1.5a 可将 `alpha_instance` 设为 `false`。SDK、实例或查询不可用时保留本地过滤结果。
 - 标准、旧式、目录树和 WPS 自绘对话框采用不同导航策略。特殊窗口可通过规则补充，实际支持取决于应用暴露的控件、目录可访问性及双方权限。跳转异常时检查权限和路径，或切换跳转方式。自定义窗口规则不保证每种私有控件都能操作。
 - `assets/get_tabs.lua`、`assets/Everything64.dll` 沿用原项目资源。Everything SDK 属于 [voidtools](https://www.voidtools.com/support/everything/sdk/)。WPS 适配使用 Windows UI Automation API，不加载原 AHK UIA 库。迁移范围与验收见 [PLAN.md](PLAN.md)。

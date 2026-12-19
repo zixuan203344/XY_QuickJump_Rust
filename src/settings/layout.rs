@@ -104,6 +104,7 @@ impl Space {
             // Cuts run through the input areas in pages.rs, not their labels.
             let columns: &[i32] = match (self.page, y) {
                 (Page::Favorites | Page::Rules, _) => &[520],
+                (Page::Search, 108..=112) => &[500],
                 (Page::General, 74) | (Page::Jump, 42..=46) => &[320, 520, 680],
                 _ => &[370, 615],
             };
@@ -113,7 +114,8 @@ impl Space {
             // editor follow its lower edge; regular forms get bounded spacing.
             let editors: &[i32] = match self.page {
                 Page::Rules => &[100, 250],
-                Page::Favorites | Page::Advanced | Page::Search => &[210],
+                Page::Favorites | Page::Advanced => &[210],
+                Page::Search => &[270],
                 _ => &[],
             };
             if !editors.is_empty() {

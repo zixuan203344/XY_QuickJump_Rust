@@ -100,7 +100,14 @@ pub(super) unsafe fn colors(dc: HDC, child: HWND) -> isize {
     let id = GetDlgCtrlID(child);
     let disabled = IsWindowEnabled(child) == 0;
     let bg = if disabled { rgb(0xf2f4f7) } else { WHITE };
-    SetTextColor(dc, if id == NOTE { MUTED } else { TEXT });
+    SetTextColor(
+        dc,
+        if matches!(id, NOTE | SDK_INFO) {
+            MUTED
+        } else {
+            TEXT
+        },
+    );
     SetBkColor(dc, bg);
     SetDCBrushColor(dc, bg);
     GetStockObject(DC_BRUSH) as isize
@@ -181,7 +188,10 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
         || group
         || foot
         || color
-        || matches!(id, BROWSE | ADD | PICK_ALLOW | PICK_BLOCK)
+        || matches!(
+            id,
+            BROWSE | ADD | PICK_ALLOW | PICK_BLOCK | SDK_AUTO | SDK_BROWSE
+        )
         || (RECORD..RECORD + 6).contains(&id))
     {
         return 0;

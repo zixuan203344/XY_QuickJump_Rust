@@ -1,10 +1,9 @@
 //! 文件管理器来源。先固定窗口 Z 序，再发跨进程消息，避免查询过程改变顺序。
 mod clipboard;
 mod double_cmd;
-mod everything;
+pub mod everything;
 mod opus;
 
-pub use everything::search;
 pub use opus::favorites;
 
 use crate::config::Config;

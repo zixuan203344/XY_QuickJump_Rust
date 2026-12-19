@@ -408,6 +408,11 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
         Page::Search => &[
             ("启用ev进行搜索", "使用 Everything 扩展搜索范围", ""),
             (
+                sdk::KEY,
+                "Everything64.dll 路径",
+                "SDK 自动识别 插件 plugin 浏览 自定义 文件",
+            ),
+            (
                 "返回的最多结果次数",
                 "Everything · 最多返回条数",
                 "ev 结果数量 上限",

@@ -144,10 +144,7 @@ impl Model {
         if self.active >= groups.len() {
             self.active = 0;
         }
-        let ev_changed = cfg.on("启用ev进行搜索", true) != self.cfg.on("启用ev进行搜索", true)
-            || cfg.get("ev排除列表", "") != self.cfg.get("ev排除列表", "")
-            || cfg.get("返回的最多结果次数", "") != self.cfg.get("返回的最多结果次数", "");
-        if ev_changed && !self.query.is_empty() {
+        if !self.query.is_empty() && !crate::sources::everything::same_settings(cfg, &self.cfg) {
             self.external.clear();
             self.awaiting = false;
             self.deadline = Some(Instant::now());
@@ -253,6 +250,26 @@ mod tests {
             path: path.into(),
             alias: alias.into(),
         }
+    }
+
+    #[test]
+    fn changing_sdk_drops_external_hits_and_requeries_the_current_text() {
+        let mut cfg = Config::from_text("[基础配置]\n启用ev进行搜索=开启");
+        let groups = vec![("当前打开".into(), vec![entry(r"C:\资料", "")])];
+        let mut m = Model::new(&cfg, groups.clone());
+        m.changed("资料".into());
+        m.search();
+        assert!(m.results("资料", vec![entry(r"D:\资料", "")]));
+        assert_eq!(m.len(), 2);
+        cfg.set(
+            crate::sources::everything::sdk::KEY,
+            r"C:\搜索\Everything64.dll",
+        );
+        m.update(&cfg, groups);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.path(), Some(r"C:\资料"));
+        assert!(m.deadline.is_some());
+        assert!(!m.results("资料", vec![entry(r"D:\资料", "")]));
     }
 
     #[test]

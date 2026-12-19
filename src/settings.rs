@@ -7,6 +7,7 @@ mod widgets;
 
 use crate::palette::{self, PALETTES};
 use crate::panel::Preview;
+use crate::sources::everything::sdk;
 use crate::{
     config::{hotkey, Config},
     wide,
@@ -52,6 +53,10 @@ const STYLE: u32 = WS_POPUP
     | DS_MODALFRAME as u32;
 const SWATCH: i32 = 100;
 const SWATCHES: std::ops::Range<i32> = SWATCH..SWATCH + PALETTES.len() as i32 - 1;
+const SDK_EDIT: i32 = 80;
+const SDK_AUTO: i32 = 81;
+const SDK_BROWSE: i32 = 82;
+const SDK_INFO: i32 = 83;
 const SEARCH: i32 = 90;
 const RESULTS: i32 = 91;
 const PREVIEW_CHANGED: u32 = WM_APP + 2;
@@ -146,6 +151,17 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 }
             }
             return 0;
+        }
+        WM_COMMAND if control == SDK_EDIT && code == EN_CHANGE as usize => {
+            let edit = lp as HWND;
+            SetWindowLongPtrW(edit, GWLP_USERDATA, 0);
+            let status = if GetWindowTextLengthW(edit) == 0 {
+                w!("路径留空，保存后将自动识别。")
+            } else {
+                w!("自定义路径 · 保存后优先使用指定文件。")
+            };
+            SetWindowTextW(GetDlgItem(hwnd, SDK_INFO), status);
+            return 1;
         }
         WM_COMMAND if control == SEARCH && code == EN_CHANGE as usize => SEARCH,
         WM_COMMAND if control == RESULTS && code == LBN_SELCHANGE as usize => RESULTS,
@@ -272,6 +288,7 @@ enum Kind {
 #[derive(Clone, Copy)]
 enum Rule {
     Text,
+    Sdk,
     Color,
     Number(i32, i32),
     Hotkey,
@@ -745,14 +762,14 @@ impl Form {
             .find(|f| f.key == key)
             .map_or(null_mut(), |f| f.hwnd)
     }
-    unsafe fn browse(&self, append: bool) -> Result<()> {
-        if let Some(path) = choose_directory(self.hwnd)? {
-            let hwnd = self.input(if append {
-                pages::FAVORITES[self.group].0
-            } else {
-                "默认路径"
+    unsafe fn browse(&self, button: i32) -> Result<()> {
+        if let Some(path) = choose_path(self.hwnd, button == SDK_BROWSE)? {
+            let hwnd = self.input(match button {
+                ADD => pages::FAVORITES[self.group].0,
+                SDK_BROWSE => sdk::KEY,
+                _ => "默认路径",
             });
-            if append {
+            if button == ADD {
                 append_line(hwnd, &path);
             } else {
                 SetWindowTextW(hwnd, wide(&path).as_ptr());
@@ -917,9 +934,10 @@ impl Form {
                     }
                 }
                 _ if (widgets::PICK..widgets::PICK + 4).contains(&id) => self.pick_color(id),
-                BROWSE | ADD => {
-                    if let Err(e) = self.browse(id == ADD) {
-                        self.error(&format!("无法选择文件夹：{e}"));
+                SDK_AUTO => self.detect_sdk(),
+                BROWSE | ADD | SDK_BROWSE => {
+                    if let Err(e) = self.browse(id) {
+                        self.error(&format!("无法选择路径：{e}"));
                     }
                 }
                 PICK_ALLOW | PICK_BLOCK => {
@@ -989,12 +1007,25 @@ impl Field {
             }
             Kind::Value(default, rule) => {
                 let text = window_text(self.hwnd);
-                let value = text.trim();
+                // An auto-filled path is a live hint, not a machine-specific override.
+                let value = if matches!(rule, Rule::Sdk) {
+                    if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) != 0 {
+                        ""
+                    } else {
+                        text.trim().trim_matches('"').trim()
+                    }
+                } else {
+                    text.trim()
+                };
                 if value == cfg.get(key, default) {
                     return Ok(());
                 }
                 if !value.is_empty() {
                     match rule {
+                        Rule::Sdk => ensure!(
+                            sdk::local_sdk(std::path::Path::new(value)),
+                            "请选择本机上已存在的 Everything64.dll 文件，或点击「自动识别」。"
+                        ),
                         Rule::Hotkey => ensure!(
                             hotkey(value).is_some(),
                             "「{key}」格式有误。请录制组合键，或输入 ^g、!F2 等格式。"
@@ -1081,17 +1112,27 @@ unsafe fn append_line(hwnd: HWND, line: &str) {
     SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
 }
 
-unsafe fn choose_directory(owner: HWND) -> Result<Option<String>> {
+unsafe fn choose_path(owner: HWND, dll: bool) -> Result<Option<String>> {
     use windows::Win32::{
         Foundation::{ERROR_CANCELLED, HWND as Owner},
         System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
         UI::Shell::{
-            FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
-            SIGDN_FILESYSPATH,
+            Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST,
+            FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
         },
     };
     let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-    dlg.SetOptions(dlg.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+    let options = dlg.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+    if dll {
+        dlg.SetOptions(options | FOS_FILEMUSTEXIST)?;
+        dlg.SetTitle(windows::core::w!("选择 Everything64.dll"))?;
+        dlg.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: windows::core::w!("Everything 64 位 SDK (Everything64.dll)"),
+            pszSpec: windows::core::w!("Everything64.dll"),
+        }])?;
+    } else {
+        dlg.SetOptions(options | FOS_PICKFOLDERS)?;
+    }
     if let Err(e) = dlg.Show(Some(Owner(owner))) {
         if e.code() == ERROR_CANCELLED.to_hresult() {
             return Ok(None);

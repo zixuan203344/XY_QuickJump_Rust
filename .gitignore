@@ -4,8 +4,8 @@
 /release/
 /xy-quickjump.exe
 /xy-quickjump-core.exe
-/辅助/Everything64.dll
-/辅助/get_tabs.lua
+/plugin/Everything64.dll
+/plugin/get_tabs.lua
 *.pdb
 *.ilk
 *.exp

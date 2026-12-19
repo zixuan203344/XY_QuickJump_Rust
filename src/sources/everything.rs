@@ -1,5 +1,12 @@
-use crate::{config::Config, home};
-use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
+pub mod sdk;
+
+use crate::config::Config;
+use std::{
+    os::windows::ffi::OsStrExt,
+    path::Path,
+    ptr::null_mut,
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::{
     Foundation::{FreeLibrary, HMODULE},
     System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
@@ -44,8 +51,7 @@ fn request(query: &str, cfg: &Config) -> Option<(Vec<u16>, u32)> {
     Some((text, max as u32))
 }
 
-fn run(query: &[u16], limit: u32) -> Option<Vec<String>> {
-    let dll = home().join(r"辅助\Everything64.dll");
+fn run(query: &[u16], limit: u32, dll: &Path) -> Option<Vec<String>> {
     let path: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
     unsafe {
         let module = LoadLibraryExW(path.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -93,11 +99,45 @@ fn run(query: &[u16], limit: u32) -> Option<Vec<String>> {
     }
 }
 
-/// Everything SDK 使用全局查询状态；由独立的搜索线程串行调用。
-pub fn search(query: &str, cfg: &Config) -> Vec<String> {
-    request(query, cfg)
-        .and_then(|(text, limit)| run(&text, limit))
-        .unwrap_or_default()
+pub fn same_settings(a: &Config, b: &Config) -> bool {
+    a.on("启用ev进行搜索", true) == b.on("启用ev进行搜索", true)
+        && [sdk::KEY, "ev排除列表", "返回的最多结果次数"]
+            .iter()
+            .all(|key| a.get(key, "") == b.get(key, ""))
+}
+
+/// The worker owns SDK discovery. A burst of keystrokes should not take a
+/// process snapshot for every query when Everything isn't running.
+#[derive(Default)]
+pub struct Engine {
+    automatic: Option<(Instant, sdk::Location)>,
+}
+
+impl Engine {
+    pub fn search(&mut self, query: &str, cfg: &Config) -> Vec<String> {
+        let Some((text, limit)) = request(query, cfg) else {
+            return Vec::new();
+        };
+        let custom = cfg.get(sdk::KEY, "");
+        let path = if custom.is_empty() {
+            if self
+                .automatic
+                .as_ref()
+                .is_none_or(|(when, _)| when.elapsed() >= Duration::from_secs(2))
+            {
+                self.automatic = Some((Instant::now(), sdk::detect()));
+            }
+            self.automatic
+                .as_ref()
+                .and_then(|(_, location)| location.path())
+        } else {
+            self.automatic = None;
+            let dll = Path::new(custom);
+            sdk::local_sdk(dll).then_some(dll)
+        };
+        path.and_then(|dll| run(&text, limit, dll))
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]

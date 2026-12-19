@@ -103,6 +103,54 @@ impl Form {
         Ok(())
     }
 
+    pub(super) unsafe fn sdk_field(&mut self, cfg: &Config) -> Result<()> {
+        let current = cfg.get(sdk::KEY, "");
+        self.caption("Everything64.dll 路径", 176, 108, 300)?;
+        self.button("自动识别", SDK_AUTO, [523, 108, 102, 26])?;
+        self.button("浏览…", SDK_BROWSE, [635, 108, 92, 26])?;
+        self.edit(
+            sdk::KEY,
+            current,
+            Kind::Value("", Rule::Sdk),
+            [176, 141, 551, 26],
+        )?;
+        let edit = self.input(sdk::KEY);
+        SetWindowLongPtrW(edit, GWLP_ID, SDK_EDIT as isize);
+        let info = if current.is_empty() {
+            ""
+        } else if sdk::local_sdk(std::path::Path::new(current)) {
+            "自定义路径 · 优先使用指定文件。"
+        } else {
+            "指定文件不可用，请重新浏览或点击「自动识别」。"
+        };
+        self.control(w!("STATIC"), info, 0, SDK_INFO, [176, 175, 551, 22])?;
+        if current.is_empty() {
+            self.detect_sdk();
+        }
+        Ok(())
+    }
+
+    pub(super) unsafe fn detect_sdk(&self) {
+        let sdk = sdk::detect();
+        let edit = self.input(sdk::KEY);
+        let status = match &sdk {
+            sdk::Location::Installed(_) => w!("自动识别 · 来自正在运行的 Everything。"),
+            sdk::Location::Bundled(_) => {
+                w!("自动识别 · 未找到运行实例的 SDK，使用随附的 plugin 版本。")
+            }
+            sdk::Location::Missing => {
+                w!("未找到 Everything64.dll，请启动 Everything 后重新识别或手动浏览。")
+            }
+        };
+        if let Some(path) = sdk.path() {
+            SetWindowTextW(edit, wide(&path.to_string_lossy()).as_ptr());
+        } else {
+            SetWindowTextW(edit, w!(""));
+        }
+        SetWindowLongPtrW(edit, GWLP_USERDATA, 1);
+        SetWindowTextW(GetDlgItem(self.hwnd, SDK_INFO), status);
+    }
+
     pub(super) unsafe fn opacity_fields(&mut self, cfg: &Config) -> Result<()> {
         for (i, (key, label, default, min, rect)) in [
             (
