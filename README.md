@@ -1,4 +1,4 @@
-# XY QuickJump Rust
+# <img src="assets/quickjump.svg" width="40" alt=""> XY QuickJump Rust
 
 Windows x64 文件对话框快速跳转。用 Rust、Win32、Shell COM 和 UI Automation 重写 XiaoYao 快速跳转，不需要 AutoHotkey。核心与图形界面是两个独立进程，使用同目录配置。
 
@@ -6,25 +6,26 @@ Windows x64 文件对话框快速跳转。用 Rust、Win32、Shell COM 和 UI Au
 
 | 入口 | 行为 |
 | --- | --- |
-| `xy-quickjump.exe` | 显示托盘，连接或启动同目录核心；提供菜单、跟随面板、搜索和设置。 |
+| `xy-quickjump.exe` | 蓝色箭头文件夹。显示托盘，连接或启动同目录核心；提供菜单、跟随面板、搜索和设置。 |
 | `xy-quickjump.exe --settings` | 直接打开设置。图形程序已在运行时，再运行一次也能打开设置。 |
-| `xy-quickjump-core.exe` | 可单文件部署。无托盘、菜单和跟随窗口；保留 `Ctrl+F` 一键跳转、自动跳转、程序和窗口规则、历史记录。 |
+| `xy-quickjump-core.exe` | 青色闪电文件夹。可单文件部署。无托盘、菜单和跟随窗口；保留 `Ctrl+F` 一键跳转、自动跳转、程序和窗口规则、历史记录。 |
 | `xy-quickjump-core.exe --reload` | 通知已运行的核心重读配置。 |
 | `xy-quickjump-core.exe --stop` | 停止独立后台。完整模式请从托盘选择「退出」，同时退出两个进程。 |
 
 **只保留后台**：设置 → 常规与快捷键 → 勾选「只保留核心后台」→ 保存。图形进程退出，核心继续运行；若已启用开机自启，启动项也指向核心。恢复界面时运行 `xy-quickjump.exe`，取消勾选后保存。仅隐藏托盘图标不会关闭图形进程。
 
-## 构建
+## 构建与发布
 
 安装 Rust stable MSVC、Visual Studio C++ 生成工具及 Windows SDK。在本目录运行 PowerShell：
 
 ```powershell
-$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
-cargo build --release --locked --bins
-.\target\release\xy-quickjump.exe --settings
+.\package.ps1
+.\dist\xy-quickjump.exe --settings
 ```
 
-只构建核心：`cargo build --release --locked --bin xy-quickjump-core`。运行 `cargo test --locked` 执行单元测试。已缓存依赖时可加 `--offline`。图形程序依赖同目录的核心，完整部署请复制两个 EXE；需要 Everything 或 Double Commander 标签时同时复制 `辅助` 目录。
+发布目录为 `dist/`，包含两个已嵌入图标的 EXE 和 `辅助/` 下的 `Everything64.dll`、`get_tabs.lua`。完整部署复制整个目录；仅需后台时可单独复制 `xy-quickjump-core.exe`。`target/` 是构建缓存，不用于分发。重新打包前请退出程序；脚本仅更新这四个文件，若直接在发布目录运行过，分享前请移走个人配置和历史。
+
+依赖已缓存时可运行 `.\package.ps1 -Offline`。只构建核心：`cargo build --release --locked --bin xy-quickjump-core`。运行 `cargo test --locked` 执行单元测试。
 
 ## 操作
 
@@ -65,4 +66,4 @@ ahk_exe IDMan.exe
 - Double Commander 新增 `cm_ExecuteScript` 按钮，参数为 `辅助\get_tabs.lua` 的完整路径，绑定 `Ctrl+Shift+F12`，在杂项中启用标题栏显示当前目录。
 - Everything 需运行 64 位 SDK 可连接的实例并保留 `辅助\Everything64.dll`；1.5a 可将 `alpha_instance` 设为 `false`。
 - 标准、旧式、目录树和 WPS 自绘对话框采用不同导航策略。特殊窗口可通过规则补充，实际支持取决于应用暴露的控件、目录可访问性及双方权限。跳转异常时检查权限和路径，或切换跳转方式。自定义窗口规则不保证每种私有控件都能操作。
-- `assets/quickjump.ico`、`assets/get_tabs.lua`、`assets/Everything64.dll` 沿用原项目资源。Everything SDK 属于 [voidtools](https://www.voidtools.com/support/everything/sdk/)。WPS 适配使用 Windows UI Automation API，不加载原 AHK UIA 库。迁移范围与验收见 [PLAN.md](PLAN.md)。
+- `assets/get_tabs.lua`、`assets/Everything64.dll` 沿用原项目资源。Everything SDK 属于 [voidtools](https://www.voidtools.com/support/everything/sdk/)。WPS 适配使用 Windows UI Automation API，不加载原 AHK UIA 库。迁移范围与验收见 [PLAN.md](PLAN.md)。

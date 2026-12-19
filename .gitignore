@@ -1,6 +1,28 @@
+# Cargo、Windows 发布包和本地调试产物。保留 Cargo.lock 和 assets/。
 /target/
-/个人配置.ini
-/ICO/历史跳转.ini
-/常驻窗口.dat
-/核心错误.log
+/dist/
+/release/
+/xy-quickjump.exe
+/xy-quickjump-core.exe
+/辅助/Everything64.dll
+/辅助/get_tabs.lua
+*.pdb
+*.ilk
+*.exp
+*.res
+
+# 便携运行数据与原子写入的临时文件
+个人配置.ini
+**/ICO/历史跳转.ini
+常驻窗口.dat
+核心错误.log
 *.tmp
+*.bak
+
+# 本机编辑器与 Windows 目录缓存
+/.vs/
+/.idea/
+/.vscode/
+*.rs.bk
+Thumbs.db
+Desktop.ini
