@@ -216,22 +216,6 @@ impl WpsDialog {
         None
     }
 
-    pub(super) fn fill(&self, path: &str) -> Result<()> {
-        self.target.activate()?;
-        let (edit, value) = self.editor().context("未找到 WPS 文件名输入框")?;
-        unsafe {
-            edit.SetFocus()?;
-            ensure!(
-                self.target.active() && edit.CurrentHasKeyboardFocus()?.as_bool(),
-                "WPS 输入框已失去焦点"
-            );
-            let input = BSTR::from(path);
-            value.SetValue(&input)?;
-            ensure!(value.CurrentValue()? == input, "WPS 路径写入失败");
-        }
-        Ok(())
-    }
-
     pub(super) fn jump(&self, path: &str) -> Result<()> {
         self.target.activate()?;
         if self.directory().is_some_and(|s| same_directory(&s, path)) {

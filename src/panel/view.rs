@@ -1024,11 +1024,11 @@ impl View {
                 status
             } else if global && data.cfg.get("全局性菜单项功能", "复制到剪切板") == "直接打开"
             {
-                "回车打开   中键填入   Esc 关闭"
+                "回车 / 中键打开   Esc 关闭"
             } else if global {
-                "回车复制   中键填入   Esc 关闭"
+                "回车 / 中键复制   Esc 关闭"
             } else {
-                "回车跳转   中键填入   右键更多   Esc 关闭"
+                "回车 / 中键跳转   右键更多   Esc 关闭"
             };
             c.label(l.foot.inset(px(10), 0), hint, s.subtle, DT_END_ELLIPSIS);
         }

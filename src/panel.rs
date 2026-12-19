@@ -50,7 +50,6 @@ use windows_sys::{
 pub enum Action {
     Close,
     Execute(String),
-    Fill(String),
     Copy(String),
     Paste(String),
     Open(String),
@@ -79,6 +78,9 @@ pub struct Panel {
 struct Ui {
     hwnd: HWND,
     edit: HWND,
+    target: HWND,
+    hover_enter: Cell<bool>,
+    keyboard_cursor: Cell<Option<(i32, i32)>>,
     global: bool,
     preview: Option<preview::Dock>,
     data: RefCell<Model>,
@@ -178,6 +180,9 @@ impl Panel {
             let ui = Rc::new(Ui {
                 hwnd,
                 edit,
+                target,
+                hover_enter: Cell::new(false),
+                keyboard_cursor: Cell::new(None),
                 global,
                 preview: preview.then_some(preview::Dock {
                     owner: target,
@@ -270,6 +275,7 @@ impl Panel {
             self.ui.restyle(unsafe { GetDpiForWindow(self.ui.hwnd) });
         }
         self.ui.search(false);
+        self.ui.sync_hover_enter();
         if let Some(tip) = &mut self.tip {
             tip.tick(&self.ui);
         }
@@ -312,8 +318,7 @@ impl Panel {
             VK_ESCAPE => ui.closed.set(true),
             VK_RETURN => {
                 if msg.lParam & (1 << 30) == 0 {
-                    ui.search(true);
-                    ui.activate();
+                    ui.enter();
                 }
             }
             VK_TAB => ui.cycle(shift),
@@ -494,7 +499,13 @@ impl Ui {
     fn refresh(&self, reset: bool) {
         // The tab strip gains or loses a row when the visible categories change.
         let old_y = self.view.borrow().edit().y;
+        let hovered = matches!(self.view.borrow().hover, Hit::Row(_));
         self.view.borrow_mut().measure(&self.data.borrow(), reset);
+        if hovered {
+            let hit = self.cursor_hit();
+            self.view.borrow_mut().hover = hit;
+        }
+        self.sync_hover_enter();
         if self.view.borrow().edit().y != old_y {
             self.position_edit();
         }
@@ -544,6 +555,46 @@ impl Ui {
         }
     }
 
+    fn cursor_hit(&self) -> Hit {
+        let mut point = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut point) == 0 || WindowFromPoint(point) != self.hwnd {
+                return Hit::Empty;
+            }
+        }
+        self.view.borrow().hit(client(self.hwnd, point))
+    }
+
+    // An automatically shown panel does not take focus from the dialog. Only
+    // reserve plain Enter while the related dialog is active and a row is hot.
+    fn sync_hover_enter(&self) {
+        let bind = !self.global
+            && self.preview.is_none()
+            && matches!(self.view.borrow().hover, Hit::Row(_))
+            && unsafe { GetForegroundWindow() == self.target && IsWindowVisible(self.hwnd) != 0 };
+        if self.hover_enter.get() == bind {
+            return;
+        }
+        unsafe {
+            if bind {
+                self.hover_enter
+                    .set(RegisterHotKey(self.hwnd, 1, MOD_NOREPEAT, VK_RETURN as u32) != 0);
+            } else {
+                UnregisterHotKey(self.hwnd, 1);
+                self.hover_enter.set(false);
+            }
+        }
+    }
+
+    fn enter(&self) {
+        self.search(true);
+        let hover = self.view.borrow().hover;
+        if let Hit::Row(i) = hover {
+            self.select(i);
+        }
+        self.activate();
+    }
+
     fn activate(&self) {
         let action = if pressed(VK_SHIFT) {
             Action::Copy
@@ -590,6 +641,12 @@ impl Ui {
                 _ => 0,
             }
         };
+        // Windows can send WM_MOUSEMOVE after a repaint without any physical
+        // movement. A stationary pointer must not undo a keyboard selection.
+        let mut cursor = POINT::default();
+        let known = unsafe { GetCursorPos(&mut cursor) != 0 };
+        self.keyboard_cursor
+            .set(known.then_some((cursor.x, cursor.y)));
         self.select(next);
     }
 
@@ -599,6 +656,7 @@ impl Ui {
         view.reveal(index);
         view.hover = Hit::Empty;
         drop(view);
+        self.sync_hover_enter();
         self.tip_changed.set(true);
         self.redraw();
     }
@@ -712,14 +770,20 @@ impl Ui {
             return;
         }
         self.select(i);
-        self.with_path(if self.global {
-            Action::Paste
-        } else {
-            Action::Fill
-        });
+        self.activate();
     }
 
     fn mouse_move(&self, p: POINT) {
+        if let Some(last) = self.keyboard_cursor.get() {
+            let mut screen = p;
+            unsafe {
+                ClientToScreen(self.hwnd, &mut screen);
+            }
+            if (screen.x, screen.y) == last {
+                return;
+            }
+            self.keyboard_cursor.set(None);
+        }
         {
             let mut v = self.view.borrow_mut();
             if let Some((horizontal, _)) = v.drag {
@@ -732,6 +796,7 @@ impl Ui {
                 v.hover = hit;
             }
         }
+        self.sync_hover_enter();
         unsafe {
             TrackMouseEvent(&mut TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -745,6 +810,7 @@ impl Ui {
     }
 
     fn wheel(&self, message: u32, w: WPARAM, l: LPARAM) {
+        self.keyboard_cursor.set(None);
         let p = client(self.hwnd, point(l));
         let mut v = self.view.borrow_mut();
         v.wheel += (w >> 16) as i16 as i32;
@@ -763,6 +829,7 @@ impl Ui {
         }
         v.hover = v.hit(p);
         drop(v);
+        self.sync_hover_enter();
         self.tip_changed.set(true);
         self.redraw();
     }
@@ -881,6 +948,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     match msg {
         WM_CLOSE => ui.closed.set(true),
         WM_NCDESTROY => {
+            if ui.hover_enter.replace(false) {
+                UnregisterHotKey(hwnd, 1);
+            }
             ui.destroyed.set(true);
             ui.closed.set(true);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -945,9 +1015,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             EN_SETFOCUS | EN_KILLFOCUS => ui.redraw(),
             _ => {}
         },
+        WM_HOTKEY if w == 1 && ui.hover_enter.get() => {
+            let hit = ui.cursor_hit();
+            ui.view.borrow_mut().hover = hit;
+            let foreground = GetForegroundWindow();
+            if (foreground == ui.target || foreground == ui.hwnd) && matches!(hit, Hit::Row(_)) {
+                ui.enter();
+            }
+            ui.sync_hover_enter();
+        }
         WM_MOUSEMOVE => ui.mouse_move(point(l)),
         WM_MOUSELEAVE => {
+            ui.keyboard_cursor.set(None);
             ui.view.borrow_mut().hover = Hit::Empty;
+            ui.sync_hover_enter();
             ui.tip_changed.set(true);
             ui.redraw();
         }

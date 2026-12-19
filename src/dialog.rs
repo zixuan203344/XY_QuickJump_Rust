@@ -494,6 +494,9 @@ fn submit_edit(target: Target, edit: HWND, input: &str, path: &str, filename: bo
 
 fn navigate(target: Target, controls: &Controls, path: &str, mode: i32) -> Result<()> {
     let standard = controls.standard();
+    // SetForegroundWindow can return before the other thread restores focus.
+    // Synchronize with its message queue before taking the focus snapshot.
+    send(target.hwnd, WM_NULL, 0, 0).context("目标对话框未响应")?;
     let original_focus = target.focused();
     if standard && !controls.browse && controls.at(target, path) {
         ensure!(target.active(), "目标对话框已失去焦点");
@@ -614,34 +617,6 @@ fn navigate(target: Target, controls: &Controls, path: &str, mode: i32) -> Resul
     } else {
         submit_edit(target, controls.file, &format!("{path}\\"), path, true)
     }
-}
-
-/// Fill the dialog without submitting it or changing the clipboard.
-pub fn fill(hwnd: HWND, path: &str) -> Result<()> {
-    ensure!(!path.is_empty() && !path.contains('\0'), "目标路径无效");
-    let target = Target::new(hwnd).context("目标窗口已关闭")?;
-    if class_name(hwnd, &mut [0; 128]) == "Qt5QWindowIcon" {
-        if let Some(dialog) = automation::wps_dialog(target) {
-            return dialog.fill(path);
-        }
-    }
-    target.activate()?;
-    let controls = Controls::inspect(target);
-    let edit = controls.file;
-    ensure!(
-        !edit.is_null() && target.owns(edit),
-        "未找到可填写的文件名或路径输入框"
-    );
-    ensure!(
-        controls.standard()
-            || target.focused() == Some(edit)
-            || class_name(edit, &mut [0; 128]) == "TDirectoryEdit"
-            || text(edit).and_then(|s| absolute_path(&s)).is_some()
-            || automation::destination_edit(edit),
-        "请先选中目标路径输入框"
-    );
-    target.focus(edit)?;
-    target.write(edit, path)
 }
 
 pub fn jump(hwnd: HWND, path: &str, cfg: &Config) -> Result<()> {
