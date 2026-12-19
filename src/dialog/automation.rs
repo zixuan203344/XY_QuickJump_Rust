@@ -1,4 +1,4 @@
-use super::{absolute_path, Target};
+use super::{absolute_path, address_value, needs_restore, same_directory, send, Target};
 use crate::wide;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
@@ -17,7 +17,10 @@ use windows::{
         UI::{
             Accessibility::*,
             Shell::{
-                IShellItem, SHCreateItemFromParsingName, SIGDN, SIGDN_FILESYSPATH,
+                FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
+                FOLDERID_OneDrive, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_Videos,
+                IShellItem, SHCreateItemFromParsingName, SHGetKnownFolderItem,
+                SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY, SIGDN, SIGDN_FILESYSPATH,
                 SIGDN_NORMALDISPLAY,
             },
         },
@@ -29,7 +32,7 @@ use windows_sys::Win32::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     },
-    UI::WindowsAndMessaging::{GetParent, GetWindow, GW_OWNER},
+    UI::WindowsAndMessaging::{GetParent, GetWindow, CB_GETCOUNT, CB_GETCURSEL, GW_OWNER},
 };
 
 type Element = IUIAutomationElement;
@@ -146,43 +149,66 @@ impl WpsDialog {
         None
     }
 
-    pub(super) fn directory(&self) -> Option<String> {
-        let file = self.editor().map(|(edit, _)| edit);
+    // Qt can expose the same filename through a QLineEdit, its ComboBox and
+    // several wrappers. Exclude the entire filter widget, even while the
+    // filename editor is being replaced. An unrelated search edit isn't proof.
+    fn is_address(&self, element: &Element) -> Option<bool> {
         unsafe {
-            for ty in [
-                UIA_ToolBarControlTypeId,
-                UIA_EditControlTypeId,
-                UIA_ComboBoxControlTypeId,
-            ] {
-                let condition = self
-                    .ui
-                    .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(ty.0))
-                    .ok()?;
-                let items = self.root.FindAll(TreeScope_Descendants, &condition).ok()?;
-                for index in 0..items.Length().ok()? {
-                    let item = items.GetElement(index).ok()?;
-                    if file.as_ref().is_some_and(|edit| {
-                        self.ui
-                            .CompareElements(edit, &item)
-                            .is_ok_and(|v| v.as_bool())
-                    }) {
-                        continue;
-                    }
-                    if let Ok(value) = item
-                        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                        .and_then(|p| p.CurrentValue())
-                    {
-                        if let Some(path) = absolute_path(&value.to_string()) {
-                            return Some(path);
-                        }
-                    }
-                    for label in [item.CurrentName(), item.CurrentHelpText()]
-                        .into_iter()
-                        .flatten()
-                    {
-                        if let Some(path) = absolute_path(&label.to_string()) {
-                            return Some(path);
-                        }
+            let walker = self.ui.RawViewWalker().ok()?;
+            let mut node = element.clone();
+            let mut address = node.CurrentControlType().ok()? == UIA_ToolBarControlTypeId;
+            for _ in 0..24 {
+                if self.ui.CompareElements(&node, &self.root).ok()?.as_bool() {
+                    return Some(address);
+                }
+                let class = node.CurrentClassName().ok()?.to_string();
+                if class == "KcfdFilterWidget" {
+                    return Some(false);
+                }
+                let class = class.to_ascii_lowercase();
+                address |= ["address", "breadcrumb", "location", "path"]
+                    .iter()
+                    .any(|part| class.contains(part));
+                node = walker.GetParentElement(&node).ok()?;
+            }
+        }
+        None
+    }
+
+    pub(super) fn directory(&self) -> Option<String> {
+        unsafe {
+            let by_type = |id: UIA_CONTROLTYPE_ID| {
+                self.ui
+                    .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id.0))
+            };
+            let filter = self
+                .ui
+                .CreateOrCondition(
+                    &by_type(UIA_ToolBarControlTypeId).ok()?,
+                    &self
+                        .ui
+                        .CreateOrCondition(
+                            &by_type(UIA_EditControlTypeId).ok()?,
+                            &by_type(UIA_ComboBoxControlTypeId).ok()?,
+                        )
+                        .ok()?,
+                )
+                .ok()?;
+            let items = self.root.FindAll(TreeScope_Descendants, &filter).ok()?;
+            let deadline = Instant::now() + Duration::from_millis(800);
+            for index in 0..items.Length().ok()?.min(32) {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let Ok(item) = items.GetElement(index) else {
+                    continue;
+                };
+                if !item.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool()) {
+                    continue;
+                }
+                if let Some(path) = element_directory(&item) {
+                    if self.is_address(&item) == Some(true) {
+                        return Some(path);
                     }
                 }
             }
@@ -192,6 +218,10 @@ impl WpsDialog {
 
     pub(super) fn jump(&self, path: &str) -> Result<()> {
         self.target.activate()?;
+        if self.directory().is_some_and(|s| same_directory(&s, path)) {
+            ensure!(self.target.active(), "WPS 对话框已失去焦点");
+            return Ok(());
+        }
         let start = Instant::now();
         let (editor, value) = loop {
             if let Some(pair) = self.editor() {
@@ -204,52 +234,54 @@ impl WpsDialog {
             sleep(Duration::from_millis(50));
         };
         unsafe {
+            ensure!(self.target.active(), "WPS 对话框已失去焦点");
+            editor.SetFocus()?;
             let old = value.CurrentValue().context("读取 WPS 文件名失败")?;
             let selected = BSTR::from(path);
             let submitted = (|| -> Result<()> {
-                ensure!(self.target.active(), "WPS 对话框已失去焦点");
-                value.SetValue(&selected)?;
-                ensure!(value.CurrentValue()? == selected, "WPS 路径写入失败");
-                self.root.SetFocus()?;
-                editor.SetFocus()?;
                 ensure!(
-                    editor.CurrentHasKeyboardFocus()?.as_bool(),
+                    editor.CurrentHasKeyboardFocus()?.as_bool() && self.target.active(),
                     "无法聚焦 WPS 文件名输入框"
                 );
+                value.SetValue(&selected)?;
+                ensure!(value.CurrentValue()? == selected, "WPS 路径写入失败");
+                ensure!(
+                    editor.CurrentHasKeyboardFocus()?.as_bool(),
+                    "WPS 输入框已失去焦点"
+                );
                 let hwnd = self.target.focused().context("WPS 对话框已失去焦点")?;
-                self.target.enter(hwnd)
+                self.target.enter(hwnd)?;
+                self.target.wait_for(path, || {
+                    Ok(self.directory().is_some_and(|s| same_directory(&s, path)))
+                })
             })();
-            if let Err(err) = submitted {
-                if self.target.owns(self.target.hwnd)
-                    && value.CurrentValue().is_ok_and(|v| v == selected)
-                {
-                    value.SetValue(&old).context("还原 WPS 文件名失败")?;
-                }
-                return Err(err).context("WPS 跳转失败");
-            }
-            // WPS replaces the editor as it navigates; a stale ValuePattern is not reusable.
-            sleep(Duration::from_millis(100));
-            let start = Instant::now();
-            loop {
-                if !self.target.owns(self.target.hwnd) {
-                    return Ok(());
-                }
-                let expired = start.elapsed() >= Duration::from_millis(950);
+
+            // WPS may replace the editor asynchronously; never use the old
+            // ValuePattern for rollback or assume a closed window means success.
+            let deadline = Instant::now() + Duration::from_millis(800);
+            while self.target.active() {
                 if let Some((_, current)) = self.editor() {
                     if let Ok(text) = current.CurrentValue() {
-                        if text != selected || expired {
-                            if text != old {
-                                current.SetValue(&old).context("还原 WPS 文件名失败")?;
-                            }
-                            return Ok(());
+                        if text != old
+                            && (text == selected
+                                || text.is_empty()
+                                || needs_restore(&old.to_string(), path, &text.to_string())?)
+                        {
+                            ensure!(self.target.active(), "WPS 对话框已失去焦点");
+                            current.SetValue(&old).context("还原 WPS 文件名失败")?;
+                            ensure!(current.CurrentValue()? == old, "还原 WPS 文件名失败");
                         }
+                        ensure!(self.target.active(), "WPS 对话框已失去焦点");
+                        return submitted.context("WPS 跳转失败");
                     }
                 }
-                if expired {
-                    bail!("无法重新定位 WPS 文件名输入框");
+                if Instant::now() >= deadline {
+                    break;
                 }
                 sleep(Duration::from_millis(50));
             }
+            submitted?;
+            bail!("无法重新定位 WPS 文件名输入框，未能还原文件名")
         }
     }
 }
@@ -261,6 +293,155 @@ fn shell_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
         CoTaskMemFree(Some(value.0.cast()));
         name
     }
+}
+
+fn element_directory(element: &Element) -> Option<String> {
+    unsafe {
+        if let Ok(value) = element
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .and_then(|p| p.CurrentValue())
+        {
+            if let Some(path) = absolute_path(&value.to_string()) {
+                return Some(path);
+            }
+        }
+        for label in [element.CurrentName(), element.CurrentHelpText()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(path) = absolute_path(&label.to_string()) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn destination_edit(hwnd: HWND) -> bool {
+    let Ok(ui) = automation() else { return false };
+    unsafe {
+        let Ok(name) = ui
+            .ElementFromHandle(ComHwnd(hwnd))
+            .and_then(|e| e.CurrentName())
+        else {
+            return false;
+        };
+        let name = name.to_string().to_ascii_lowercase();
+        [
+            "目标目录",
+            "目标路径",
+            "目标文件夹",
+            "解压到",
+            "destination",
+            "extract to",
+            "output folder",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
+    }
+}
+
+// A bare leaf name isn't a path. Resolve only localized known-folder names
+// from the shell's address toolbar, using the actual (possibly redirected)
+// path, not a guessed suffix under the current user profile.
+fn known_directory(label: &str) -> Option<String> {
+    let label = address_value(label);
+    if label.is_empty() || label.contains(['\\', '/', ':']) {
+        return None;
+    }
+    for id in [
+        FOLDERID_Desktop,
+        FOLDERID_Documents,
+        FOLDERID_Downloads,
+        FOLDERID_Pictures,
+        FOLDERID_Music,
+        FOLDERID_Videos,
+        FOLDERID_OneDrive,
+        FOLDERID_Profile,
+    ] {
+        unsafe {
+            let Ok(item) = SHGetKnownFolderItem::<IShellItem>(&id, KF_FLAG_DONT_VERIFY, None)
+            else {
+                continue;
+            };
+            if shell_name(&item, SIGDN_NORMALDISPLAY).as_deref() == Some(label) {
+                let path = SHGetKnownFolderPath(&id, KF_FLAG_DONT_VERIFY, None).ok()?;
+                let result = path.to_string().ok();
+                CoTaskMemFree(Some(path.0.cast()));
+                return result;
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn toolbar_directory(hwnd: HWND, label: Option<&str>) -> Option<String> {
+    if let Some(path) = label.and_then(known_directory) {
+        return Some(path);
+    }
+    let ui = automation().ok()?;
+    unsafe {
+        let bar = ui.ElementFromHandle(ComHwnd(hwnd)).ok()?;
+        if let Some(path) = element_directory(&bar) {
+            return Some(path);
+        }
+        let name = bar.CurrentName().ok()?.to_string();
+        if Some(name.as_str()) != label {
+            return known_directory(&name);
+        }
+    }
+    None
+}
+
+// The legacy "Look in" combo exposes the chain from the drive through the
+// selected item in list order. Read only its selected branch, never MRU entries
+// of a filename or address combo. Cache item names to avoid one RPC per item.
+pub(super) fn combo_directory(hwnd: HWND) -> Option<String> {
+    let index = send(hwnd, CB_GETCURSEL, 0, 0)?;
+    let count = send(hwnd, CB_GETCOUNT, 0, 0)?;
+    if index >= count || count > 512 {
+        return None;
+    }
+    let ui = automation().ok()?;
+    unsafe {
+        let combo = ui.ElementFromHandle(ComHwnd(hwnd)).ok()?;
+        if let Some(path) = element_directory(&combo) {
+            return Some(path);
+        }
+        let condition = ui
+            .CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_ListItemControlTypeId.0),
+            )
+            .ok()?;
+        let cache = ui.CreateCacheRequest().ok()?;
+        cache.AddProperty(UIA_NamePropertyId).ok()?;
+        let items = combo
+            .FindAllBuildCache(TreeScope_Descendants, &condition, &cache)
+            .ok()?;
+        if items.Length().ok()? as usize != count || send(hwnd, CB_GETCURSEL, 0, 0)? != index {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for i in (0..=index as i32).rev() {
+            let name = items.GetElement(i).ok()?.CachedName().ok()?.to_string();
+            if let Some(root) = absolute_path(&name)
+                .or_else(|| drive_letter(&name).map(|d| format!("{}:\\", d as char)))
+            {
+                let mut dir = PathBuf::from(root);
+                dir.extend(parts.into_iter().rev());
+                return dir.into_os_string().into_string().ok();
+            }
+            if name.is_empty()
+                || name.contains(['\\', '/', ':'])
+                || matches!(name.as_str(), "." | "..")
+            {
+                return None;
+            }
+            parts.push(name);
+        }
+    }
+    None
 }
 
 // Shell names localize Desktop, This PC, volume labels and known folders. A
@@ -278,6 +459,7 @@ fn levels(path: &str) -> Result<Vec<Level>> {
     let mut result = Vec::new();
     let mut above_root = false;
     loop {
+        ensure!(result.len() < 256, "目录树层级过深");
         let display = shell_name(&item, SIGDN_NORMALDISPLAY).context("无法读取目录显示名")?;
         let fs = shell_name(&item, SIGDN_FILESYSPATH);
         let folder = fs.as_deref().map(Path::new);
@@ -308,10 +490,15 @@ fn levels(path: &str) -> Result<Vec<Level>> {
 }
 
 fn drive_letter(name: &str) -> Option<u8> {
-    let bytes = name.trim().as_bytes();
-    let pos = bytes.iter().position(|&c| c == b':')?;
-    let letter = *bytes.get(pos.checked_sub(1)?)?;
-    (letter.is_ascii_alphabetic() && (pos == 1 || bytes[pos - 2] == b'(')).then_some(letter)
+    let name = name.trim();
+    let token = name
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once('('))
+        .map_or_else(|| name.trim_end_matches(['\\', '/']), |(_, token)| token);
+    match token.as_bytes() {
+        [drive, b':'] if drive.is_ascii_alphabetic() => Some(*drive),
+        _ => None,
+    }
 }
 
 fn child(
@@ -355,6 +542,7 @@ fn child(
 
 pub(super) fn select_tree(target: Target, hwnd: HWND, path: &str, confirm: bool) -> Result<()> {
     ensure!(target.owns(hwnd), "目标目录树已关闭");
+    let deadline = Instant::now() + Duration::from_secs(5);
     let ui = automation()?;
     let levels = levels(path).context("无法读取目录层级")?;
     unsafe {
@@ -368,6 +556,7 @@ pub(super) fn select_tree(target: Target, hwnd: HWND, path: &str, confirm: bool)
             let start = Instant::now();
             let entry = loop {
                 ensure!(target.active() && target.owns(hwnd), "目标目录树已失去焦点");
+                ensure!(Instant::now() < deadline, "等待目录树展开超时");
                 if let Some(found) = child(&ui, &parent, &item_type, level)? {
                     break Some(found);
                 }
@@ -387,6 +576,7 @@ pub(super) fn select_tree(target: Target, hwnd: HWND, path: &str, confirm: bool)
                     UIA_ExpandCollapsePatternId,
                 ) {
                     if expand.CurrentExpandCollapseState()? == ExpandCollapseState_Collapsed {
+                        ensure!(target.active() && target.owns(hwnd), "目标目录树已失去焦点");
                         expand.Expand()?;
                     }
                 }
@@ -395,23 +585,34 @@ pub(super) fn select_tree(target: Target, hwnd: HWND, path: &str, confirm: bool)
             }
             let selection: IUIAutomationSelectionItemPattern =
                 entry.GetCurrentPatternAs(UIA_SelectionItemPatternId)?;
-            selection.Select().context("目录树选择失败")?;
+            ensure!(target.active() && target.owns(hwnd), "目标目录树已失去焦点");
+            if !selection.CurrentIsSelected()?.as_bool() {
+                selection.Select().context("目录树选择失败")?;
+            }
+            target.wait_for(path, || {
+                ensure!(target.owns(hwnd), "目标目录树已关闭");
+                Ok(selection.CurrentIsSelected()?.as_bool())
+            })?;
             if let Ok(scroll) =
                 entry.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
             {
-                let _ = scroll.ScrollIntoView();
+                if target.active() && target.owns(hwnd) {
+                    let _ = scroll.ScrollIntoView();
+                }
             }
+            ensure!(
+                selection.CurrentIsSelected()?.as_bool() && target.active() && target.owns(hwnd),
+                "目录树未选中目标，已取消确认"
+            );
             if confirm {
-                ensure!(
-                    target.active() && selection.CurrentIsSelected()?.as_bool(),
-                    "目录树未选中目标，已取消确认"
-                );
                 entry.SetFocus()?;
+                ensure!(selection.CurrentIsSelected()?.as_bool(), "目录树选择已改变");
                 target.enter(hwnd)?;
             }
+            return Ok(());
         }
     }
-    Ok(())
+    bail!("目录树未定位到目标：{path}")
 }
 
 pub(super) fn tree_directory(hwnd: HWND) -> Option<String> {
@@ -423,7 +624,11 @@ pub(super) fn tree_directory(hwnd: HWND) -> Option<String> {
         let mut selected = pattern.GetCurrentSelection().ok()?.GetElement(0).ok()?;
         let walker = ui.ControlViewWalker().ok()?;
         let mut parts = Vec::new();
-        while selected.CurrentControlType().ok()? == UIA_TreeItemControlTypeId {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while parts.len() < 256
+            && Instant::now() < deadline
+            && selected.CurrentControlType().ok()? == UIA_TreeItemControlTypeId
+        {
             let label = selected.CurrentName().ok()?.to_string();
             let root = absolute_path(&label)
                 .or_else(|| drive_letter(&label).map(|drive| format!("{}:\\", drive as char)));
@@ -437,4 +642,18 @@ pub(super) fn tree_directory(hwnd: HWND) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_drive_requires_a_root_not_a_descendant_or_name_prefix() {
+        assert_eq!(drive_letter("本地磁盘 (C:)"), Some(b'C'));
+        assert_eq!(drive_letter(r"D:\"), Some(b'D'));
+        assert_eq!(drive_letter(r"C:\文件夹"), None);
+        assert_eq!(drive_letter("备份 (C:) 旧"), None);
+        assert_eq!(drive_letter("C:relative"), None);
+    }
 }

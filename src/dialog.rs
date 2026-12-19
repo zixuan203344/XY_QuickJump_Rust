@@ -1,6 +1,13 @@
-use crate::{config::Config, wide};
+use crate::{
+    config::{identity, Config},
+    wide,
+};
 use anyhow::{bail, ensure, Context, Result};
-use std::{path::Path, thread::sleep, time::Duration};
+use std::{
+    path::Path,
+    thread::sleep,
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::{
     Foundation::HWND,
     UI::{
@@ -106,14 +113,41 @@ impl Target {
     }
 
     fn write(&self, edit: HWND, value: &str) -> Result<()> {
-        ensure!(self.owns(edit), "输入框已关闭");
+        ensure!(
+            self.active()
+                && self.owns(edit)
+                && unsafe { IsWindowEnabled(edit) != 0 && IsWindowVisible(edit) != 0 },
+            "目标输入框已关闭或对话框失去焦点"
+        );
         let buf = wide(value);
         ensure!(
             send(edit, WM_SETTEXT, 0, buf.as_ptr() as isize) == Some(1)
                 && text(edit).as_deref() == Some(value),
             "无法写入目标输入框，请检查程序权限"
         );
+        ensure!(self.active(), "写入时目标对话框已失去焦点");
         Ok(())
+    }
+
+    // The shell updates the breadcrumb before it has finished rebuilding the
+    // view. Require a second positive sample before touching the filename.
+    fn wait_for(self, path: &str, mut reached: impl FnMut() -> Result<bool>) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut previous = false;
+        loop {
+            ensure!(self.active(), "目标对话框已关闭或失去焦点，无法确认跳转");
+            let matched = reached()?;
+            ensure!(self.active(), "目标对话框已关闭或失去焦点，无法确认跳转");
+            if previous && matched {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "无法确认对话框已切换到目录：{path}"
+            );
+            previous = matched;
+            sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -169,6 +203,7 @@ struct Controls {
     address: HWND,
     breadcrumb: HWND,
     toolbar: HWND,
+    folder_combo: HWND,
     rebar: HWND,
     shell: HWND,
     tree: HWND,
@@ -192,6 +227,16 @@ impl Controls {
                 "SHELLDLL_DefView" => controls.shell = hwnd,
                 "SHBrowseForFolder ShellNameSpace Control" => controls.browse = true,
                 "ReBarWindow32" => controls.rebar = hwnd,
+                // cmb2: the legacy common dialog's read-only "Look in" list.
+                "ComboBox"
+                    if (GetDlgCtrlID(hwnd) == 0x471
+                        || (GetDlgCtrlID(GetParent(hwnd)) == 0x471
+                            && class_name(GetParent(hwnd), &mut [0; 128]) == "ComboBoxEx32"))
+                        && GetWindowLongW(hwnd, GWL_STYLE) & CBS_DROPDOWNLIST
+                            == CBS_DROPDOWNLIST =>
+                {
+                    controls.folder_combo = hwnd;
+                }
                 "ToolbarWindow32" => {
                     if controls.toolbar.is_null() {
                         controls.toolbar = hwnd;
@@ -264,38 +309,76 @@ impl Controls {
             || self.modern()
             || (self.list
                 && !self.file.is_null()
-                && (!self.toolbar.is_null() || (!self.shell.is_null() && self.header)))
+                && (!self.toolbar.is_null()
+                    || !self.folder_combo.is_null()
+                    || (!self.shell.is_null() && self.header)))
     }
 
-    fn directory(&self, target: Target) -> Option<String> {
-        let bars = [self.breadcrumb, self.address, self.toolbar];
-        for (index, &control) in bars.iter().enumerate() {
-            if !control.is_null() && !bars[..index].contains(&control) && target.owns(control) {
-                if let Some(path) = text(control).and_then(|s| absolute_path(&s)) {
-                    return Some(path);
-                }
+    // Neither the address *edit* nor the filename is a committed location.
+    // The modern navigation pane can also retain a selection from a prior view.
+    fn location(&self, target: Target) -> Option<String> {
+        let bar = if self.breadcrumb.is_null() {
+            self.toolbar
+        } else {
+            self.breadcrumb
+        };
+        if !bar.is_null() && target.owns(bar) && unsafe { IsWindowVisible(bar) != 0 } {
+            let label = text(bar);
+            if let Some(path) = label.as_deref().and_then(absolute_path) {
+                return Some(path);
             }
-        }
-        if !self.file.is_null() && (self.browse || !self.standard()) && target.owns(self.file) {
-            if let Some(path) = text(self.file).and_then(|s| absolute_path(&s)) {
+            if let Some(path) = automation::toolbar_directory(bar, label.as_deref()) {
                 return Some(path);
             }
         }
-        if !self.tree.is_null() && target.owns(self.tree) {
-            return automation::tree_directory(self.tree);
+        if !self.folder_combo.is_null() && target.owns(self.folder_combo) {
+            return automation::combo_directory(self.folder_combo);
         }
         None
+    }
+
+    fn at(&self, target: Target, path: &str) -> bool {
+        self.location(target)
+            .is_some_and(|s| same_directory(&s, path))
+    }
+}
+
+fn address_value(label: &str) -> &str {
+    let label = label.trim();
+    if Path::new(label).is_absolute() {
+        return label;
+    }
+    match label.split_once([':', '：']) {
+        Some((_, value)) if !value.starts_with("//") => value.trim_start(),
+        _ => label,
     }
 }
 
 fn absolute_path(label: &str) -> Option<String> {
-    let label = label.trim();
-    let path = if Path::new(label).is_absolute() {
-        label
-    } else {
-        label.split_once([':', '：'])?.1.trim_start()
-    };
+    let path = address_value(label);
     Path::new(path).is_absolute().then(|| path.to_owned())
+}
+
+fn same_directory(actual: &str, expected: &str) -> bool {
+    if expected.contains("://") {
+        return actual == expected;
+    }
+    Path::new(actual).is_absolute()
+        && Path::new(expected).is_absolute()
+        && (actual.eq_ignore_ascii_case(expected) || identity(actual) == identity(expected))
+}
+
+// Never undo an intervening edit. The dialog can consume our text by clearing
+// the field, but arbitrary replacement text may belong to the user.
+fn needs_restore(old: &str, submitted: &str, current: &str) -> Result<bool> {
+    if current == old {
+        return Ok(false);
+    }
+    ensure!(
+        current.is_empty() || current == submitted || same_directory(current, submitted),
+        "文件名已被修改，未覆盖新内容"
+    );
+    Ok(true)
 }
 
 pub fn detect(hwnd: HWND, exe: &str, class: &str) -> bool {
@@ -316,7 +399,21 @@ pub fn current(hwnd: HWND) -> Option<String> {
             return dialog.directory();
         }
     }
-    Controls::inspect(target).directory(target)
+    let controls = Controls::inspect(target);
+    if let Some(path) = controls.location(target) {
+        return Some(path);
+    }
+    if !controls.standard() || controls.browse {
+        if !controls.tree.is_null() && target.owns(controls.tree) {
+            if let Some(path) = automation::tree_directory(controls.tree) {
+                return Some(path);
+            }
+        }
+        if !controls.file.is_null() && target.owns(controls.file) {
+            return text(controls.file).and_then(|s| absolute_path(&s));
+        }
+    }
+    None
 }
 
 // F4 is handled by the shell's address band. Unlike Ctrl+L via SendInput this
@@ -354,32 +451,58 @@ fn address_edit(target: Target, controls: &Controls) -> Option<HWND> {
     None
 }
 
-fn submit_edit(target: Target, edit: HWND, path: &str, restore: bool) -> Result<()> {
-    ensure!(!edit.is_null(), "未找到文件名输入框");
+fn submit_edit(target: Target, edit: HWND, input: &str, path: &str, filename: bool) -> Result<()> {
+    ensure!(!edit.is_null(), "未找到目标输入框");
     target.focus(edit)?;
-    let old = text(edit).context("无法读取原有文件名")?;
-    let result = target.write(edit, path).and_then(|_| target.enter(edit));
-    if result.is_ok() {
-        // The dialog consumes Enter asynchronously and may replace the edit's
-        // contents while rebuilding its view. Do not restore before that point.
-        for _ in 0..15 {
-            sleep(Duration::from_millis(20));
-            if !target.owns(edit) || text(edit).as_deref() != Some(path) {
-                break;
+    let old = text(edit).context("无法读取原有输入内容")?;
+    ensure!(target.focused() == Some(edit), "目标输入框已失去焦点");
+    let result = (|| {
+        target.write(edit, input)?;
+        target.enter(edit)?;
+        target.wait_for(path, || {
+            let controls = Controls::inspect(target);
+            if filename && target.owns(edit) {
+                if let Some(value) = text(edit) {
+                    needs_restore(&old, input, &value)?;
+                }
             }
+            Ok(controls.at(target, path))
+        })
+    })();
+
+    if filename {
+        // File dialogs may leave the injected path in place even after a
+        // successful navigation. Do not refocus the edit to perform cleanup.
+        if target.active() && target.owns(edit) {
+            let value = text(edit).context("无法重新读取文件名")?;
+            if needs_restore(&old, input, &value)? {
+                target.write(edit, &old).context("还原文件名失败")?;
+            }
+        } else {
+            result?;
+            bail!("原文件名输入框不可用，无法还原文件名");
         }
-    }
-    if (restore || result.is_err())
-        && target.owns(edit)
-        && text(edit).as_deref() != Some(old.as_str())
+    } else if result.is_err()
+        && target.active()
+        && target.focused() == Some(edit)
+        && text(edit).as_deref() == Some(input)
     {
-        target.write(edit, &old).context("还原文件名失败")?;
+        target.write(edit, &old).context("还原地址栏失败")?;
     }
     result
 }
 
 fn navigate(target: Target, controls: &Controls, path: &str, mode: i32) -> Result<()> {
     let standard = controls.standard();
+    let original_focus = target.focused();
+    if standard && !controls.browse && controls.at(target, path) {
+        ensure!(target.active(), "目标对话框已失去焦点");
+        return Ok(());
+    }
+    ensure!(
+        target.active() && target.focused() == original_focus,
+        "目标控件已失去焦点"
+    );
     let tree_first = match mode {
         2 => controls.browse || controls.file.is_null(),
         3 | 4 => true,
@@ -389,11 +512,16 @@ fn navigate(target: Target, controls: &Controls, path: &str, mode: i32) -> Resul
     if tree_first && !controls.tree.is_null() {
         let confirm = mode == 3 || (mode == 4 && standard);
         let result = automation::select_tree(target, controls.tree, path, confirm);
+        if result.is_ok() && standard && !controls.browse {
+            return target.wait_for(path, || Ok(Controls::inspect(target).at(target, path)));
+        }
         // Some custom extraction windows expose a private tree without UIA
         // items. Only fall back to a field already displaying a destination.
         if result.is_ok()
             || standard
             || confirm
+            || !target.active()
+            || target.focused() != original_focus
             || controls.file.is_null()
             || !target.owns(controls.file)
             || text(controls.file)
@@ -407,34 +535,84 @@ fn navigate(target: Target, controls: &Controls, path: &str, mode: i32) -> Resul
         // A custom extraction dialog normally displays the destination itself,
         // not a filename. Changing this field must not start extraction.
         ensure!(!controls.file.is_null(), "未找到可操作的目录树或路径输入框");
-        if mode == 3 || mode == 5 || (mode == 4 && standard) {
-            return submit_edit(target, controls.file, path, mode == 5 && !controls.browse);
+        if mode == 5 && !controls.browse {
+            return submit_edit(target, controls.file, path, path, true);
         }
-        target.focus(controls.file)?;
-        return target.write(controls.file, path);
+        let edit = controls.file;
+        ensure!(target.owns(edit), "目标路径输入框不可用");
+        if controls.browse {
+            ensure!(
+                !controls.tree.is_null() && target.owns(controls.tree),
+                "没有可验证选择的目录树，无法确认目标路径"
+            );
+            if automation::tree_directory(controls.tree).is_some_and(|s| same_directory(&s, path)) {
+                ensure!(target.active(), "目标对话框已失去焦点");
+                return Ok(());
+            }
+        }
+        let old = text(edit).context("无法读取原有目标路径")?;
+        ensure!(
+            controls.browse
+                || class_name(edit, &mut [0; 128]) == "TDirectoryEdit"
+                || absolute_path(&old).is_some()
+                || old.contains("://")
+                || automation::destination_edit(edit),
+            "无法确认该输入框是目标路径，已取消写入"
+        );
+        let confirm = mode == 3 || mode == 5 || (mode == 4 && standard);
+        if confirm || !same_directory(&old, path) {
+            ensure!(target.focused() == original_focus, "目标控件已失去焦点");
+            target.focus(edit)?;
+            ensure!(
+                text(edit).as_deref() == Some(old.as_str()) && target.focused() == Some(edit),
+                "目标路径或焦点已改变，已取消写入"
+            );
+            if !same_directory(&old, path) {
+                target.write(edit, path)?;
+            }
+        }
+        if controls.browse {
+            if confirm {
+                target.enter(edit)?;
+            }
+            return target.wait_for(path, || {
+                ensure!(target.owns(controls.tree), "目标目录树已关闭");
+                Ok(automation::tree_directory(controls.tree)
+                    .is_some_and(|s| same_directory(&s, path)))
+            });
+        }
+        // This is a destination setting, not a filename submitted for
+        // navigation. Check the value persists before optional confirmation
+        // (which may close a custom extraction window).
+        target.wait_for(path, || {
+            ensure!(target.owns(edit), "目标路径输入框已关闭");
+            Ok(text(edit).is_some_and(|s| same_directory(&s, path)))
+        })?;
+        if confirm {
+            target.enter(edit)?;
+        }
+        return Ok(());
     }
     // F4 can open an address-history popup which steals focus. Use that strategy
     // only when explicitly selected; the normal route restores the filename.
     if mode == 2 && controls.modern() {
+        let focus = target.focused();
         if let Some(edit) = address_edit(target, controls) {
-            match submit_edit(target, edit, path, false) {
-                Ok(()) => {
-                    if target.active() && target.owns(controls.file) {
-                        let _ = target.focus(controls.file);
-                    }
-                    return Ok(());
-                }
-                Err(e) if !target.active() => return Err(e),
-                // No Enter was posted. The address dropdown may have moved focus;
-                // navigate via the filename field of this same dialog instead.
-                Err(_) => {}
+            submit_edit(target, edit, path, path, false)?;
+            if target.active() && target.focused() == Some(edit) && target.owns(controls.file) {
+                let _ = target.focus(controls.file);
             }
+            return Ok(());
         }
+        ensure!(
+            target.active() && target.focused() == focus,
+            "地址栏未就绪或焦点已改变"
+        );
     }
-    if mode == 5 || path.ends_with('\\') {
-        submit_edit(target, controls.file, path, true)
+    if mode == 5 || path.ends_with(['\\', '/']) || path.contains("://") {
+        submit_edit(target, controls.file, path, path, true)
     } else {
-        submit_edit(target, controls.file, &format!("{path}\\"), true)
+        submit_edit(target, controls.file, &format!("{path}\\"), path, true)
     }
 }
 
@@ -458,4 +636,46 @@ pub fn jump(hwnd: HWND, path: &str, cfg: &Config) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localized_address_is_an_absolute_location_not_a_leaf_or_prefix() {
+        for label in [
+            r"地址: C:\工作\项目",
+            r"地址： C:\工作\项目",
+            r"Address: C:\工作\项目",
+        ] {
+            let path = absolute_path(label).unwrap();
+            assert!(same_directory(&path, "c:/工作/项目/"));
+            assert!(!same_directory(&path, r"C:\工作"));
+            assert!(!same_directory(&path, r"D:\工作\项目"));
+        }
+        assert!(absolute_path("地址: 此电脑").is_none());
+        assert!(absolute_path("地址: 项目").is_none());
+        assert!(absolute_path("地址区段工具栏").is_none());
+        assert!(!same_directory("C:", r"C:\"));
+        assert!(same_directory(
+            r"\\Server\Share\目录",
+            r"\\server\share\目录\"
+        ));
+        assert!(!same_directory(
+            r"\\Server\Share\目录",
+            r"\\other\Share\目录"
+        ));
+        assert!(!same_directory("ftp://server/Dir", "ftp://server/dir"));
+    }
+
+    #[test]
+    fn restore_only_consumed_or_injected_filename() {
+        let input = r"D:\目标\";
+        assert!(needs_restore("保存.txt", input, input).unwrap());
+        assert!(needs_restore("保存.txt", input, "").unwrap());
+        assert!(!needs_restore("保存.txt", input, "保存.txt").unwrap());
+        assert!(needs_restore("保存.txt", input, "用户修改.txt").is_err());
+        assert!(needs_restore("", input, r"D:\另一个目录\").is_err());
+    }
 }
