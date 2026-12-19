@@ -8,9 +8,7 @@ use windows_sys::Win32::UI::Controls::{
 pub(super) const BRAND: i32 = 60;
 pub(super) const SECTION: i32 = 61;
 pub(super) const NOTE: i32 = 62;
-pub(super) const FOOTNOTE: i32 = 63;
 const SIDEBAR: i32 = 154;
-const FOOTER: i32 = 410;
 
 // Colors are specified as RGB here; Win32 COLORREF stores them in BGR order.
 const fn rgb(value: u32) -> u32 {
@@ -38,7 +36,7 @@ pub(super) unsafe fn background(hwnd: HWND, dc: HDC) {
     let mut r = RECT::default();
     GetClientRect(hwnd, &mut r);
     let sidebar = px(hwnd, SIDEBAR);
-    let footer = px(hwnd, FOOTER);
+    let footer = r.bottom - px(hwnd, 54);
     fill(dc, r, WHITE);
     fill(
         dc,
@@ -71,15 +69,8 @@ pub(super) unsafe fn background(hwnd: HWND, dc: HDC) {
 
 pub(super) unsafe fn colors(dc: HDC, child: HWND) -> isize {
     let id = GetDlgCtrlID(child);
-    let bg = if id == FOOTNOTE { FOOT } else { WHITE };
-    SetTextColor(
-        dc,
-        if matches!(id, NOTE | FOOTNOTE) {
-            MUTED
-        } else {
-            TEXT
-        },
-    );
+    let bg = WHITE;
+    SetTextColor(dc, if id == NOTE { MUTED } else { TEXT });
     SetBkColor(dc, bg);
     SetDCBrushColor(dc, bg);
     GetStockObject(DC_BRUSH) as isize
@@ -152,7 +143,7 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
     let id = draw.hdr.idFrom as i32;
     let nav = (NAV..NAV + PAGES.len() as i32).contains(&id);
     let group = (GROUP..GROUP + 6).contains(&id);
-    let foot = matches!(id, IDOK | IDCANCEL | RESET);
+    let foot = matches!(id, IDOK | IDCANCEL | RESET | RESET_ALL);
     let color = (widgets::PICK..widgets::PICK + 4).contains(&id);
     if !(nav
         || group

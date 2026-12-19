@@ -1,14 +1,18 @@
 //! One working copy shared by the structured pages and the complete INI editor.
+mod layout;
 mod pages;
+mod search;
 mod theme;
 mod widgets;
 
+use crate::panel::Preview;
 use crate::{
     config::{hotkey, Config},
     wide,
 };
 use anyhow::{bail, ensure, Result};
 use pages::{Page, PAGES};
+use std::rc::Rc;
 use std::{
     io,
     mem::size_of,
@@ -17,13 +21,13 @@ use std::{
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, POINT, WPARAM},
+        Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::Gdi::*,
         System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_OWNERDRAW, Threading::*},
         UI::{
             Controls::{
-                EM_GETMODIFY, EM_LIMITTEXT, EM_REPLACESEL, EM_SCROLLCARET, EM_SETMARGINS,
-                EM_SETMODIFY, EM_SETSEL,
+                EM_GETMODIFY, EM_LIMITTEXT, EM_REPLACESEL, EM_SCROLLCARET, EM_SETCUEBANNER,
+                EM_SETMARGINS, EM_SETMODIFY, EM_SETSEL,
             },
             HiDpi::*,
             Input::KeyboardAndMouse::*,
@@ -33,9 +37,23 @@ use windows_sys::{
 };
 
 const TITLE: &str = "XiaoYao 快速跳转 · 设置";
-const WIDTH: i32 = 748;
+pub(crate) const WIDTH: i32 = 748;
+unsafe fn preview_inset(hwnd: HWND) -> i32 {
+    Preview::inset(hwnd)
+}
 const HEIGHT: i32 = 464;
-const STYLE: u32 = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | DS_MODALFRAME as u32;
+const STYLE: u32 = WS_POPUP
+    | WS_CAPTION
+    | WS_SYSMENU
+    | WS_MINIMIZEBOX
+    | WS_MAXIMIZEBOX
+    | WS_THICKFRAME
+    | DS_MODALFRAME as u32;
+const SEARCH: i32 = 90;
+const RESULTS: i32 = 91;
+const PREVIEW_CHANGED: u32 = WM_APP + 2;
+const SCALE_CHANGED: u32 = WM_APP + 3;
+const RESET_ALL: i32 = 15;
 const ACTION: u32 = WM_APP + 1;
 const RESET: i32 = 10;
 const BROWSE: i32 = 11;
@@ -63,7 +81,71 @@ struct Template {
 
 // Keep state in the modal loop, never behind a pointer borrowed by reentrant Win32 callbacks.
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    let code = wp >> 16;
+    let control = wp as u16 as i32;
+    if (msg == WM_COMMAND
+        && (code == CBN_SELCHANGE as usize
+            || code == CBN_EDITCHANGE as usize
+            || code == EN_CHANGE as usize))
+        || msg == WM_SETTINGCHANGE
+        || msg == WM_THEMECHANGED
+    {
+        if Preview::attached(hwnd) {
+            PostMessageW(hwnd, PREVIEW_CHANGED, 0, 0);
+        }
+    }
     let id = match msg {
+        WM_GETMINMAXINFO => {
+            let scale = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i32;
+            if scale > 0 {
+                let mut bounds = RECT {
+                    right: (WIDTH * scale + 48) / 96,
+                    bottom: (HEIGHT * scale + 48) / 96,
+                    ..Default::default()
+                };
+                AdjustWindowRectExForDpi(
+                    &mut bounds,
+                    STYLE,
+                    0,
+                    WS_EX_DLGMODALFRAME,
+                    GetDpiForWindow(hwnd),
+                );
+                (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT {
+                    x: bounds.right - bounds.left,
+                    y: bounds.bottom - bounds.top,
+                };
+                return 1;
+            }
+            return 0;
+        }
+        WM_DPICHANGED => {
+            let dpi = wp as u16;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, dpi as isize);
+            let r = *(lp as *const RECT);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            PostMessageW(hwnd, SCALE_CHANGED, dpi as usize, 0);
+            return 1;
+        }
+        WM_SIZE | WM_MOVE => {
+            if IsIconic(hwnd) == 0 {
+                let old = preview_inset(hwnd);
+                Preview::dock(hwnd);
+                if msg == WM_SIZE || old != preview_inset(hwnd) {
+                    layout::resize(hwnd);
+                }
+            }
+            return 0;
+        }
+        WM_COMMAND if control == SEARCH && code == EN_CHANGE as usize => SEARCH,
+        WM_COMMAND if control == RESULTS && code == LBN_SELCHANGE as usize => RESULTS,
         WM_ERASEBKGND => {
             theme::background(hwnd, wp as _);
             SetWindowLongPtrW(hwnd, 0, 1);
@@ -124,9 +206,13 @@ pub fn show(cfg: &Config) -> Result<bool> {
             children: Vec::new(),
             permanent: 0,
             widgets: widgets::Widgets::default(),
+            preview: None,
+            search: search::Search::default(),
+            layout: Rc::new(layout::Layout::default()),
         };
         SetWindowTextW(hwnd, wide(TITLE).as_ptr());
         ui.position()?;
+        ui.layout.attach(hwnd);
         ui.frame()?;
         ui.render(cfg)?;
         ShowWindow(hwnd, SW_SHOW);
@@ -147,11 +233,16 @@ struct Form {
     children: Vec<HWND>,
     permanent: usize,
     widgets: widgets::Widgets,
+    preview: Option<Preview>,
+    layout: Rc<layout::Layout>,
+    search: search::Search,
 }
 
 impl Drop for Form {
     fn drop(&mut self) {
         unsafe {
+            self.preview.take();
+            layout::detach(self.hwnd);
             DestroyWindow(self.hwnd);
             for font in [self.font, self.heading_font] {
                 if !font.is_null() {
@@ -219,6 +310,11 @@ impl Form {
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
         SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.scale as isize);
+        self.update_fonts()
+    }
+
+    unsafe fn update_fonts(&mut self) -> Result<()> {
+        let old = [self.font, self.heading_font];
         let font = |size, weight| {
             CreateFontW(
                 -self.px(size),
@@ -240,6 +336,19 @@ impl Form {
         (self.font, self.heading_font) = (font(14, 400), font(15, 600));
         if self.font.is_null() || self.heading_font.is_null() {
             bail!("无法创建设置窗口字体。");
+        }
+        for &child in &self.children {
+            let font = if matches!(GetDlgCtrlID(child), theme::BRAND | theme::SECTION) {
+                self.heading_font
+            } else {
+                self.font
+            };
+            SendMessageW(child, WM_SETFONT, font as usize, 1);
+        }
+        for font in old {
+            if !font.is_null() {
+                DeleteObject(font);
+            }
         }
         Ok(())
     }
@@ -270,6 +379,7 @@ impl Form {
             return Err(io::Error::last_os_error().into());
         }
         self.children.push(hwnd);
+        self.layout.add(hwnd, id, [x, y, w, h]);
         let font = if matches!(id, theme::SECTION | theme::BRAND) {
             self.heading_font
         } else {
@@ -295,6 +405,18 @@ impl Form {
                 [10, 51 + i as i32 * 32, 134, 30],
             )?;
         }
+        let search = self.control(
+            w!("EDIT"),
+            "",
+            WS_TABSTOP | WS_GROUP | WS_BORDER | ES_AUTOHSCROLL as u32,
+            SEARCH,
+            [16, 423, 265, 28],
+        )?;
+        SendMessageW(search, EM_SETCUEBANNER, 1, w!("搜索设置…  Ctrl+F") as isize);
+        let margin = self.px(7) as isize;
+        SendMessageW(search, EM_SETMARGINS, 3, margin | (margin << 16));
+        self.button("恢复本页默认", RESET, [299, 422, 111, 30])?;
+        self.button("恢复全部默认", RESET_ALL, [420, 422, 111, 30])?;
         self.control(
             w!("BUTTON"),
             "保存(&S)",
@@ -304,14 +426,7 @@ impl Form {
         )?;
         SendMessageW(self.hwnd, DM_SETDEFID, IDOK as usize, 0);
         self.button("取消", IDCANCEL, [639, 422, 88, 30])?;
-        self.button("恢复本页默认", RESET, [14, 422, 126, 30])?;
-        self.control(
-            w!("STATIC"),
-            "切换页面保留修改，保存后生效。",
-            0,
-            theme::FOOTNOTE,
-            [176, 428, 350, 22],
-        )?;
+        self.footer_tips()?;
         self.permanent = self.children.len();
         Ok(())
     }
@@ -489,13 +604,18 @@ impl Form {
         if visible {
             SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0);
         }
+        self.preview.take();
+        self.layout.page(self.page, self.permanent);
         for child in self.children.drain(self.permanent..) {
             DestroyWindow(child);
         }
         self.fields.clear();
         self.sync_tabs();
         let reset = GetDlgItem(self.hwnd, RESET);
-        EnableWindow(reset, (self.page != Page::About) as i32);
+        EnableWindow(
+            reset,
+            (!self.search.active() && self.page != Page::About) as i32,
+        );
         SetWindowTextW(
             reset,
             if self.page == Page::Advanced {
@@ -504,9 +624,20 @@ impl Form {
                 w!("恢复本页默认")
             },
         );
-        let result = self.draw_page(cfg);
+        let result = if self.search.active() {
+            self.draw_results()
+        } else {
+            self.draw_page(cfg)
+        };
         if visible {
             SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
+        }
+        result?;
+        if self.page == Page::Appearance && !self.search.active() {
+            self.preview = Some(Preview::new(self.hwnd, cfg)?);
+        }
+        layout::resize(self.hwnd);
+        if visible {
             RedrawWindow(
                 self.hwnd,
                 null(),
@@ -514,14 +645,14 @@ impl Form {
                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME,
             );
         }
-        result
+        Ok(())
     }
     unsafe fn sync_tabs(&self) {
         for (i, &(page, _)) in PAGES.iter().enumerate() {
             SendMessageW(
                 GetDlgItem(self.hwnd, NAV + i as i32),
                 BM_SETCHECK,
-                (page == self.page) as usize,
+                (page == self.page && !self.search.active()) as usize,
                 0,
             );
         }
@@ -534,9 +665,11 @@ impl Form {
             }
         }
     }
-    unsafe fn reset(&self, draft: &mut Config, original: &Config) -> bool {
+    unsafe fn reset(&self, draft: &mut Config, original: &Config, all: bool) -> bool {
         let raw = self.page == Page::Advanced;
-        let prompt = if raw {
+        let prompt = if all {
+            "将所有页面恢复为初始设置？自定义常用路径、分组和窗口规则也会重置。\r\n跳转历史和使用统计保留。点击「保存」后才生效。"
+        } else if raw {
             "放弃所有页面的修改，恢复到打开设置时的内容？"
         } else {
             "将本页（当前分组）的设置和列表恢复为初始值？其他页面不变，保存后生效。"
@@ -550,10 +683,16 @@ impl Form {
         {
             return false;
         }
-        if raw {
+        let defaults = Config::from_text(include_str!("../assets/default.ini"));
+        if all {
+            *draft = defaults;
+            for key in ["自动弹出常驻窗口次数", "自动弹出菜单计数", "手动弹出计数"]
+            {
+                draft.set(key, original.get(key, "0"));
+            }
+        } else if raw {
             draft.clone_from(original);
         } else {
-            let defaults = Config::from_text(include_str!("../assets/default.ini"));
             for field in &self.fields {
                 let key = field.key;
                 match field.kind {
@@ -627,6 +766,25 @@ impl Form {
                 0 => return Ok(false),
                 _ => {}
             }
+            if msg.hwnd == self.hwnd {
+                if msg.message == PREVIEW_CHANGED {
+                    if let Some(preview) = &self.preview {
+                        preview.update(|cfg| {
+                            // Incomplete values during typing keep the last valid preview.
+                            for field in &self.fields {
+                                let _ = field.apply(cfg);
+                            }
+                        });
+                    }
+                    continue;
+                }
+                if msg.message == SCALE_CHANGED {
+                    self.scale = msg.wParam as i32;
+                    self.update_fonts()?;
+                    layout::resize(self.hwnd);
+                    continue;
+                }
+            }
             if msg.message == WM_MOUSEWHEEL && self.spin_wheel(&msg) {
                 continue;
             }
@@ -681,6 +839,9 @@ impl Form {
                     continue;
                 }
             }
+            if self.search_key(&msg, &draft)? {
+                continue;
+            }
             let id = if msg.hwnd == self.hwnd && msg.message == ACTION {
                 msg.wParam as i32
             } else if keydown
@@ -717,8 +878,11 @@ impl Form {
                         }
                     }
                 }
-                RESET => {
-                    if self.reset(&mut draft, original) {
+                SEARCH => self.filter_settings(&mut draft)?,
+                RESULTS => self.open_result(&draft)?,
+                RESET | RESET_ALL => {
+                    if self.reset(&mut draft, original, id == RESET_ALL) {
+                        self.clear_search();
                         self.render(&draft)?;
                     }
                 }
@@ -746,7 +910,8 @@ impl Form {
                 }
                 _ if (NAV..NAV + PAGES.len() as i32).contains(&id) => {
                     let page = PAGES[(id - NAV) as usize].0;
-                    if page != self.page && self.collect(&mut draft) {
+                    if (page != self.page || self.search.active()) && self.collect(&mut draft) {
+                        self.clear_search();
                         self.page = page;
                         self.render(&draft)?;
                     }

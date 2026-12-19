@@ -130,7 +130,7 @@ fn bounds(target: HWND) -> RECT {
     r
 }
 
-fn work_area(monitor: HMONITOR) -> RECT {
+pub(super) fn work_area(monitor: HMONITOR) -> RECT {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()

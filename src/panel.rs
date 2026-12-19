@@ -1,6 +1,8 @@
 mod model;
 mod position;
+mod preview;
 mod view;
+pub use preview::Preview;
 
 use crate::{
     config::{Config, Entry},
@@ -67,7 +69,7 @@ pub enum Action {
 pub struct Panel {
     ui: Rc<Ui>,
     follow: Follow,
-    tip: Tooltip,
+    tip: Option<Tooltip>,
     _icons: crate::icon::WindowIcons,
 }
 
@@ -78,6 +80,7 @@ struct Ui {
     hwnd: HWND,
     edit: HWND,
     global: bool,
+    preview: Option<preview::Dock>,
     data: RefCell<Model>,
     view: RefCell<View>,
     events: RefCell<VecDeque<Action>>,
@@ -89,6 +92,16 @@ struct Ui {
 
 impl Panel {
     pub fn new(target: HWND, global: bool, cfg: &Config, groups: Groups) -> Result<Self> {
+        Self::create(target, global, cfg, groups, false)
+    }
+
+    fn create(
+        target: HWND,
+        global: bool,
+        cfg: &Config,
+        groups: Groups,
+        preview: bool,
+    ) -> Result<Self> {
         let follow = Follow::new(target, cfg);
         unsafe {
             let instance = GetModuleHandleW(null());
@@ -109,21 +122,28 @@ impl Panel {
                 dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
                 dwICC: ICC_WIN95_CLASSES,
             });
-            let title = if global {
+            let title = if preview {
+                w!("快速跳转 · 样式预览")
+            } else if global {
                 w!("快速跳转 · 全局")
             } else {
                 w!("常用路径跳转")
             };
+            let ex = if preview {
+                WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED
+            } else {
+                0
+            };
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
+                WS_EX_TOOLWINDOW | ex,
                 class.lpszClassName,
                 title,
-                WS_POPUP | WS_CLIPCHILDREN,
+                WS_POPUP | WS_CLIPCHILDREN | if preview { WS_DISABLED } else { 0 },
                 follow.origin.x,
                 follow.origin.y,
                 1,
                 1,
-                null_mut(),
+                if preview { target } else { null_mut() },
                 null_mut(),
                 instance,
                 null(),
@@ -158,6 +178,11 @@ impl Panel {
                 hwnd,
                 edit,
                 global,
+                preview: preview.then_some(preview::Dock {
+                    owner: target,
+                    width: follow.width,
+                    height: follow.height,
+                }),
                 data: RefCell::new(Model::new(cfg, groups)),
                 view: RefCell::new(View::new(style)),
                 events: RefCell::new(VecDeque::new()),
@@ -166,7 +191,7 @@ impl Panel {
                 theme_changed: Cell::new(false),
                 tip_changed: Cell::new(false),
             });
-            let tip = Tooltip::new(hwnd);
+            let tip = (!preview).then(|| Tooltip::new(hwnd));
             let mut panel = Self {
                 ui,
                 follow,
@@ -180,7 +205,9 @@ impl Panel {
                 anyhow::bail!("初始化常驻窗口失败：{}", io::Error::last_os_error());
             }
             panel.ui.apply_style();
-            panel.place();
+            if !preview {
+                panel.place();
+            }
             panel.ui.refresh(true);
             Ok(panel)
         }
@@ -253,7 +280,9 @@ impl Panel {
             self.ui.restyle(unsafe { GetDpiForWindow(self.ui.hwnd) });
         }
         self.ui.search(false);
-        self.tip.tick(&self.ui);
+        if let Some(tip) = &mut self.tip {
+            tip.tick(&self.ui);
+        }
         self.ui.events.borrow_mut().pop_front()
     }
 
@@ -360,8 +389,13 @@ impl Ui {
         unsafe {
             let old = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
             let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
-            SetWindowLongW(self.hwnd, GWL_STYLE, (flags | (old & WS_VISIBLE)) as i32);
-            let new_ex = if alpha < 255 {
+            SetWindowLongW(
+                self.hwnd,
+                GWL_STYLE,
+                (flags | (old & (WS_VISIBLE | WS_DISABLED))) as i32,
+            );
+            let layered = alpha < 255 || self.preview.is_some();
+            let new_ex = if layered {
                 ex | WS_EX_LAYERED
             } else {
                 ex & !WS_EX_LAYERED
@@ -369,7 +403,7 @@ impl Ui {
             if new_ex != ex {
                 SetWindowLongW(self.hwnd, GWL_EXSTYLE, new_ex as i32);
             }
-            if alpha < 255 {
+            if layered {
                 SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA);
             }
             DwmSetWindowAttribute(
@@ -446,7 +480,7 @@ impl Ui {
         let edit = self.view.borrow().edit();
         let extra = self.view.borrow().extra_height();
         unsafe {
-            if extra > 0 && IsIconic(self.hwnd) == 0 {
+            if extra > 0 && self.preview.is_none() && IsIconic(self.hwnd) == 0 {
                 let mut r = RECT::default();
                 GetWindowRect(self.hwnd, &mut r);
                 SetWindowPos(
@@ -835,6 +869,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     }
     Rc::increment_strong_count(raw);
     let ui = Rc::from_raw(raw);
+    if let Some(dock) = &ui.preview {
+        match msg {
+            preview::DOCK => {
+                dock.place(&ui);
+                return 0;
+            }
+            WM_NCHITTEST => return HTTRANSPARENT as isize,
+            WM_MOUSEACTIVATE => return MA_NOACTIVATEANDEAT as isize,
+            WM_COMMAND | WM_CONTEXTMENU | WM_SETFOCUS | WM_MOUSEFIRST..=WM_MOUSELAST => return 0,
+            WM_GETMINMAXINFO => return DefWindowProcW(hwnd, msg, w, l),
+            _ => {}
+        }
+    }
     match msg {
         WM_CLOSE => ui.closed.set(true),
         WM_NCDESTROY => {
@@ -849,9 +896,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
             let focused = GetFocus() == ui.edit;
-            ui.view
-                .borrow_mut()
-                .paint(dc, &ui.data.borrow(), focused, ui.global);
+            ui.view.borrow_mut().paint(
+                dc,
+                &ui.data.borrow(),
+                focused,
+                ui.global,
+                ui.preview.is_some(),
+            );
             EndPaint(hwnd, &ps);
         }
         WM_SIZE => ui.resize(),
@@ -870,6 +921,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         WM_DPICHANGED => {
             let r = *(l as *const RECT);
             ui.restyle((w & 0xffff) as u32);
+            if ui.preview.is_some() {
+                return 0;
+            }
             SetWindowPos(
                 hwnd,
                 null_mut(),

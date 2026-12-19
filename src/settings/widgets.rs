@@ -14,7 +14,7 @@ use windows_sys::Win32::{
 pub(super) const COLOR: i32 = 70;
 pub(super) const PICK: i32 = 74;
 pub(super) const FONT: i32 = 78;
-const SPIN: i32 = 79;
+pub(super) const SPIN: i32 = 79;
 
 // RICHEDIT50W hides unused scrollbars by default. The class must stay loaded
 // until all the child controls in this settings window have been destroyed.
@@ -54,6 +54,54 @@ pub(super) struct Widgets {
 }
 
 impl Form {
+    pub(super) unsafe fn footer_tips(&self) -> Result<()> {
+        use windows_sys::Win32::UI::Controls::{
+            TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH,
+            TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+        };
+        let tips = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            TOOLTIPS_CLASSW,
+            null(),
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+            0,
+            0,
+            0,
+            0,
+            self.hwnd,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        ensure!(!tips.is_null(), "创建设置提示失败");
+        SendMessageW(tips, TTM_SETMAXTIPWIDTH, 0, self.px(350) as isize);
+        for (id, text) in [
+            (
+                RESET,
+                w!("仅恢复本页或当前分组的默认设置，其他页面不变。高级配置页可撤销全部修改。"),
+            ),
+            (
+                RESET_ALL,
+                w!("恢复所有页面的默认设置，包括常用路径和窗口规则。保留历史和使用统计。"),
+            ),
+            (IDOK, w!("切换页面保留修改，保存后生效。")),
+        ] {
+            let info = TTTOOLINFOW {
+                cbSize: size_of::<TTTOOLINFOW>() as u32,
+                hwnd: self.hwnd,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                uId: GetDlgItem(self.hwnd, id) as usize,
+                lpszText: text as *mut u16,
+                ..Default::default()
+            };
+            ensure!(
+                SendMessageW(tips, TTM_ADDTOOLW, 0, &info as *const _ as isize) != 0,
+                "设置悬停提示注册失败"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) unsafe fn color_field(
         &mut self,
         cfg: &Config,

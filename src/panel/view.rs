@@ -790,7 +790,7 @@ impl View {
         None
     }
 
-    pub fn paint(&mut self, dc: HDC, data: &Model, edit_focus: bool, global: bool) {
+    pub fn paint(&mut self, dc: HDC, data: &Model, edit_focus: bool, global: bool, preview: bool) {
         let s = &self.style;
         let l = &self.layout;
         let px = |n| s.px(n);
@@ -818,7 +818,9 @@ impl View {
                 );
                 SelectObject(c.dc, self.bold.0);
             }
-            let heading = if global {
+            let heading = if preview {
+                "快速跳转 · 样式预览"
+            } else if global {
                 "快速跳转 · 全局"
             } else {
                 "快速跳转"
@@ -1007,9 +1009,30 @@ impl View {
                 radius,
             );
         }
+        if preview {
+            if let Some(bg) = crate::colorref(data.cfg.get("菜单背景颜色", "")) {
+                let row = Area::new(
+                    l.list.x,
+                    l.list.y + l.list.h - self.line - px(10),
+                    l.list.w,
+                    self.line + px(10),
+                );
+                if row.y >= l.list.y {
+                    c.fill(row, bg, radius);
+                    c.label(
+                        row.inset(px(8), 0),
+                        "路径菜单预览",
+                        contrast(bg),
+                        DT_END_ELLIPSIS,
+                    );
+                }
+            }
+        }
         if s.modern {
             c.fill(Area { h: 1, ..l.foot }, s.border, 0);
-            let hint = if global && data.cfg.get("全局性菜单项功能", "复制到剪切板") == "直接打开"
+            let hint = if preview {
+                "仅供预览，保存后生效"
+            } else if global && data.cfg.get("全局性菜单项功能", "复制到剪切板") == "直接打开"
             {
                 "↑↓ 选择   回车打开   Esc 关闭"
             } else if global {

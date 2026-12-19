@@ -215,27 +215,43 @@ impl Form {
                 self.label("路径可包含变量，在末尾加 ? 和名称可自定义显示文字。例如：\r\n%A_MyDocuments%?我的文档\r\nD:\\项目\\%A_YYYY%-%A_MM%\r\n仅对指定程序显示：ahk_exe QQ.exe=D:\\下载?接收文件",[176,320,551,84])?;
             }
             Page::Rules => {
-                self.section("自动弹出（白名单）", 12)?;
-                self.label("除标准对话框外，也在以下窗口自动弹出。", [176, 45, 424, 22])?;
-                self.button("点选窗口…", PICK_ALLOW, [617, 41, 110, 26])?;
-                self.lines(cfg, "窗口列表1", [176, 74, 551, 69])?;
-                self.section("屏蔽自动弹出（黑名单）", 152)?;
-                self.label(
-                    "每行一条，如：ahk_class #32770 ahk_exe IDMan.exe",
-                    [176, 185, 430, 22],
-                )?;
-                self.button("点选窗口…", PICK_BLOCK, [617, 181, 110, 26])?;
-                self.lines(cfg, "窗口列表2", [176, 214, 551, 69])?;
-                self.section("屏蔽程序（用逗号分隔程序名）", 295)?;
+                for (y, title, hint, id, key) in [
+                    (
+                        10,
+                        "自动弹出（白名单）",
+                        "补充非标准对话框，每行一个窗口。",
+                        PICK_ALLOW,
+                        "窗口列表1",
+                    ),
+                    (
+                        165,
+                        "屏蔽自动弹出（黑名单）",
+                        "例如：ahk_exe IDMan.exe",
+                        PICK_BLOCK,
+                        "窗口列表2",
+                    ),
+                ] {
+                    self.control(
+                        super::w!("STATIC"),
+                        title,
+                        super::SS_OWNERDRAW | super::WS_GROUP,
+                        super::theme::SECTION,
+                        [176, y, 178, 26],
+                    )?;
+                    self.label(hint, [362, y + 4, 251, 22])?;
+                    self.button("点选窗口…", id, [617, y, 110, 26])?;
+                    self.lines(cfg, key, [176, y + 30, 551, 118])?;
+                }
+                self.section("屏蔽程序（用逗号分隔程序名）", 320)?;
                 self.edit(
                     "屏蔽xiaoyao程序列表",
                     cfg.get("屏蔽xiaoyao程序列表", ""),
                     Kind::Value("", Text),
-                    [176, 325, 551, 26],
+                    [176, 347, 551, 26],
                 )?;
                 self.label(
                     "先移开设置窗口，再按「点选窗口」并单击目标。按 Esc 可取消。",
-                    [176, 367, 551, 25],
+                    [176, 380, 551, 22],
                 )?;
             }
             Page::Menu => {
