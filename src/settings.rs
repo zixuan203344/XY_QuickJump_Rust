@@ -1,5 +1,6 @@
 //! One working copy shared by the structured pages and the complete INI editor.
 mod pages;
+mod theme;
 
 use crate::{
     config::{hotkey, Config},
@@ -17,10 +18,11 @@ use windows_sys::{
     Win32::{
         Foundation::{CloseHandle, HWND, LPARAM, POINT, WPARAM},
         Graphics::Gdi::*,
-        System::{LibraryLoader::GetModuleHandleW, Threading::*},
+        System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_OWNERDRAW, Threading::*},
         UI::{
             Controls::{
-                EM_GETMODIFY, EM_LIMITTEXT, EM_REPLACESEL, EM_SCROLLCARET, EM_SETMODIFY, EM_SETSEL,
+                EM_GETMODIFY, EM_LIMITTEXT, EM_REPLACESEL, EM_SCROLLCARET, EM_SETMARGINS,
+                EM_SETMODIFY, EM_SETSEL,
             },
             HiDpi::*,
             Input::KeyboardAndMouse::*,
@@ -30,8 +32,8 @@ use windows_sys::{
 };
 
 const TITLE: &str = "XiaoYao 快速跳转 · 设置";
-const WIDTH: i32 = 760;
-const HEIGHT: i32 = 520;
+const WIDTH: i32 = 748;
+const HEIGHT: i32 = 464;
 const STYLE: u32 = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | DS_MODALFRAME as u32;
 const ACTION: u32 = WM_APP + 1;
 const RESET: i32 = 10;
@@ -59,8 +61,18 @@ struct Template {
 }
 
 // Keep state in the modal loop, never behind a pointer borrowed by reentrant Win32 callbacks.
-unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, _: LPARAM) -> isize {
+unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     let id = match msg {
+        WM_ERASEBKGND => {
+            theme::background(hwnd, wp as _);
+            SetWindowLongPtrW(hwnd, 0, 1);
+            return 1;
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => return theme::colors(wp as _, lp as _),
+        WM_NOTIFY => return theme::button(hwnd, lp),
+        WM_DRAWITEM if matches!(wp as i32, theme::BRAND | theme::SECTION) => {
+            return theme::heading(hwnd, lp)
+        }
         WM_CLOSE => IDCANCEL,
         WM_COMMAND if wp >> 16 == BN_CLICKED as usize && wp != 0 => wp as i32,
         _ => return 0,
@@ -88,6 +100,7 @@ pub fn show(cfg: &Config) -> Result<bool> {
         let mut ui = Form {
             hwnd,
             font: null_mut(),
+            heading_font: null_mut(),
             scale: 96,
             page: Page::General,
             group: 0,
@@ -109,6 +122,7 @@ pub fn show(cfg: &Config) -> Result<bool> {
 struct Form {
     hwnd: HWND,
     font: HFONT,
+    heading_font: HFONT,
     scale: i32,
     page: Page,
     group: usize,
@@ -121,8 +135,10 @@ impl Drop for Form {
     fn drop(&mut self) {
         unsafe {
             DestroyWindow(self.hwnd);
-            if !self.font.is_null() {
-                DeleteObject(self.font);
+            for font in [self.font, self.heading_font] {
+                if !font.is_null() {
+                    DeleteObject(font);
+                }
             }
         }
     }
@@ -183,23 +199,27 @@ impl Form {
             height,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        self.font = CreateFontW(
-            -self.px(15),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            w!("Microsoft YaHei UI"),
-        );
-        if self.font.is_null() {
+        SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.scale as isize);
+        let font = |size, weight| {
+            CreateFontW(
+                -self.px(size),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                w!("Microsoft YaHei UI"),
+            )
+        };
+        (self.font, self.heading_font) = (font(14, 400), font(15, 600));
+        if self.font.is_null() || self.heading_font.is_null() {
             bail!("无法创建设置窗口字体。");
         }
         Ok(())
@@ -231,17 +251,29 @@ impl Form {
             return Err(io::Error::last_os_error().into());
         }
         self.children.push(hwnd);
-        SendMessageW(hwnd, WM_SETFONT, self.font as usize, 1);
+        let font = if matches!(id, theme::SECTION | theme::BRAND) {
+            self.heading_font
+        } else {
+            self.font
+        };
+        SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
         Ok(hwnd)
     }
 
     unsafe fn frame(&mut self) -> Result<()> {
+        self.control(
+            w!("STATIC"),
+            "快速跳转",
+            SS_OWNERDRAW,
+            theme::BRAND,
+            [20, 10, 126, 32],
+        )?;
         for (i, &(_, name)) in PAGES.iter().enumerate() {
             self.tab(
                 name,
                 NAV + i as i32,
                 i == 0,
-                [16, 14 + i as i32 * 41, 126, 35],
+                [10, 51 + i as i32 * 32, 134, 30],
             )?;
         }
         self.control(
@@ -249,14 +281,17 @@ impl Form {
             "保存(&S)",
             WS_TABSTOP | WS_GROUP | BS_DEFPUSHBUTTON as u32,
             IDOK,
-            [544, 475, 96, 32],
+            [541, 422, 88, 30],
         )?;
         SendMessageW(self.hwnd, DM_SETDEFID, IDOK as usize, 0);
-        self.button("取消", IDCANCEL, [648, 475, 96, 32])?;
-        self.button("恢复本页默认", RESET, [16, 475, 126, 32])?;
-        self.label(
-            "切换页面保留修改，保存后自动重新加载。",
-            [160, 481, 376, 24],
+        self.button("取消", IDCANCEL, [639, 422, 88, 30])?;
+        self.button("恢复本页默认", RESET, [14, 422, 126, 30])?;
+        self.control(
+            w!("STATIC"),
+            "切换页面保留修改，保存后生效。",
+            0,
+            theme::FOOTNOTE,
+            [176, 428, 350, 22],
         )?;
         self.permanent = self.children.len();
         Ok(())
@@ -273,17 +308,21 @@ impl Form {
         Ok(())
     }
     unsafe fn label(&mut self, text: &str, rect: [i32; 4]) -> Result<()> {
-        self.control(w!("STATIC"), text, 0, 0, rect)?;
+        self.control(w!("STATIC"), text, 0, theme::NOTE, rect)?;
         Ok(())
     }
-    unsafe fn box_at(&mut self, title: &str, y: i32, h: i32) -> Result<()> {
+    unsafe fn section(&mut self, title: &str, y: i32) -> Result<()> {
         self.control(
-            w!("BUTTON"),
+            w!("STATIC"),
             title,
-            BS_GROUPBOX as u32 | WS_GROUP,
-            0,
-            [160, y, 584, h],
+            SS_OWNERDRAW | WS_GROUP,
+            theme::SECTION,
+            [176, y, 551, 24],
         )?;
+        Ok(())
+    }
+    unsafe fn caption(&mut self, label: &str, x: i32, y: i32, w: i32) -> Result<()> {
+        self.control(w!("STATIC"), label, 0, 0, [x, y + 4, w, 22])?;
         Ok(())
     }
     unsafe fn check(
@@ -328,6 +367,8 @@ impl Form {
             }
         }
         let hwnd = self.control(w!("EDIT"), "", style, 0, rect)?;
+        let margin = self.px(5) as isize;
+        SendMessageW(hwnd, EM_SETMARGINS, 3, margin | (margin << 16));
         SendMessageW(hwnd, EM_LIMITTEXT, 0, 0);
         if SetWindowTextW(hwnd, wide(value).as_ptr()) == 0 {
             bail!("无法载入编辑内容：{key}");
@@ -344,12 +385,12 @@ impl Form {
         rule: Rule,
         [x, y, w]: [i32; 3],
     ) -> Result<()> {
-        self.label(label, [x, y + 3, 124, 24])?;
+        self.caption(label, x, y, 112)?;
         self.edit(
             key,
             cfg.get(key, default),
             Kind::Value(default, rule),
-            [x + 124, y, w - 124, 26],
+            [x + 112, y, w - 112, 26],
         )
     }
     unsafe fn choice(
@@ -360,7 +401,7 @@ impl Form {
         items: &'static [&'static str],
         [x, y, w]: [i32; 3],
     ) -> Result<()> {
-        self.label(label, [x, y + 3, 124, 24])?;
+        self.caption(label, x, y, 112)?;
         let current = cfg.get(key, items[0]);
         let style = if key == "初始文本框内容" {
             CBS_DROPDOWN | CBS_AUTOHSCROLL
@@ -372,7 +413,7 @@ impl Form {
             "",
             style as u32 | WS_TABSTOP | WS_VSCROLL,
             0,
-            [x + 124, y, w - 124, 210],
+            [x + 112, y, w - 112, 210],
         )?;
         for item in items {
             SendMessageW(hwnd, CB_ADDSTRING, 0, wide(item).as_ptr() as isize);
@@ -404,9 +445,9 @@ impl Form {
             label,
             default,
             Rule::Hotkey,
-            [176, y, 421],
+            [176, y, 453],
         )?;
-        self.button("录制", RECORD + index as i32, [607, y - 1, 120, 28])
+        self.button("录制", RECORD + index as i32, [639, y, 88, 26])
     }
 
     unsafe fn render(&mut self, cfg: &Config) -> Result<()> {
@@ -425,7 +466,9 @@ impl Form {
                 w!("恢复本页默认")
             },
         );
-        self.draw_page(cfg)
+        self.draw_page(cfg)?;
+        InvalidateRect(self.hwnd, null(), 1);
+        Ok(())
     }
     unsafe fn sync_tabs(&self) {
         for (i, &(page, _)) in PAGES.iter().enumerate() {
