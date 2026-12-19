@@ -83,16 +83,16 @@ struct Template {
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     let code = wp >> 16;
     let control = wp as u16 as i32;
-    if (msg == WM_COMMAND
+    let field_changed = msg == WM_COMMAND
+        && control != SEARCH
         && (code == CBN_SELCHANGE as usize
             || code == CBN_EDITCHANGE as usize
-            || code == EN_CHANGE as usize))
-        || msg == WM_SETTINGCHANGE
-        || msg == WM_THEMECHANGED
+            || code == EN_CHANGE as usize
+            || (code == BN_CLICKED as usize && control == 0));
+    if (field_changed || msg == WM_SETTINGCHANGE || msg == WM_THEMECHANGED)
+        && Preview::attached(hwnd)
     {
-        if Preview::attached(hwnd) {
-            PostMessageW(hwnd, PREVIEW_CHANGED, 0, 0);
-        }
+        PostMessageW(hwnd, PREVIEW_CHANGED, 0, if field_changed { lp } else { 0 });
     }
     let id = match msg {
         WM_GETMINMAXINFO => {
@@ -633,7 +633,9 @@ impl Form {
             SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
         }
         result?;
-        if self.page == Page::Appearance && !self.search.active() {
+        if matches!(self.page, Page::Appearance | Page::Buttons | Page::Panel)
+            && !self.search.active()
+        {
             self.preview = Some(Preview::new(self.hwnd, cfg)?);
         }
         layout::resize(self.hwnd);
@@ -769,12 +771,21 @@ impl Form {
             if msg.hwnd == self.hwnd {
                 if msg.message == PREVIEW_CHANGED {
                     if let Some(preview) = &self.preview {
-                        preview.update(|cfg| {
+                        let field = self.fields.iter().find(|f| f.hwnd == msg.lParam as HWND);
+                        let key = field.map_or("", |f| f.key);
+                        if key == "界面风格" {
+                            self.sync_opacity();
+                        }
+                        let old = preview_inset(self.hwnd);
+                        preview.update(key, |cfg| {
                             // Incomplete values during typing keep the last valid preview.
-                            for field in &self.fields {
+                            if let Some(field) = field {
                                 let _ = field.apply(cfg);
                             }
                         });
+                        if old != preview_inset(self.hwnd) {
+                            layout::resize(self.hwnd);
+                        }
                     }
                     continue;
                 }

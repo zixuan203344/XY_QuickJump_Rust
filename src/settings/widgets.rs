@@ -49,6 +49,7 @@ impl Drop for Controls {
 pub(super) struct Widgets {
     custom: [u32; 16],
     fonts: OnceCell<Vec<String>>,
+    opacity: [std::ops::Range<usize>; 2],
     wheel_target: HWND,
     remainder: i32,
 }
@@ -100,6 +101,39 @@ impl Form {
             );
         }
         Ok(())
+    }
+
+    pub(super) unsafe fn opacity_fields(&mut self, cfg: &Config) -> Result<()> {
+        for (i, (key, label, default, min, rect)) in [
+            (
+                "现代UI透明度",
+                "现代（200–255）",
+                "255",
+                200,
+                [176, 281, 266],
+            ),
+            ("窗口透明度", "经典（0–255）", "245", 0, [460, 281, 267]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Keep caption, edit and native up/down buddy in the same state.
+            let first = self.children.len();
+            self.field(cfg, key, label, default, Rule::Number(min, 255), rect)?;
+            self.widgets.opacity[i] = first..self.children.len();
+        }
+        self.sync_opacity();
+        Ok(())
+    }
+
+    pub(super) unsafe fn sync_opacity(&self) {
+        let classic = window_text(self.input("界面风格")) == "经典";
+        for (i, range) in self.widgets.opacity.iter().enumerate() {
+            let enabled = i == usize::from(classic);
+            for &hwnd in &self.children[range.clone()] {
+                EnableWindow(hwnd, enabled as i32);
+            }
+        }
     }
 
     pub(super) unsafe fn color_field(
@@ -217,6 +251,9 @@ impl Form {
         else {
             return false;
         };
+        if IsWindowEnabled(edit) == 0 {
+            return true;
+        }
         if self.widgets.wheel_target != edit {
             self.widgets.wheel_target = edit;
             self.widgets.remainder = 0;

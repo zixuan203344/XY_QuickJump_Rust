@@ -174,6 +174,12 @@ impl Form {
         } else {
             self.input(hit.key)
         };
+        // An inactive opacity field can only be enabled by switching the style.
+        let target = if IsWindowEnabled(target) == 0 && hit.page == Page::Appearance {
+            self.input("界面风格")
+        } else {
+            target
+        };
         SendMessageW(self.hwnd, WM_NEXTDLGCTL, target as usize, 1);
         Ok(())
     }

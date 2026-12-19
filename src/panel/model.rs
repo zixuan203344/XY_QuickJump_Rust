@@ -13,7 +13,7 @@ pub(super) struct Button {
     pub command: Command,
 }
 
-fn buttons(cfg: &Config, groups: &Groups) -> Vec<Button> {
+pub(super) fn buttons(cfg: &Config, groups: &Groups) -> Vec<Button> {
     let mut buttons = Vec::new();
     for (i, (key, label)) in [
         ("当前打开", "当前"),

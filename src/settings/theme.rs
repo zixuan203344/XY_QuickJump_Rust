@@ -69,7 +69,8 @@ pub(super) unsafe fn background(hwnd: HWND, dc: HDC) {
 
 pub(super) unsafe fn colors(dc: HDC, child: HWND) -> isize {
     let id = GetDlgCtrlID(child);
-    let bg = WHITE;
+    let disabled = IsWindowEnabled(child) == 0;
+    let bg = if disabled { rgb(0xf2f4f7) } else { WHITE };
     SetTextColor(dc, if id == NOTE { MUTED } else { TEXT });
     SetBkColor(dc, bg);
     SetDCBrushColor(dc, bg);

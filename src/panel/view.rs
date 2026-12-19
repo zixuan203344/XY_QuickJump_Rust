@@ -636,7 +636,7 @@ impl View {
         self.scroll(0, 0);
     }
 
-    fn reveal_tab(&mut self, tab: usize) {
+    pub(super) fn reveal_tab(&mut self, tab: usize) {
         if self.layout.tab_range > 0 {
             let item = self.tabs[tab];
             self.tab_offset = self

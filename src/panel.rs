@@ -180,8 +180,10 @@ impl Panel {
                 global,
                 preview: preview.then_some(preview::Dock {
                     owner: target,
-                    width: follow.width,
-                    height: follow.height,
+                    size: Cell::new(SIZE {
+                        cx: follow.width,
+                        cy: follow.height,
+                    }),
                 }),
                 data: RefCell::new(Model::new(cfg, groups)),
                 view: RefCell::new(View::new(style)),
