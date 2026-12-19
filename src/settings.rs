@@ -84,6 +84,7 @@ pub fn show(cfg: &Config) -> Result<bool> {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error().into());
         }
+        let _icons = crate::icon::WindowIcons::attach(hwnd);
         let mut ui = Form {
             hwnd,
             font: null_mut(),
@@ -95,8 +96,6 @@ pub fn show(cfg: &Config) -> Result<bool> {
             permanent: 0,
         };
         SetWindowTextW(hwnd, wide(TITLE).as_ptr());
-        let icon = LoadIconW(instance, 1usize as _);
-        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
         ui.position()?;
         ui.frame()?;
         ui.render(cfg)?;

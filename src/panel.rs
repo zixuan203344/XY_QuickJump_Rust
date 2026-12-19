@@ -68,6 +68,7 @@ pub struct Panel {
     ui: Rc<Ui>,
     follow: Follow,
     tip: Tooltip,
+    _icons: crate::icon::WindowIcons,
 }
 
 // The procedure never receives &mut Panel. GWLP_USERDATA points to this stable
@@ -166,7 +167,12 @@ impl Panel {
                 tip_changed: Cell::new(false),
             });
             let tip = Tooltip::new(hwnd);
-            let mut panel = Self { ui, follow, tip };
+            let mut panel = Self {
+                ui,
+                follow,
+                tip,
+                _icons: crate::icon::WindowIcons::attach(hwnd),
+            };
             let raw = Rc::into_raw(panel.ui.clone());
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
             if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != raw as isize {

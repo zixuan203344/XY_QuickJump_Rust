@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="tab" x1="0" y1="0" x2="0.3" y2="0.6">
+      <stop stop-color="#A5FBE6"/>
+      <stop offset="0.45" stop-color="#30DDB8"/>
+      <stop offset="1" stop-color="#009990"/>
+    </linearGradient>
+    <linearGradient id="face" x1="0" y1="0" x2="0.82" y2="1">
+      <stop stop-color="#118EAA"/>
+      <stop offset="0.48" stop-color="#125079"/>
+      <stop offset="1" stop-color="#142453"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#47D8DB"/>
+      <stop offset="1" stop-color="#133D69"/>
+    </linearGradient>
+    <linearGradient id="charge" x2="0.3" y2="1">
+      <stop stop-color="#F0FFF7"/>
+      <stop offset="1" stop-color="#58FFCA"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#tab)" d="M12 190V54Q12 26 40 26H87Q97 26 105 34L121 50Q127 56 137 56H210Q238 56 238 84V190Z"/>
+  <path fill="#D3FFF7" d="M29 108V85Q29 70 44 70H207Q222 70 222 85V108Z"/>
+  <path fill="#0F1E47" d="M8 110Q8 86 32 86H224Q248 86 248 110V201Q248 231 218 231H38Q8 231 8 201Z"/>
+  <path fill="url(#rim)" d="M8 106Q8 82 32 82H224Q248 82 248 106V197Q248 227 218 227H38Q8 227 8 197Z"/>
+  <path fill="url(#face)" d="M8 109Q8 85 32 85H224Q248 85 248 109V197Q248 227 218 227H38Q8 227 8 197Z"/>
+  <path fill="#061834" opacity="0.36" transform="translate(3 6)" d="M132 101H173Q181 101 175 107L142 140H185Q193 140 187 146L98 210Q90 215 94 206L116 166H73Q65 166 71 160L122 105Q126 101 132 101Z"/>
+  <path fill="url(#charge)" d="M132 101H173Q181 101 175 107L142 140H185Q193 140 187 146L98 210Q90 215 94 206L116 166H73Q65 166 71 160L122 105Q126 101 132 101Z"/>
+</svg>

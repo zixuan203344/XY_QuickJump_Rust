@@ -402,6 +402,7 @@ struct Layout {
 pub(super) struct View {
     pub style: Style,
     canvas: Canvas,
+    mark: crate::icon::Icon,
     body: Font,
     bold: Font,
     line: i32,
@@ -430,6 +431,7 @@ impl View {
             GetTextMetricsW(canvas.dc, &mut metrics);
         }
         Self {
+            mark: crate::icon::Icon::load(style.px(24)),
             style,
             canvas,
             body,
@@ -769,10 +771,19 @@ impl View {
         c.fill(l.screen, s.border, radius);
         c.fill(l.screen.inset(1, 1), s.bg, radius);
         if l.header.h > 0 {
-            let mark = Area::new(px(10), (l.header.h - px(23)) / 2, px(23), px(23));
-            c.fill(mark, s.accent, radius);
-            c.label(mark, "↗", 0xffffff, DT_CENTER);
+            let size = px(24);
             unsafe {
+                DrawIconEx(
+                    c.dc,
+                    px(10),
+                    (l.header.h - size) / 2,
+                    self.mark.0,
+                    size,
+                    size,
+                    0,
+                    null_mut(),
+                    DI_NORMAL,
+                );
                 SelectObject(c.dc, self.bold.0);
             }
             let heading = if global {

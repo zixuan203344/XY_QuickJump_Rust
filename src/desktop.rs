@@ -176,6 +176,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 pub struct Desktop {
     pub hwnd: HWND,
     icon: NOTIFYICONDATAW,
+    _icons: crate::icon::WindowIcons,
     visible: bool,
     pub taskbar: u32,
     _mutex: HANDLE,
@@ -227,13 +228,14 @@ impl Desktop {
                 "创建主窗口失败：{}",
                 io::Error::last_os_error()
             );
+            let icons = crate::icon::WindowIcons::attach(hwnd);
             let mut icon = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
                 uID: 1,
                 uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
                 uCallbackMessage: TRAY,
-                hIcon: LoadIconW(instance, 1 as _),
+                hIcon: icons.small.0,
                 ..zeroed()
             };
             let tip = wide("XY 快速跳转 · Rust");
@@ -243,6 +245,7 @@ impl Desktop {
             Ok(Some(Self {
                 hwnd,
                 icon,
+                _icons: icons,
                 visible: false,
                 taskbar,
                 _mutex: mutex,

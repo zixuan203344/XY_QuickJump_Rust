@@ -295,6 +295,7 @@ fn run() -> Result<()> {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(proc),
             hInstance: instance,
+            hIcon: LoadIconW(instance, 1 as _),
             lpszClassName: class.as_ptr(),
             ..zeroed()
         };

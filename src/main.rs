@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod desktop;
+mod icon;
 mod menu;
 mod panel;
 mod settings;
