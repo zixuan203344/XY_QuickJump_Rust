@@ -2,37 +2,53 @@ use super::*;
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows_sys::Win32::{
-    System::Threading::GetCurrentThreadId,
-    UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
-};
 
-// WinEvents are delivered out of context on the installing GUI thread.
-// Defer movement to its message loop, never reenter the panel from a callback.
-pub(super) const MOVED: u32 = WM_APP + 20;
+// Out-of-context events run on the GUI thread. Route them directly instead
+// of queuing another message behind the mouse events from a live drag.
+thread_local! {
+    static ROUTES: RefCell<Vec<(HWINEVENTHOOK, std::rc::Weak<Ui>)>> = const { RefCell::new(Vec::new()) };
+}
 
-pub(super) struct MovementHook(HWINEVENTHOOK);
+pub(super) struct MovementHook([HWINEVENTHOOK; 2]);
 
 impl MovementHook {
-    pub(super) fn new(target: HWND) -> Option<Self> {
+    pub(super) fn new(ui: &Rc<Ui>) -> Option<Self> {
         unsafe extern "system" fn location(
             hook: HWINEVENTHOOK,
-            _: u32,
+            event: u32,
             hwnd: HWND,
             object: i32,
             child: i32,
             _: u32,
             _: u32,
         ) {
-            if object == OBJID_WINDOW
-                && child == 0
-                && !hwnd.is_null()
-                && GetAncestor(hwnd, GA_ROOT) == hwnd
-            {
-                PostThreadMessageW(GetCurrentThreadId(), MOVED, hook as usize, hwnd as isize);
+            if object != OBJID_WINDOW || child != 0 {
+                return;
             }
+            let ui = ROUTES.with_borrow(|routes| {
+                routes
+                    .iter()
+                    .find(|(id, _)| *id == hook)
+                    .and_then(|(_, ui)| ui.upgrade())
+            });
+            let Some(ui) = ui else { return };
+            if hwnd != ui.target || ui.closed.get() {
+                return;
+            }
+            match event {
+                EVENT_SYSTEM_MOVESIZESTART => {
+                    ui.target_drag.set(true);
+                    // WinEvent callbacks alone need not release GetMessage.
+                    PostMessageW(ui.hwnd, WM_NULL, 0, 0);
+                }
+                EVENT_SYSTEM_MOVESIZEEND => ui.target_drag.set(false),
+                _ => {}
+            }
+            ui.sync_position(true);
         }
+        let target = ui.target;
         if target.is_null() {
             return None;
         }
@@ -41,39 +57,72 @@ impl MovementHook {
             if thread == 0 {
                 return None;
             }
-            let hook = SetWinEventHook(
-                EVENT_OBJECT_LOCATIONCHANGE,
-                EVENT_OBJECT_LOCATIONCHANGE,
-                null_mut(),
-                Some(location),
-                0,
-                thread,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            );
-            // Regular ticks still handle missed notifications and inaccessible windows.
-            (!hook.is_null()).then(|| Self(hook))
+            let subscribe = |first, last| {
+                SetWinEventHook(
+                    first,
+                    last,
+                    null_mut(),
+                    Some(location),
+                    0,
+                    thread,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            let hooks = [
+                subscribe(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+                subscribe(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+            ];
+            // Either subscription can still work without the other.
+            ROUTES.with_borrow_mut(|routes| {
+                for hook in hooks {
+                    if !hook.is_null() {
+                        routes.push((hook, Rc::downgrade(ui)));
+                    }
+                }
+            });
+            Some(Self(hooks))
         }
-    }
-
-    pub(super) fn matches(&self, msg: &MSG) -> bool {
-        self.0 as usize == msg.wParam
     }
 }
 
 impl Drop for MovementHook {
     fn drop(&mut self) {
-        unsafe {
-            UnhookWinEvent(self.0);
+        ROUTES.with_borrow_mut(|routes| routes.retain(|(id, _)| !self.0.contains(id)));
+        for hook in self.0 {
+            if !hook.is_null() {
+                unsafe {
+                    UnhookWinEvent(hook);
+                }
+            }
         }
     }
 }
 
 #[derive(Clone, Copy)]
 struct Placement {
+    outer: RECT,
     frame: RECT,
     work: RECT,
     monitor: HMONITOR,
     size: SIZE,
+}
+
+impl Placement {
+    // GetWindowRect tracks the actual move. DWM may still describe the
+    // previous composition frame, so translate our last settled measurement.
+    fn translated(&self, outer: RECT) -> Option<RECT> {
+        let dx = outer.left - self.outer.left;
+        let dy = outer.top - self.outer.top;
+        if dx != outer.right - self.outer.right || dy != outer.bottom - self.outer.bottom {
+            return None;
+        }
+        Some(RECT {
+            left: self.frame.left + dx,
+            top: self.frame.top + dy,
+            right: self.frame.right + dx,
+            bottom: self.frame.bottom + dy,
+        })
+    }
 }
 
 struct Coordinates {
@@ -284,6 +333,7 @@ pub(super) struct Follow {
     offset: POINT,
     last: RECT,
     placement: Option<Placement>,
+    moved_since_tick: bool,
     pub origin: POINT,
     pub width: i32,
     pub height: i32,
@@ -292,9 +342,6 @@ pub(super) struct Follow {
 }
 
 impl Follow {
-    pub fn target(&self) -> HWND {
-        self.target
-    }
     pub fn new(target: HWND, cfg: &Config) -> Self {
         let c = Coordinates::read(target);
         let r = if target.is_null() {
@@ -359,6 +406,7 @@ impl Follow {
             offset,
             last: RECT::default(),
             placement: None,
+            moved_since_tick: false,
             origin,
             width: c
                 .evaluate(cfg.get("窗口初始宽度", "300"))
@@ -371,11 +419,6 @@ impl Follow {
             width_dpi: 96,
             height_dpi: 96,
         }
-    }
-
-    pub fn place(&mut self, ui: &Ui) {
-        ui.manual_layout.set(false);
-        self.sync(ui);
     }
 
     fn preferred(&self, dpi: u32) -> SIZE {
@@ -411,7 +454,12 @@ impl Follow {
         Some(r)
     }
 
-    fn position(&mut self, ui: &Ui, frame: RECT) {
+    fn position(&mut self, ui: &Ui, outer: RECT) {
+        let frame = if self.target.is_null() {
+            outer
+        } else {
+            bounds(self.target)
+        };
         let hwnd = ui.hwnd;
         let mut now = RECT::default();
         if unsafe { GetWindowRect(hwnd, &mut now) } == 0 {
@@ -457,7 +505,9 @@ impl Follow {
         let dpi = dpi_for_monitor(monitor, hwnd);
         let mut client = self.preferred(dpi);
         let size = {
-            let view = ui.view.borrow();
+            let Ok(view) = ui.view.try_borrow() else {
+                return;
+            };
             let (w, h) = view.minimum();
             let style = &view.style;
             client.cx = client.cx.max(scale(w, style.dpi, dpi));
@@ -465,6 +515,7 @@ impl Follow {
             outer_size(client, style.flags(), dpi)
         };
         self.placement = Some(Placement {
+            outer,
             frame,
             work,
             monitor,
@@ -500,45 +551,32 @@ impl Follow {
         }
     }
 
-    // During a drag only the origin normally changes. Reuse the dimensions
-    // measured on the last full sync; DPI and work-area changes take the full path.
-    pub(super) fn moved(&mut self, ui: &Ui) {
-        let target = self.target;
-        unsafe {
-            if ui.manual_layout.get()
-                || ui.closed.get()
-                || GetWindowThreadProcessId(target, null_mut()) != self.thread
-                || IsWindowVisible(ui.hwnd) == 0
-                || IsWindowVisible(target) == 0
-                || IsIconic(target) != 0
-            {
-                return;
-            }
+    fn translate(&mut self, ui: &Ui, outer: RECT) -> bool {
+        let Some(p) = self.placement else {
+            return false;
+        };
+        let Some(frame) = p.translated(outer) else {
+            return false;
+        };
+        if frame.left == p.frame.left && frame.top == p.frame.top {
+            return true;
         }
-        let frame = bounds(target);
-        if let Some(placement) = self.placement {
-            let old = placement.frame;
-            if (frame.left, frame.top, frame.right, frame.bottom)
-                == (old.left, old.top, old.right, old.bottom)
-            {
-                return;
-            }
-            if self.parent_screen
-                && unsafe { MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST) }
-                    == placement.monitor
-            {
-                let now = self.last;
-                if let Some(r) = self.layout(placement.work, frame, placement.size, None) {
-                    self.placement = Some(Placement { frame, ..placement });
-                    Self::move_to(ui.hwnd, now, r);
-                    return;
-                }
-            }
+        if !self.parent_screen
+            || unsafe { MonitorFromRect(&outer, MONITOR_DEFAULTTONEAREST) } != p.monitor
+        {
+            return false;
         }
-        self.position(ui, frame);
+        let now = self.last;
+        let Some(r) = self.layout(p.work, frame, p.size, None) else {
+            return false;
+        };
+        self.placement = Some(Placement { outer, frame, ..p });
+        self.moved_since_tick = true;
+        Self::move_to(ui.hwnd, now, r);
+        true
     }
 
-    pub fn sync(&mut self, ui: &Ui) -> bool {
+    pub(super) fn sync(&mut self, ui: &Ui, event: bool) -> bool {
         let hwnd = ui.hwnd;
         let parent = self.target;
         unsafe {
@@ -555,6 +593,51 @@ impl Follow {
             {
                 return false;
             }
+            let mut outer = RECT::default();
+            if IsIconic(parent) != 0 {
+                ui.target_drag.set(false);
+                if IsWindowVisible(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return true;
+            }
+            if GetWindowRect(parent, &mut outer) == 0 {
+                return false;
+            }
+            // A regular tick disarms sampling even if the move-end event
+            // was lost (for example, when another window took capture).
+            if !event && ui.target_drag.get() {
+                let mut info = GUITHREADINFO {
+                    cbSize: size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                ui.target_drag.set(
+                    GetGUIThreadInfo(self.thread, &mut info) != 0 && info.hwndMoveSize == parent,
+                );
+            }
+            let visible = IsWindowVisible(hwnd) != 0;
+            let manual = ui.manual_layout.get();
+            if event && (!visible || manual) {
+                return true;
+            }
+            // A tick can arrive just ahead of the location event. It must
+            // use the same geometry, not move us back to an older DWM frame.
+            let moving = event
+                || std::mem::take(&mut self.moved_since_tick)
+                || ui.target_drag.get()
+                || self
+                    .placement
+                    .is_some_and(|p| p.outer.left != outer.left || p.outer.top != outer.top);
+            let translated = visible && !manual && moving && self.translate(ui, outer);
+            if event {
+                if !translated {
+                    self.position(ui, outer);
+                }
+                return true;
+            }
+            if translated && !ui.global {
+                return true;
+            }
             let mut cloaked = 0u32;
             DwmGetWindowAttribute(
                 parent,
@@ -562,14 +645,16 @@ impl Follow {
                 (&mut cloaked as *mut u32).cast(),
                 4,
             );
-            if IsIconic(parent) != 0 || cloaked != 0 {
+            if cloaked != 0 {
                 if IsWindowVisible(hwnd) != 0 {
                     ShowWindow(hwnd, SW_HIDE);
                 }
                 return true;
             }
-            self.position(ui, bounds(parent));
-            if IsWindowVisible(hwnd) == 0 {
+            if !translated {
+                self.position(ui, outer);
+            }
+            if !visible {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             // Only the global panel follows an unrelated application's Z order.
@@ -621,6 +706,24 @@ mod tests {
     }
 
     #[test]
+    fn drag_keeps_frame_insets_across_negative_coordinates_and_remeasures_resize() {
+        let placement = Placement {
+            outer: rect(100, 200, 910, 820),
+            frame: rect(107, 200, 903, 813),
+            work: rect(-1920, -1080, 0, 0),
+            monitor: null_mut(),
+            size: SIZE { cx: 300, cy: 360 },
+        };
+        let frame = placement.translated(rect(-1300, -900, -490, -280)).unwrap();
+        assert_eq!(
+            (frame.left, frame.top, frame.right, frame.bottom),
+            (-1293, -900, -497, -287)
+        );
+        assert!(placement.translated(rect(100, 200, 911, 820)).is_none());
+        assert!(placement.translated(rect(100, 200, 910, 821)).is_none());
+    }
+
+    #[test]
     fn docking_prefers_right_then_left_then_smallest_overlap() {
         let work = rect(-1880, -900, 0, 120);
         let frame = |x, right| rect(x, -300, right, 100);
@@ -643,6 +746,7 @@ mod tests {
             offset: POINT { x: 0, y: 20 },
             last: RECT::default(),
             placement: None,
+            moved_since_tick: false,
             origin: POINT::default(),
             width: 301,
             height: 361,

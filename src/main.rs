@@ -741,10 +741,25 @@ impl App {
             self.restore()?;
             let mut msg = zeroed();
             while !self.quit {
-                match GetMessageW(&mut msg, null_mut(), 0, 0) {
-                    0 => break,
-                    -1 => return Err(std::io::Error::last_os_error().into()),
-                    _ => {}
+                let mut dragging = false;
+                for panel in &self.panels {
+                    dragging |= panel.view.sample_drag();
+                }
+                if dragging {
+                    if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                        // No busy wait or permanent high-frequency timer.
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    if msg.message == WM_QUIT {
+                        break;
+                    }
+                } else {
+                    match GetMessageW(&mut msg, null_mut(), 0, 0) {
+                        0 => break,
+                        -1 => return Err(std::io::Error::last_os_error().into()),
+                        _ => {}
+                    }
                 }
                 if let Err(e) = self.message(&msg) {
                     self.desk.notify(&format!("{e:#}"));

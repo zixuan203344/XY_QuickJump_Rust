@@ -67,8 +67,7 @@ pub enum Action {
 
 pub struct Panel {
     ui: Rc<Ui>,
-    follow: Follow,
-    movement: Option<position::MovementHook>,
+    _movement: Option<position::MovementHook>,
     tip: Option<Tooltip>,
     _icons: crate::icon::WindowIcons,
 }
@@ -92,6 +91,8 @@ struct Ui {
     theme_changed: Cell<bool>,
     tip_changed: Cell<bool>,
     manual_layout: Cell<bool>,
+    target_drag: Cell<bool>,
+    follow: Cell<Option<Follow>>,
 }
 
 impl Panel {
@@ -203,16 +204,17 @@ impl Panel {
                 theme_changed: Cell::new(false),
                 tip_changed: Cell::new(false),
                 manual_layout: Cell::new(false),
+                target_drag: Cell::new(false),
+                follow: Cell::new(Some(follow)),
             });
             let tip = (!preview).then(|| Tooltip::new(hwnd));
             let mut panel = Self {
-                ui,
-                follow,
-                movement: if preview {
+                _movement: if preview {
                     None
                 } else {
-                    position::MovementHook::new(target)
+                    position::MovementHook::new(&ui)
                 },
+                ui,
                 tip,
                 _icons: crate::icon::WindowIcons::attach(hwnd),
             };
@@ -249,7 +251,8 @@ impl Panel {
     }
 
     fn place(&mut self) {
-        self.follow.place(&self.ui);
+        self.ui.manual_layout.set(false);
+        self.ui.sync_position(false);
         self.ui.resize();
     }
 
@@ -270,14 +273,18 @@ impl Panel {
         self.ui.data.borrow_mut().update(cfg, groups);
         self.ui.restyle(unsafe { GetDpiForWindow(self.ui.hwnd) });
         if reposition {
-            self.follow = Follow::new(self.follow.target(), cfg);
+            self.ui.follow.set(Some(Follow::new(self.ui.target, cfg)));
             self.place();
         }
         self.ui.refresh(false);
     }
 
+    pub fn sample_drag(&self) -> bool {
+        self.ui.target_drag.get() && self.ui.sync_position(true)
+    }
+
     pub fn tick(&mut self) -> Option<Action> {
-        if self.ui.closed.get() || !self.follow.sync(&self.ui) {
+        if self.ui.closed.get() || !self.ui.sync_position(false) {
             return Some(Action::Close);
         }
         if self.ui.theme_changed.replace(false) {
@@ -310,15 +317,6 @@ impl Panel {
 
     pub fn message(&mut self, msg: &MSG) -> bool {
         let ui = &self.ui;
-        if msg.hwnd.is_null() && msg.message == position::MOVED {
-            if msg.lParam as HWND == ui.target
-                && self.movement.as_ref().is_some_and(|hook| hook.matches(msg))
-            {
-                self.follow.moved(ui);
-                return true;
-            }
-            return false;
-        }
         if msg.hwnd != ui.hwnd && msg.hwnd != ui.edit {
             return false;
         }
@@ -402,6 +400,17 @@ impl Ui {
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
         }
+    }
+
+    fn sync_position(&self, event: bool) -> bool {
+        // SetWindowPos may deliver nested WinEvents. Leave no mutable borrow
+        // across Win32 calls; the next notification reads the latest rectangle.
+        let Some(mut follow) = self.follow.take() else {
+            return true;
+        };
+        let keep = !self.closed.get() && follow.sync(self, event);
+        self.follow.set(Some(follow));
+        keep
     }
 
     fn apply_style(&self) {
