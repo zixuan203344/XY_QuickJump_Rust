@@ -656,12 +656,6 @@ impl Form {
         });
         Ok(())
     }
-    unsafe fn sync_expansion(&self, cfg: &Config) {
-        EnableWindow(
-            self.input("按钮展开方式"),
-            (cfg.get("窗口位置", "两侧") == "上下") as i32,
-        );
-    }
     unsafe fn lines(&mut self, cfg: &Config, key: &'static str, rect: [i32; 4]) -> Result<()> {
         self.edit(
             key,
@@ -900,9 +894,6 @@ impl Form {
                     }
                     if let Some(i) = changed {
                         self.record_field(&mut draft, i, msg.wParam);
-                        if key == "窗口位置" {
-                            self.sync_expansion(&draft);
-                        }
                     }
                     if let Some(preview) = &self.preview {
                         if key == "界面风格" {

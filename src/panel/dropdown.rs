@@ -225,10 +225,6 @@ impl Ui {
         self.redraw();
     }
 
-    fn hover_mode(&self) -> bool {
-        self.data.borrow().cfg.get("按钮展开方式", "点击展开") == "划过展开"
-    }
-
     // WM_MOUSELEAVE can also be sent when the picker changes capture or a
     // tooltip appears. Sample the actual hit using the existing host timer.
     // Latch the last button so closing a menu under the cursor stays closed.
@@ -266,10 +262,7 @@ impl Ui {
     }
 
     pub(super) fn tick_list(&self) {
-        if !self.view.borrow().is_toolbar() {
-            return;
-        }
-        let hover = self.hover_mode();
+        let hover = self.hover_enabled.get();
         if !hover && !self.expanded() {
             return;
         }
@@ -334,7 +327,12 @@ impl Ui {
                     let data = self.data.borrow();
                     data.active == g && data.query.is_empty()
                 };
-                if self.expanded() && current {
+                // A side panel already shows its active group. Hovering it
+                // again must not clear the selection or reset its scroll.
+                if current && hover && !self.view.borrow().is_toolbar() {
+                    return;
+                }
+                if current && self.expanded() {
                     if !hover {
                         self.collapse();
                     }

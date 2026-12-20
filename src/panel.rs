@@ -87,6 +87,7 @@ struct Ui {
     data: RefCell<Model>,
     view: RefCell<View>,
     dropdown: OnceCell<dropdown::Dropdown>,
+    hover_enabled: Cell<bool>,
     hover_button: Cell<Hit>,
     pending_hover: Cell<Option<Instant>>,
     open_search: Cell<bool>,
@@ -99,6 +100,10 @@ struct Ui {
     target_drag: Cell<bool>,
     deferred_paint: Cell<bool>,
     follow: Cell<Option<Follow>>,
+}
+
+fn hover_mode(cfg: &Config) -> bool {
+    cfg.get("按钮展开方式", "点击展开") == "划过展开"
 }
 
 fn main_view(style: Style, toolbar: bool) -> View {
@@ -216,6 +221,7 @@ impl Panel {
                     !global && cfg.get("窗口位置", "两侧") == "上下",
                 )),
                 dropdown: OnceCell::new(),
+                hover_enabled: Cell::new(!global && !preview && hover_mode(cfg)),
                 hover_button: Cell::new(Hit::Empty),
                 pending_hover: Cell::new(None),
                 open_search: Cell::new(false),
@@ -293,6 +299,11 @@ impl Panel {
             .iter()
             .any(|key| data.cfg.get(key, "") != cfg.get(key, ""))
         };
+        let hover = !self.ui.global && self.ui.preview.is_none() && hover_mode(cfg);
+        if self.ui.hover_enabled.replace(hover) != hover || reposition {
+            self.ui.hover_button.set(Hit::Empty);
+            self.ui.pending_hover.set(None);
+        }
         self.ui.data.borrow_mut().update(cfg, groups);
         self.ui.restyle(unsafe { GetDpiForWindow(self.ui.hwnd) });
         if reposition {
