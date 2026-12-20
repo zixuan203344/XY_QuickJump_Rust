@@ -20,11 +20,31 @@ try {
     $previous = $null
     try {
         New-Item -ItemType Directory -Path $plugin -Force | Out-Null
-        foreach ($exe in 'xy-quickjump.exe', 'xy-quickjump-core.exe') {
-            Copy-Item -LiteralPath "target\release\$exe" -Destination $stage
+        $files = 'xy-quickjump.exe','xy-quickjump-core.exe','plugin/Everything64.dll','plugin/get_tabs.lua'
+        foreach ($file in $files) {
+            Copy-Item -LiteralPath (Join-Path 'target\release' $file) -Destination (Join-Path $stage $file)
         }
-        foreach ($file in 'Everything64.dll', 'get_tabs.lua') {
-            Copy-Item -LiteralPath "assets\$file" -Destination $plugin
+        # 更新器只接受版本匹配的 ZIP、同名 SHA-256 和四个规范相对路径。
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $version = (Get-Item -LiteralPath "$stage\xy-quickjump.exe").VersionInfo.ProductVersion
+        $release = Join-Path $PSScriptRoot "release\v$version"
+        New-Item -ItemType Directory -Force -Path $release | Out-Null
+        $name = "XY_QuickJump_Rust-v$version-windows-x64.zip"
+        $archive = Join-Path $release $name
+        $temp = "$stage.zip"
+        try {
+            $zip = [IO.Compression.ZipFile]::Open($temp, 'Create')
+            try {
+                foreach ($file in $files) {
+                    [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $stage $file), $file)
+                }
+            } finally { $zip.Dispose() }
+            $hash = (Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash.ToLowerInvariant()
+            Move-Item -LiteralPath $temp -Destination $archive -Force
+            [IO.File]::WriteAllText("$archive.sha256", "$hash  $name`n", [Text.Encoding]::ASCII)
+            Write-Host "GitHub 发布包：$archive 及 .sha256"
+        } finally {
+            if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
         }
         if (Test-Path -LiteralPath $dest) {
             $active = Get-Process -Name 'xy-quickjump','xy-quickjump-core' -ErrorAction SilentlyContinue |

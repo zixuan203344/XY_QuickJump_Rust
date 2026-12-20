@@ -3,6 +3,7 @@
 /dist/
 /backups/
 /.dist-*/
+/.dist-*.zip
 /release/
 /xy-quickjump.exe
 /xy-quickjump-core.exe

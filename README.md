@@ -6,7 +6,7 @@
 
 ## 快速开始
 
-1. 从最新正式版的 **Assets** 下载 `XY_QuickJump_Rust-v0.2.2-windows-x64.zip`，不要选 `Source code`。解压到有写权限的目录，保留 `plugin` 子目录。
+1. 从最新正式版的 **Assets** 下载文件名以 `-windows-x64.zip` 结尾的压缩包，不要选 `Source code`。解压到有写权限的目录，保留 `plugin` 子目录。
 2. 运行 `xy-quickjump.exe`，它会启动同目录的后台核心。在资源管理器里打开一个目录，然后在应用中打开文件对话框。
 3. 按 **Ctrl+F** 跳到最近活动的文件管理器目录。想选其他位置时，在跟随窗口中搜索，鼠标移到目标行后按 **回车** 或 **中键**。例如，选中 A 后滑到 B 再按回车，就会进入 B。
 
@@ -37,9 +37,13 @@
 
 ## 升级与更新提示
 
-在 **设置 → 关于** 点击「Rust 重构」或「原版项目」左侧的 GitHub 图标，默认浏览器会分别打开本仓库或原版仓库。「检查更新」仅在点击时访问 GitHub 的最新正式版地址，显示版本比较结果，不会自动下载、安装或上传个人配置。检查失败时可直接点「下载与日志」。
+在 **设置 → 关于** 点击两位作者左侧的 GitHub 图标，可以分别打开本仓库和原版仓库。程序不会在启动时自动联网检查更新。
 
-升级时先退出托盘程序；如果只运行后台，执行 `.\xy-quickjump-core.exe --stop`。备份 `个人配置.ini` 和 `ICO\历史跳转.ini`，再将新版两个 EXE 和 `plugin` 一起解压覆盖到原目录。不要同时运行两版，以免争用热键。
+- **检查更新**：只在关于页显示 GitHub 最新正式版的比较结果或检查失败提示。不下载文件、不退出程序。
+- **立即更新**：无需先检查。请先保存设置，再点击此按钮。发现更高的正式版时，程序会下载 Windows x64 便携包及校验文件，核对 SHA-256、包内路径和两个程序的版本，再退出本目录的界面和核心。更新完成后自动重启；已选择「只保留核心后台」时只重启核心。
+- **保留数据**：只替换两个 EXE、`plugin/Everything64.dll` 和 `plugin/get_tabs.lua`，不覆盖个人配置、历史或其他插件。旧版文件保存在程序旁的 `backups/upgrade-时间戳-进程号/`。下载或校验失败不退出；替换或启动失败时尝试回滚并重启旧版。
+
+**从 v0.2.2 或更早版本升级**：首次需[手动下载](https://github.com/zixuan203344/XY_QuickJump_Rust/releases/latest)。退出托盘程序；如果只运行后台，执行 `.\xy-quickjump-core.exe --stop`。备份 `个人配置.ini` 和 `ICO\历史跳转.ini`，再将新版两个 EXE 和 `plugin` 一起解压覆盖到原目录。
 
 ## 选择运行方式
 
@@ -63,6 +67,8 @@
 ```
 
 `package.ps1` 每次只把两个 EXE 和 `plugin/` 下的 `Everything64.dll`、`get_tabs.lua` 放入新的 `dist/`。打包前请退出程序。原 `dist/` 整体保留在项目的 `backups/dist-时间戳/`，含个人配置、历史和自行添加的文件。请在其他可写位置运行自己的副本，**只分享刚构建、尚未运行的 `dist/`**。仅部署后台时可单独复制 `xy-quickjump-core.exe`。
+
+脚本还会生成 `release/v版本号/XY_QuickJump_Rust-v版本号-windows-x64.zip` 和同名 `.zip.sha256`。发布正式版时，请用与两个 EXE 相同的 `v版本号` 标签，将这两个附件一起上传到 GitHub Release，供程序自动更新。
 
 依赖已缓存时可运行 `.\package.ps1 -Offline`。只构建核心：`cargo build --release --locked --bin xy-quickjump-core`。运行 `cargo test --locked` 执行单元测试。
 

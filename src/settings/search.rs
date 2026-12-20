@@ -433,7 +433,7 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
                 env!("CARGO_PKG_VERSION"),
                 " 重构作者 ",
                 env!("CARGO_PKG_AUTHORS"),
-                " 逍遥 项目 仓库 发布 下载 新版本 更新日志 自动弹出常驻窗口次数 自动弹出菜单计数 手动弹出计数"
+                " 逍遥 项目 仓库 发布 自动更新 立即更新 升级 下载 新版本 自动弹出常驻窗口次数 自动弹出菜单计数 手动弹出计数"
             ),
         )],
     }

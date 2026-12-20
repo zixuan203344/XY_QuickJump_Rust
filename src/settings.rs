@@ -243,7 +243,13 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     1
 }
 
-pub fn show(cfg: &Config, about: bool) -> Result<bool> {
+pub enum Exit {
+    Cancelled,
+    Saved,
+    Updating,
+}
+
+pub fn show(cfg: &Config, about: bool) -> Result<Exit> {
     unsafe {
         let _controls = widgets::Controls::load()?;
         let template = Template {
@@ -843,7 +849,7 @@ impl Form {
         Ok(())
     }
 
-    unsafe fn run(&mut self, original: &Config) -> Result<bool> {
+    unsafe fn run(&mut self, original: &Config) -> Result<Exit> {
         let mut draft = original.clone();
         let mut recording: Option<(HWND, HWND)> = None;
         let mut picking: Option<HWND> = None;
@@ -851,12 +857,27 @@ impl Form {
         while IsWindow(self.hwnd) != 0 {
             match GetMessageW(&mut msg, null_mut(), 0, 0) {
                 -1 => return Err(io::Error::last_os_error().into()),
-                0 => return Ok(false),
+                0 => return Ok(Exit::Cancelled),
                 _ => {}
             }
             if msg.hwnd == self.hwnd {
                 if msg.message == WM_TIMER && msg.wParam == about::TIMER {
-                    self.update.poll(self.hwnd);
+                    match self.update.poll(self.hwnd) {
+                        Ok(Some(package)) => {
+                            if !self.collect(&mut draft) || draft.text() != original.text() {
+                                self.update
+                                    .message(self.hwnd, "设置尚未保存，未安装。请先保存再更新。");
+                            } else if let Err(e) = package.launch() {
+                                self.update
+                                    .message(self.hwnd, "更新助手启动失败，当前版本未改变。");
+                                self.error(&format!("{e:#}"));
+                            } else {
+                                return Ok(Exit::Updating);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => self.error(&format!("更新失败，当前版本未改变。\r\n{e:#}")),
+                    }
                     continue;
                 }
                 if msg.message == PREVIEW_CHANGED {
@@ -993,11 +1014,11 @@ impl Form {
                 continue;
             };
             match id {
-                IDCANCEL => return Ok(false),
+                IDCANCEL => return Ok(Exit::Cancelled),
                 IDOK => {
                     if self.collect(&mut draft) {
                         match persistence::save(original, &draft) {
-                            Ok(()) => return Ok(true),
+                            Ok(()) => return Ok(Exit::Saved),
                             Err(e) => self.error(&format!("无法保存个人配置.ini：{e:#}")),
                         }
                     }
@@ -1017,9 +1038,18 @@ impl Form {
                 }
                 _ if (widgets::PICK..widgets::PICK + 4).contains(&id) => self.pick_color(id),
                 SDK_AUTO => self.detect_sdk(),
-                about::GITHUB | about::ORIGINAL | about::RELEASES | about::CHECK => {
+                about::GITHUB | about::ORIGINAL | about::INSTALL | about::CHECK => {
+                    if id == about::INSTALL && draft.text() != original.text() {
+                        self.update
+                            .message(self.hwnd, "设置尚未保存。请先保存后再更新。");
+                        continue;
+                    }
                     if let Err(e) = self.update.action(self.hwnd, id) {
-                        self.error(&format!("{e:#}"));
+                        if id == about::CHECK {
+                            self.update.message(self.hwnd, "无法检查更新，请稍后重试。");
+                        } else {
+                            self.error(&format!("{e:#}"));
+                        }
                     }
                 }
                 BROWSE | ADD | SDK_BROWSE => {
@@ -1062,7 +1092,7 @@ impl Form {
                 _ => {}
             }
         }
-        Ok(false)
+        Ok(Exit::Cancelled)
     }
 }
 

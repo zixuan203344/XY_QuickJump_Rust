@@ -199,7 +199,7 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
                 | about::GITHUB
                 | about::ORIGINAL
                 | about::CHECK
-                | about::RELEASES
+                | about::INSTALL
         )
         || (RECORD..RECORD + 6).contains(&id))
     {

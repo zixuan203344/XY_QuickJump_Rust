@@ -7,6 +7,7 @@ mod menu;
 mod palette;
 mod panel;
 mod settings;
+mod update;
 use xy_quickjump::{
     config, default_path, dialog, home, jump,
     path_task::PathTask,
@@ -394,9 +395,14 @@ impl App {
                 self.pending_action = None;
                 self.waiting_menu = None;
                 control(PAUSE, 1);
-                let saved = settings::show(&self.cfg, matches!(cmd, About));
+                let result = settings::show(&self.cfg, matches!(cmd, About));
+                if matches!(result, Ok(settings::Exit::Updating)) {
+                    control(WM_CLOSE, 0);
+                    self.quit = true;
+                    return Ok(());
+                }
                 control(PAUSE, self.paused as usize);
-                if saved? {
+                if matches!(result?, settings::Exit::Saved) {
                     self.reload()?;
                 }
             }
@@ -724,7 +730,7 @@ impl App {
             if only || env::args().nth(1).as_deref() == Some("--settings") {
                 self.handle(Command::Settings, None, true)?;
             }
-            if self.cfg.on("只保留核心后台", false) {
+            if self.quit || self.cfg.on("只保留核心后台", false) {
                 return Ok(());
             }
             self.desk.tray(!self.cfg.on("隐藏软件托盘图标", false));
@@ -758,6 +764,13 @@ fn start() -> Result<()> {
     App::new(desk, cfg).run()
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(update::MODE)) {
+        // Before handoff the parent reports failures through the settings UI.
+        if update::apply().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(code) = sources::everything::worker_exit_code() {
         std::process::exit(code);
     }
