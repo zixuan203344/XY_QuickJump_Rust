@@ -4,6 +4,15 @@
 
 [下载 Windows x64 便携版](https://github.com/zixuan203344/XY_QuickJump_Rust/releases/latest) · [版本记录](https://github.com/zixuan203344/XY_QuickJump_Rust/releases) · [反馈问题](https://github.com/zixuan203344/XY_QuickJump_Rust/issues) · [编译与打包](#构建与发布)
 
+## 特点介绍
+
+- **换目录，保留文件名**：在「另存为」里已经输入了文件名？跳到目标文件夹后，原文件名仍会保留。
+- **从多个文件管理器取路径**：除 Windows 资源管理器外，还支持 Directory Opus、Total Commander、Double Commander、XYplorer 和 Q-Dir。[查看接入说明](#可选集成与限制)
+- **鼠标悬停即可跳转**：跟随窗口停靠在文件对话框旁，指向某一行后按回车或中键即可进入该目录，不必先单击选中。
+- **常用目录分组与搜索**：可以给长路径起别名、按应用设置常用目录，或直接搜索已打开、常用和历史路径。接入 Everything 后还能搜索本机其他目录。
+- **按窗口控制自动跳转**：可自动进入文件管理器的活动目录、上次使用的目录或指定目录。也可以只关闭特定窗口的自动弹出，保留手动热键。[查看窗口规则](#窗口规则)
+- **界面与后台可分开运行**：需要可视化选路径时，可选现代或经典界面并实时预览配色；只需要热键和自动跳转时，单独运行核心即可，无需托盘或面板。[选择运行方式](#选择运行方式)
+
 ## 快速开始
 
 1. 从最新正式版的 **Assets** 下载文件名以 `-windows-x64.zip` 结尾的压缩包，不要选 `Source code`。解压到有写权限的目录，保留 `plugin` 子目录。
@@ -155,6 +164,6 @@ ahk_exe QQ.exe=D:\接收文件
 
 ## 作者与致谢
 
-- **Rust 重构：[zixuan203344](https://github.com/zixuan203344)**。用 Rust、Win32、Shell COM 和 UI Automation 重构桌面交互与跳转逻辑，将后台核心与图形界面拆成独立进程。[迁移范围与设计](PLAN.md)
+- **Rust 重构：[zixuan203344](https://github.com/zixuan203344)**。用 Rust、Win32、Shell COM 和 UI Automation 重构桌面交互与跳转逻辑，将后台核心与图形界面拆成独立进程。
 - **原版作者：逍遥**，原项目 [XiaoYao 快速跳转](https://github.com/lch319/XiaoYao_QuickJump)。`assets/get_tabs.lua`、`assets/Everything64.dll` 沿用原项目资源。Everything SDK 来自 [voidtools](https://www.voidtools.com/support/everything/sdk/)。
 - 关于页的 GitHub 标志取自 [GitHub Octicons](https://github.com/primer/octicons/blob/main/icons/mark-github-24.svg)，[MIT 许可](assets/github.LICENSE)。
