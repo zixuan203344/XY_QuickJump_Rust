@@ -152,6 +152,8 @@ pub(super) enum Hit {
     More,
     Clear,
     Edit,
+    ActivePath,
+    Overflow,
     Button(usize),
     Arrow(i32),
     Row(usize),
@@ -292,6 +294,14 @@ impl Canvas {
         }
     }
 
+    fn folder(&self, s: &Style, x: i32, row: Area, ink: u32, bg: u32) {
+        let px = |n| s.px(n);
+        let y = row.centered(px(12)).y;
+        self.fill(Area::new(x, y, px(7), px(4)), ink, px(1));
+        self.fill(Area::new(x, y + px(2), px(15), px(12) - px(2)), ink, px(2));
+        self.fill(Area::new(x + px(2), y + px(4), px(11), px(6)), bg, px(1));
+    }
+
     fn clip(&self, r: Area) {
         unsafe {
             SaveDC(self.dc);
@@ -361,6 +371,9 @@ struct Layout {
     more: Area,
     close: Area,
     tabs: Area,
+    visible: usize,
+    active_path: Area,
+    overflow: Area,
     tab_range: i32,
     arrows: [Area; 2],
     search: Area,
@@ -377,6 +390,7 @@ impl Layout {
     // Button rectangles stay relative to the strip, so painting and hit testing
     // use exactly the same coordinates after wrapping or scrolling.
     fn arrange_tabs(&mut self, buttons: &mut [Area], gap: i32, arrow: i32, wrap: bool) {
+        self.visible = buttons.len();
         let mut x = 0;
         let mut y = 0;
         let mut end = 0;
@@ -408,6 +422,57 @@ impl Layout {
         }
     }
 
+    fn arrange_toolbar(&mut self, buttons: &mut [Area], s: &Style) {
+        let pad = s.px(8);
+        let inner = (self.screen.w - 2 * pad).max(0);
+        let gap = s.px(4).min(inner / 4);
+        let field_min = s.px(88);
+        let more = s.px(32).min(inner - 2 * gap);
+        let budget = inner - 2 * field_min - gap;
+        let h = (self.screen.h - 2 * pad).max(0);
+        let mut used = 0;
+        let count = buttons.len();
+        for (i, item) in buttons.iter_mut().enumerate() {
+            // Each button includes its leading gap. More is no wider than
+            // the smallest button and needs no reservation after the last.
+            let next = used + gap + item.w;
+            let reserve = if i + 1 < count { gap + more } else { 0 };
+            if next + reserve > budget {
+                break;
+            }
+            item.x = used;
+            item.h = h;
+            used = next;
+            self.visible += 1;
+        }
+        let hidden = self.visible < count;
+        let fields = inner - gap - used - if hidden { gap + more } else { 0 };
+        let search = if fields < 2 * field_min {
+            fields / 2
+        } else {
+            (field_min + (fields - 2 * field_min) * 2 / 5).min(s.px(220))
+        };
+        self.search = Area::new(pad, pad, search, h);
+        self.active_path = Area::new(pad + search + gap, pad, fields - search, h);
+        let start = self.active_path.x + self.active_path.w + gap;
+        self.tabs = Area::new(start, pad, (used - gap).max(0), h);
+        if hidden {
+            self.overflow = Area::new(start + used, pad, more, h);
+        }
+    }
+
+    fn arrange_search(&mut self, s: &Style, line: i32) {
+        let r = self.search;
+        let clear = s.px(26).min(r.w);
+        self.clear = Area::new(r.x + r.w - clear, r.y, clear, r.h);
+        self.edit = Area::new(
+            r.x + s.px(7),
+            r.y + (r.h - line) / 2 - 1,
+            (r.w - s.px(34)).max(0),
+            line + 2,
+        );
+    }
+
     fn button(&self, item: Area, offset: i32) -> Area {
         Area {
             x: self.tabs.x + item.x - offset,
@@ -417,11 +482,22 @@ impl Layout {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Panel,
+    Toolbar,
+    Dropdown,
+}
+
 pub(super) struct View {
     pub style: Style,
+    mode: Mode,
+    pub expanded: bool,
+    has_active_path: bool,
+    search_status: bool,
     canvas: Canvas,
     ink: ink::Probe,
-    mark: crate::icon::Icon,
+    mark: Option<crate::icon::Icon>,
     body: Font,
     bold: Font,
     line: i32,
@@ -442,6 +518,18 @@ pub(super) struct View {
 
 impl View {
     pub fn new(style: Style) -> Self {
+        Self::with_mode(style, Mode::Panel)
+    }
+
+    pub fn toolbar(style: Style) -> Self {
+        Self::with_mode(style, Mode::Toolbar)
+    }
+
+    pub fn dropdown(style: Style) -> Self {
+        Self::with_mode(style, Mode::Dropdown)
+    }
+
+    fn with_mode(style: Style, mode: Mode) -> Self {
         let canvas = Canvas::new();
         let body = Font::new(&style, FW_NORMAL);
         let bold = Font::new(&style, FW_BOLD);
@@ -455,7 +543,12 @@ impl View {
             GetTextMetricsW(canvas.dc, &mut metrics);
         }
         Self {
-            mark: crate::icon::Icon::load(style.px(24)),
+            mode,
+            expanded: false,
+            has_active_path: false,
+            search_status: false,
+            mark: (mode == Mode::Panel && style.modern && style.caption)
+                .then(|| crate::icon::Icon::load(style.px(24))),
             style,
             canvas,
             ink: ink::Probe::new(),
@@ -487,8 +580,38 @@ impl View {
     pub fn edit(&self) -> Area {
         self.layout.edit
     }
+    pub fn is_toolbar(&self) -> bool {
+        self.mode == Mode::Toolbar
+    }
+
+    pub fn overflow_start(&self) -> usize {
+        self.layout.visible
+    }
+
+    pub fn anchor_x(&self, button: Option<usize>) -> i32 {
+        let l = &self.layout;
+        let Some(index) = button else {
+            return l.search.x;
+        };
+        let r = if index < l.visible {
+            l.button(self.tabs[index], self.tab_offset)
+        } else {
+            l.overflow
+        };
+        r.x + r.w / 2
+    }
+
     pub fn minimum(&self) -> (i32, i32) {
         let s = &self.style;
+        if self.is_toolbar() {
+            return (s.px(232), s.px(48).max(self.line + s.px(28)));
+        }
+        if self.mode == Mode::Dropdown {
+            return (
+                s.px(220),
+                self.row_height() + self.footer_height() + 2 * s.px(5),
+            );
+        }
         let lines = if s.modern {
             4 + s.caption as i32 + s.names as i32
         } else {
@@ -512,23 +635,75 @@ impl View {
         l.list.y + l.row + l.foot.h + bar
     }
 
+    fn row_height(&self) -> i32 {
+        let s = &self.style;
+        if s.modern {
+            let content = if s.names {
+                self.line + self.bold_line + s.px(1)
+            } else {
+                self.line
+            };
+            content.max(s.px(12)) + s.px((6 + (s.line - 20) / 2).clamp(3, 16))
+        } else {
+            s.px(s.line).max(self.line + 2)
+        }
+    }
+
+    fn footer_height(&self) -> i32 {
+        if self.mode == Mode::Panel || self.search_status {
+            self.line + self.style.px(9)
+        } else {
+            0
+        }
+    }
+
+    fn bar_width(&self) -> i32 {
+        self.style.px(if self.style.modern { 9 } else { 13 })
+    }
+
+    pub fn dropdown_size(&self) -> SIZE {
+        let s = &self.style;
+        let row = self.row_height();
+        let inset = 2 * s.px(5);
+        let max = s.px(360);
+        let mut fixed = inset + self.footer_height();
+        let vertical = self.count > (max - fixed) / row;
+        let needed = self.extent + inset + if vertical { self.bar_width() } else { 0 };
+        let cx = needed.max(self.line * 22).clamp(s.px(365), s.px(480));
+        if needed > cx {
+            fixed += self.bar_width();
+        }
+        let rows = self.count.min((max - fixed) / row).max(1);
+        SIZE {
+            cx,
+            cy: fixed + rows * row,
+        }
+    }
+
     pub fn measure(&mut self, data: &Model, reset: bool) {
         if reset {
             self.top = 0;
             self.left = 0;
         }
-        self.count = data.len() as i32;
         self.hover = Hit::Empty;
         let s = &self.style;
-        self.tabs.clear();
-        self.wrap_tabs = data.cfg.get("分组按钮布局", "单行模式") == "多行模式";
-        for b in &data.buttons {
-            let w = (self.canvas.width(&b.text) + s.px(14)).clamp(s.px(32), s.px(144));
-            self.tabs.push(Area::new(0, 0, w, self.line + s.px(9)));
+        let toolbar = self.is_toolbar();
+        self.count = if toolbar { 0 } else { data.len() as i32 };
+        self.has_active_path = toolbar && data.active_path().is_some();
+        self.search_status = self.mode == Mode::Dropdown && !data.query.is_empty();
+        if self.mode != Mode::Dropdown {
+            self.tabs.clear();
+            self.wrap_tabs = !toolbar && data.cfg.get("分组按钮布局", "单行模式") == "多行模式";
+            let padding = s.px(if toolbar { 12 } else { 14 });
+            let max = s.px(if toolbar { 112 } else { 144 });
+            for b in &data.buttons {
+                let w = (self.canvas.width(&b.text) + padding).clamp(s.px(32), max);
+                self.tabs.push(Area::new(0, 0, w, self.line + s.px(9)));
+            }
         }
         self.column = 0;
         self.extent = 0;
-        if !s.modern {
+        if !toolbar && !s.modern {
             for i in 0..data.len() {
                 if let Some(entry) = data.get(i) {
                     if s.names {
@@ -541,7 +716,7 @@ impl View {
             self.extent += self.column;
         }
         self.resize(self.layout.screen.w, self.layout.screen.h);
-        if reset {
+        if reset && self.mode == Mode::Panel {
             if let Some(tab) = data
                 .buttons
                 .iter()
@@ -552,10 +727,10 @@ impl View {
         }
     }
 
-    pub fn resize(&mut self, w: i32, h: i32) {
-        self.ink.invalidate(0);
+    fn arrange_panel(&mut self, l: &mut Layout) {
         let s = &self.style;
         let px = |n| s.px(n);
+        let w = l.screen.w;
         let pad = px(if s.modern { 10 } else { 3 });
         let head = if s.modern && s.caption {
             self.line + px(20)
@@ -563,11 +738,7 @@ impl View {
             0
         };
         let top = if head == 0 { pad } else { head };
-        let mut l = Layout {
-            screen: Area::new(0, 0, w, h),
-            header: Area::new(0, 0, w, head),
-            ..Default::default()
-        };
+        l.header = Area::new(0, 0, w, head);
         if head > 0 {
             l.close = Area::new(w - pad - px(26), (head - px(26)) / 2, px(26), px(26));
             l.more = Area {
@@ -594,28 +765,33 @@ impl View {
             w - 2 * pad,
             self.line + px(if s.modern { 14 } else { 8 }),
         );
-        l.clear = Area::new(w - pad - px(26), l.search.y, px(26), l.search.h);
-        l.edit = Area::new(
-            pad + px(7),
-            l.search.y + (l.search.h - self.line) / 2 - 1,
-            (l.search.w - px(34)).max(1),
-            self.line + 2,
-        );
+        l.arrange_search(s, self.line);
         let y = l.search.y + l.search.h + px(if s.modern { 7 } else { 3 });
-        let foot = self.line + px(9);
-        l.foot = Area::new(0, h - foot, w, foot);
-        l.list = Area::new(pad, y, (w - pad * 2).max(1), (h - foot - y).max(1));
-        l.row = if s.modern {
-            let content = if s.names {
-                self.line + self.bold_line + px(1)
-            } else {
-                self.line
-            };
-            content.max(px(12)) + px((6 + (s.line - 20) / 2).clamp(3, 16))
-        } else {
-            px(s.line).max(self.line + 2)
+        l.list = Area::new(pad, y, (w - pad * 2).max(1), (l.foot.y - y).max(1));
+    }
+
+    pub fn resize(&mut self, w: i32, h: i32) {
+        self.ink.invalidate(0);
+        let mut l = Layout {
+            screen: Area::new(0, 0, w, h),
+            ..Default::default()
         };
-        let bar = px(if s.modern { 9 } else { 13 });
+        if self.is_toolbar() {
+            l.arrange_toolbar(&mut self.tabs, &self.style);
+            l.arrange_search(&self.style, self.line);
+            self.layout = l;
+            return;
+        }
+        let foot = self.footer_height();
+        l.foot = Area::new(0, h - foot, w, foot);
+        if self.mode == Mode::Dropdown {
+            let pad = self.style.px(5);
+            l.list = Area::new(pad, pad, (w - 2 * pad).max(1), (h - foot - 2 * pad).max(1));
+        } else {
+            self.arrange_panel(&mut l);
+        }
+        l.row = self.row_height();
+        let bar = self.bar_width();
         let overflow = self.count > l.list.h / l.row;
         if self.extent > l.list.w - if overflow { bar } else { 0 } {
             l.list.h = (l.list.h - bar).max(1);
@@ -643,6 +819,7 @@ impl View {
     }
 
     pub fn scroll(&mut self, dx: i32, dy: i32) {
+        let t = self.bar_width();
         let l = &mut self.layout;
         let x_max = (self.extent - l.list.w).max(0);
         let y_max = (self.count - l.page).max(0);
@@ -652,7 +829,6 @@ impl View {
             self.ink.invalidate(4 + self.tabs.len());
             self.top = top;
         }
-        let t = self.style.px(if self.style.modern { 9 } else { 13 });
         let min = self.style.px(18);
         l.bars[0] = (y_max > 0).then(|| {
             Bar::new(
@@ -731,13 +907,19 @@ impl View {
         if l.search.contains(p) {
             return Hit::Edit;
         }
+        if self.has_active_path && l.active_path.contains(p) {
+            return Hit::ActivePath;
+        }
+        if l.overflow.contains(p) {
+            return Hit::Overflow;
+        }
         for (i, a) in l.arrows.iter().enumerate() {
             if a.contains(p) {
                 return Hit::Arrow(if i == 0 { -1 } else { 1 });
             }
         }
         if l.tabs.contains(p) {
-            for (i, &item) in self.tabs.iter().enumerate() {
+            for (i, &item) in self.tabs[..l.visible].iter().enumerate() {
                 if l.button(item, self.tab_offset).contains(p) {
                     return Hit::Button(i);
                 }
@@ -758,6 +940,9 @@ impl View {
     }
 
     pub fn frame_hit(&self, p: POINT) -> Option<u32> {
+        if self.mode != Mode::Panel {
+            return None;
+        }
         let l = &self.layout;
         if self.style.modern {
             let edge = self.style.px(5);
@@ -798,14 +983,37 @@ impl View {
         }
         c.fill(l.screen, s.border, radius);
         c.fill(l.screen.inset(1, 1), s.bg, radius);
-        if l.header.h > 0 {
+        if self.mode != Mode::Dropdown {
+            self.paint_controls(data, edit_focus, global, preview, radius);
+        }
+        if !self.is_toolbar() {
+            self.paint_list(data, global, preview, radius);
+        }
+        unsafe {
+            BitBlt(dc, 0, 0, w, h, self.canvas.dc, 0, 0, SRCCOPY);
+        }
+    }
+
+    fn paint_controls(
+        &mut self,
+        data: &Model,
+        edit_focus: bool,
+        global: bool,
+        preview: bool,
+        radius: i32,
+    ) {
+        let s = &self.style;
+        let l = &self.layout;
+        let px = |n| s.px(n);
+        let c = &mut self.canvas;
+        if let Some(mark) = &self.mark {
             let size = px(24);
             unsafe {
                 DrawIconEx(
                     c.dc,
                     px(10),
                     (l.header.h - size) / 2,
-                    self.mark.0,
+                    mark.0,
                     size,
                     size,
                     0,
@@ -840,45 +1048,15 @@ impl View {
         .into_iter()
         .enumerate()
         {
+            if rect.w == 0 {
+                continue;
+            }
             if hit == self.hover {
                 c.fill(rect, s.hover, radius);
             }
             let ink = self.ink.measure(slot, rect, self.body.0, text, DT_CENTER);
             c.label(ink.center(rect, true), text, s.fg, DT_CENTER);
         }
-        c.clip(l.tabs);
-        for (i, button) in data.buttons.iter().enumerate() {
-            let r = l.button(self.tabs[i], self.tab_offset);
-            if r.x >= l.tabs.x + l.tabs.w || r.x + r.w <= l.tabs.x {
-                continue;
-            }
-            let active = button.command == Command::Group(data.active);
-            let bg = if active {
-                s.accent
-            } else if self.hover == Hit::Button(i) {
-                s.hover
-            } else {
-                s.surface
-            };
-            if !s.modern {
-                c.fill(r, s.border, 0);
-            }
-            c.fill(r.inset(1, 1), bg, radius);
-            let ink = if active { contrast(s.accent) } else { s.fg };
-            // With a null pen GDI's RoundRect leaves its final column and
-            // row untouched. Center on the painted button, not the hit box.
-            let mut area = r.inset(px(3), 1);
-            if s.modern {
-                area.w -= 1;
-                area.h -= 1;
-            }
-            let flags = DT_CENTER | DT_END_ELLIPSIS;
-            let glyphs = self
-                .ink
-                .measure(4 + i, area, self.body.0, &button.text, flags);
-            c.label(glyphs.center(area, true), &button.text, ink, flags);
-        }
-        c.restore();
         c.fill(
             l.search,
             if edit_focus { s.accent } else { s.border },
@@ -897,6 +1075,97 @@ impl View {
                 DT_CENTER,
             );
         }
+        let highlight = self.mode == Mode::Panel || (self.expanded && data.query.is_empty());
+        if self.mode == Mode::Toolbar {
+            self.paint_button(
+                0,
+                l.active_path,
+                Hit::ActivePath,
+                data.active_path().unwrap_or("无激活目录"),
+                false,
+                radius,
+            );
+            if self.layout.overflow.w > 0 {
+                let active = highlight
+                    && data.buttons[self.layout.visible..]
+                        .iter()
+                        .any(|b| b.command == Command::Group(data.active));
+                self.paint_button(1, self.layout.overflow, Hit::Overflow, "⋯", active, radius);
+            }
+        }
+        self.canvas.clip(self.layout.tabs);
+        for (i, button) in data.buttons.iter().take(self.layout.visible).enumerate() {
+            let l = &self.layout;
+            let r = l.button(self.tabs[i], self.tab_offset);
+            if r.x >= l.tabs.x + l.tabs.w || r.x + r.w <= l.tabs.x {
+                continue;
+            }
+            let active = highlight && button.command == Command::Group(data.active);
+            self.paint_button(4 + i, r, Hit::Button(i), &button.text, active, radius);
+        }
+        self.canvas.restore();
+    }
+
+    fn paint_button(
+        &mut self,
+        slot: usize,
+        r: Area,
+        hit: Hit,
+        text: &str,
+        active: bool,
+        radius: i32,
+    ) {
+        let s = &self.style;
+        let c = &mut self.canvas;
+        let disabled = hit == Hit::ActivePath && !self.has_active_path;
+        let bg = if active {
+            s.accent
+        } else if self.hover == hit && !disabled {
+            s.hover
+        } else {
+            s.surface
+        };
+        let path = hit == Hit::ActivePath && !disabled;
+        if path && s.modern {
+            c.fill(r, s.accent, radius);
+        } else if !s.modern {
+            c.fill(r, s.border, 0);
+        }
+        c.fill(r.inset(1, 1), bg, radius);
+        let ink = if active {
+            contrast(s.accent)
+        } else if disabled {
+            s.subtle
+        } else if path && s.modern {
+            s.accent
+        } else {
+            s.fg
+        };
+        // With a null pen GDI's RoundRect leaves its final column and
+        // row untouched. Center on the painted button, not the hit box.
+        let mut area = r.inset(s.px(3), 1);
+        if s.modern {
+            area.w -= 1;
+            area.h -= 1;
+        }
+        let mut flags = DT_CENTER | DT_END_ELLIPSIS;
+        if hit == Hit::ActivePath {
+            flags |= DT_PATH_ELLIPSIS;
+            if path && area.w >= s.px(110) {
+                c.folder(s, area.x + s.px(6), area, ink, bg);
+                area.x += s.px(25);
+                area.w -= s.px(25);
+            }
+        }
+        let glyphs = self.ink.measure(slot, area, self.body.0, text, flags);
+        c.label(glyphs.center(area, true), text, ink, flags);
+    }
+
+    fn paint_list(&mut self, data: &Model, global: bool, preview: bool, radius: i32) {
+        let s = &self.style;
+        let l = &self.layout;
+        let px = |n| s.px(n);
+        let c = &mut self.canvas;
         c.fill(l.list, s.surface, radius);
         c.clip(l.list);
         if self.count == 0 {
@@ -932,14 +1201,12 @@ impl View {
                 contrast(s.accent)
             };
             if s.modern {
-                let x = r.x + px(10);
-                let y = r.centered(px(12)).y;
-                c.fill(Area::new(x, y, px(7), px(4)), ink, px(1));
-                c.fill(Area::new(x, y + px(2), px(15), px(12) - px(2)), ink, px(2));
-                c.fill(
-                    Area::new(x + px(2), y + px(4), px(11), px(6)),
+                c.folder(
+                    s,
+                    r.x + px(10),
+                    r,
+                    ink,
                     if selected { s.selection } else { s.surface },
-                    px(1),
                 );
                 let a = Area {
                     x: r.x + px(33),
@@ -1042,7 +1309,7 @@ impl View {
                 }
             }
         }
-        {
+        if l.foot.h > 0 {
             c.fill(Area { h: 1, ..l.foot }, s.border, 0);
             let hint = if preview {
                 "仅供预览，保存后生效"
@@ -1061,9 +1328,6 @@ impl View {
                 "回车 / 中键跳转   右键更多   Esc 关闭"
             };
             c.label(l.foot.inset(px(10), 0), hint, s.subtle, DT_END_ELLIPSIS);
-        }
-        unsafe {
-            BitBlt(dc, 0, 0, w, h, c.dc, 0, 0, SRCCOPY);
         }
     }
 }
@@ -1087,6 +1351,110 @@ mod tests {
         };
         layout.arrange_tabs(buttons, 3, 21, wrap);
         layout
+    }
+
+    #[test]
+    fn toolbar_shrinks_both_fields_before_overflow_and_restores_hidden_buttons() {
+        let cfg = Config::from_text("[基础配置]\n分组按钮布局=多行模式");
+        let data = Model::new(&cfg, vec![]);
+        let mut v = View::toolbar(Style::read(&cfg, 96));
+        v.measure(&data, true);
+        v.tabs = vec![Area::new(0, 0, 40, 0); 3];
+        let h = v.minimum().1;
+        let y = h / 2;
+        let exact = 2 * 8 + 2 * 88 + 4 + 3 * (4 + 40);
+        v.resize(exact + 100, h);
+        let wide = (v.layout.search.w, v.layout.active_path.w);
+        v.resize(exact, h);
+        assert!(v.layout.search.w < wide.0 && v.layout.active_path.w < wide.1);
+        assert_eq!(v.overflow_start(), 3);
+        assert!(
+            v.hit(POINT {
+                x: v.anchor_x(Some(2)),
+                y
+            }) == Hit::Button(2)
+        );
+        assert!(
+            v.hit(POINT {
+                x: v.anchor_x(None),
+                y
+            }) == Hit::Edit
+        );
+        assert!(
+            v.hit(POINT {
+                x: v.layout.active_path.x,
+                y
+            }) == Hit::Empty
+        );
+        assert!(v.frame_hit(POINT { x: 0, y }).is_none());
+        v.resize(exact - 1, h);
+        assert_eq!(v.overflow_start(), 2);
+        assert!(
+            v.hit(POINT {
+                x: v.anchor_x(Some(1)),
+                y
+            }) == Hit::Button(1)
+        );
+        assert!(
+            v.hit(POINT {
+                x: v.anchor_x(Some(2)),
+                y
+            }) == Hit::Overflow
+        );
+        v.resize(v.minimum().0, h);
+        assert_eq!(v.overflow_start(), 0);
+        assert_eq!(v.anchor_x(Some(0)), v.anchor_x(Some(2)));
+        assert!(
+            v.hit(POINT {
+                x: v.anchor_x(Some(0)),
+                y
+            }) == Hit::Overflow
+        );
+        v.resize(exact, h);
+        assert!(
+            v.hit(POINT {
+                x: v.anchor_x(Some(2)),
+                y
+            }) == Hit::Button(2)
+        );
+    }
+
+    #[test]
+    fn dropdown_fits_whole_rows_and_scrolls_without_toolbar_hits() {
+        for mode in ["现代", "经典"] {
+            let cfg = Config::from_text(&format!("[基础配置]\n界面风格={mode}"));
+            let mut v = View::dropdown(Style::read(&cfg, 96));
+            let mut m = Model::new(&cfg, vec![]);
+            v.measure(&m, true);
+            let empty = v.dropdown_size();
+            v.resize(empty.cx, empty.cy);
+            let p = POINT {
+                x: empty.cx / 2,
+                y: empty.cy / 2,
+            };
+            assert!(v.hit(p) == Hit::Empty);
+            assert!(v.frame_hit(POINT { x: 0, y: 0 }).is_none());
+            let entries = (0..100)
+                .map(|i| Entry {
+                    path: format!(r"C:\{i}"),
+                    alias: String::new(),
+                })
+                .collect();
+            m.update(&cfg, vec![("当前打开".into(), entries)]);
+            v.measure(&m, true);
+            let size = v.dropdown_size();
+            assert!(size.cy > empty.cy && size.cy <= 360);
+            v.resize(size.cx, size.cy);
+            assert_eq!(v.layout.list.h, v.page() * v.layout.row);
+            assert!(v.hit(p) == Hit::Row(0));
+            v.reveal(99);
+            assert!(
+                v.hit(POINT {
+                    x: p.x,
+                    y: size.cy - 6
+                }) == Hit::Row(99)
+            );
+        }
     }
 
     #[test]

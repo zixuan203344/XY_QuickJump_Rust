@@ -174,9 +174,13 @@ impl Form {
         } else {
             self.input(hit.key)
         };
-        // An inactive opacity field can only be enabled by switching the style.
-        let target = if IsWindowEnabled(target) == 0 && hit.page == Page::Appearance {
-            self.input("界面风格")
+        // Focus the choice that enables an inactive setting.
+        let target = if IsWindowEnabled(target) == 0 {
+            match hit.page {
+                Page::Appearance => self.input("界面风格"),
+                Page::Panel => self.input("窗口位置"),
+                _ => target,
+            }
         } else {
             target
         };
@@ -335,6 +339,16 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
             ),
         ],
         Page::Panel => &[
+            (
+                "窗口位置",
+                "窗口位置",
+                "两侧 上下 横向 单行 工具栏 下方 上方",
+            ),
+            (
+                "按钮展开方式",
+                "按钮展开方式",
+                "上下 工具栏 点击展开 划过展开 鼠标悬停 下拉列表",
+            ),
             (
                 "窗口初始坐标x",
                 "初始坐标 X",

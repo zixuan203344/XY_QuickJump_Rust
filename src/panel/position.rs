@@ -104,6 +104,7 @@ struct Placement {
     frame: RECT,
     work: RECT,
     monitor: HMONITOR,
+    dpi: u32,
     size: SIZE,
 }
 
@@ -304,6 +305,38 @@ pub(super) fn fit(work: RECT, at: POINT, size: SIZE) -> Option<RECT> {
     })
 }
 
+pub(super) fn toolbar_rect(work: RECT, frame: RECT, height: i32, gap: i32) -> Option<RECT> {
+    let below = work.bottom - frame.bottom;
+    let above = frame.top - work.top;
+    let y = if below < height + gap && above > below {
+        frame.top - gap - height
+    } else {
+        frame.bottom + gap
+    };
+    fit(
+        work,
+        POINT { x: frame.left, y },
+        SIZE {
+            cx: frame.right - frame.left,
+            cy: height,
+        },
+    )
+}
+
+pub(super) fn dropdown_rect(mut work: RECT, bar: RECT, left: i32, size: SIZE) -> Option<RECT> {
+    // Restrict only the list to one side of the bar, even if that covers the dialog.
+    let below = work.bottom - bar.bottom;
+    let above = bar.top - work.top;
+    let y = if below < size.cy && above > below {
+        work.bottom = bar.top;
+        bar.top - size.cy
+    } else {
+        work.top = bar.bottom;
+        bar.bottom
+    };
+    fit(work, POINT { x: left, y }, size)
+}
+
 // Prefer the right edge. If neither side fits, overlap as little as possible.
 fn dock_x(work: RECT, parent: RECT, width: i32) -> i32 {
     let right = work.right - parent.right;
@@ -449,9 +482,7 @@ impl Follow {
                 self.offset.y = now.top - frame.top;
             }
         }
-        let r = fit(work, self.anchor(edge, frame.top), size)?;
-        self.last = r;
-        Some(r)
+        fit(work, self.anchor(edge, frame.top), size)
     }
 
     fn position(&mut self, ui: &Ui, outer: RECT) {
@@ -467,7 +498,11 @@ impl Follow {
         }
         // Only a native move/size operation changes the saved preferences.
         // Windows can itself reposition us on DPI, taskbar or display changes.
-        let manual = ui.manual_layout.replace(false);
+        let Ok(view) = ui.view.try_borrow() else {
+            return;
+        };
+        let toolbar = view.is_toolbar();
+        let manual = ui.manual_layout.replace(false) && !toolbar;
         if manual {
             let mut client = RECT::default();
             let dpi = unsafe { GetDpiForWindow(hwnd) };
@@ -483,7 +518,7 @@ impl Follow {
             }
         }
         let monitor = unsafe {
-            if self.parent_screen {
+            if toolbar || self.parent_screen {
                 MonitorFromWindow(self.target, MONITOR_DEFAULTTONEAREST)
             } else if self.target.is_null() && self.last.right > self.last.left {
                 // After a drag the largest part, not necessarily the top-left
@@ -503,28 +538,43 @@ impl Follow {
         };
         let work = work_area(monitor);
         let dpi = dpi_for_monitor(monitor, hwnd);
-        let mut client = self.preferred(dpi);
-        let size = {
-            let Ok(view) = ui.view.try_borrow() else {
-                return;
-            };
-            let (w, h) = view.minimum();
-            let style = &view.style;
-            client.cx = client.cx.max(scale(w, style.dpi, dpi));
-            client.cy = client.cy.max(scale(h, style.dpi, dpi));
-            outer_size(client, style.flags(), dpi)
+        let (w, h) = view.minimum();
+        let height = scale(h, view.style.dpi, dpi);
+        let size = if toolbar {
+            SIZE {
+                cx: frame.right - frame.left,
+                cy: height,
+            }
+        } else {
+            let mut client = self.preferred(dpi);
+            client.cx = client.cx.max(scale(w, view.style.dpi, dpi));
+            client.cy = client.cy.max(height);
+            outer_size(client, view.style.flags(), dpi)
         };
-        self.placement = Some(Placement {
+        drop(view);
+        let placement = Placement {
             outer,
             frame,
             work,
             monitor,
+            dpi,
             size,
-        });
-        let Some(r) = self.layout(work, frame, size, manual.then_some(now)) else {
+        };
+        let Some(r) = self.place(placement, toolbar, manual.then_some(now)) else {
             return;
         };
         Self::move_to(ui, now, r, false);
+    }
+
+    fn place(&mut self, p: Placement, toolbar: bool, drag: Option<RECT>) -> Option<RECT> {
+        let r = if toolbar {
+            toolbar_rect(p.work, p.frame, p.size.cy, scale(4, 96, p.dpi))?
+        } else {
+            self.layout(p.work, p.frame, p.size, drag)?
+        };
+        self.last = r;
+        self.placement = Some(p);
+        Some(r)
     }
 
     fn move_to(ui: &Ui, now: RECT, r: RECT, translate: bool) {
@@ -574,17 +624,20 @@ impl Follow {
             && outer.top >= p.work.top
             && outer.right <= p.work.right
             && outer.bottom <= p.work.bottom;
-        if !self.parent_screen
+        let toolbar = match ui.view.try_borrow() {
+            Ok(view) => view.is_toolbar(),
+            Err(_) => return false,
+        };
+        if (!toolbar && !self.parent_screen)
             || (!inside
                 && unsafe { MonitorFromRect(&outer, MONITOR_DEFAULTTONEAREST) } != p.monitor)
         {
             return false;
         }
         let now = self.last;
-        let Some(r) = self.layout(p.work, frame, p.size, None) else {
+        let Some(r) = self.place(Placement { outer, frame, ..p }, toolbar, None) else {
             return false;
         };
-        self.placement = Some(Placement { outer, frame, ..p });
         self.moved_since_tick = true;
         Self::move_to(ui, now, r, true);
         true
@@ -726,6 +779,7 @@ mod tests {
             frame: rect(107, 200, 903, 813),
             work: rect(-1920, -1080, 0, 0),
             monitor: null_mut(),
+            dpi: 96,
             size: SIZE { cx: 300, cy: 360 },
         };
         let frame = placement.translated(rect(-1300, -900, -490, -280)).unwrap();
@@ -735,6 +789,49 @@ mod tests {
         );
         assert!(placement.translated(rect(100, 200, 911, 820)).is_none());
         assert!(placement.translated(rect(100, 200, 910, 821)).is_none());
+    }
+
+    #[test]
+    fn toolbar_fits_secondary_work_area_and_flips_only_when_needed() {
+        let work = rect(-1600, -960, 0, -40);
+        let place = |frame| {
+            let r = toolbar_rect(work, frame, 48, 6).unwrap();
+            (r.left, r.top, r.right, r.bottom)
+        };
+        assert_eq!(place(rect(-900, -700, -50, -94)), (-900, -88, -50, -40));
+        assert_eq!(place(rect(-900, -700, -50, -93)), (-900, -754, -50, -706));
+        assert_eq!(place(rect(-800, -950, 100, -60)), (-900, -88, 0, -40));
+        assert_eq!(place(rect(-1700, -940, 100, -50)), (-1600, -960, 0, -912));
+    }
+
+    #[test]
+    fn dropdown_can_open_over_dialog_in_either_direction() {
+        let work = rect(1920, 40, 3200, 1040);
+        let size = SIZE { cx: 300, cy: 360 };
+        let below = toolbar_rect(work, rect(2000, 100, 3100, 800), 40, 4).unwrap();
+        let up = dropdown_rect(work, below, 3090, size).unwrap();
+        assert_eq!(
+            (up.left, up.top, up.right, up.bottom),
+            (2900, 444, 3200, 804)
+        );
+
+        let above = toolbar_rect(work, rect(2000, 640, 3100, 1020), 40, 4).unwrap();
+        let down = dropdown_rect(work, above, 2010, size).unwrap();
+        assert_eq!((down.left, down.top, down.bottom), (2010, 636, 996));
+    }
+
+    #[test]
+    fn oversized_dropdown_uses_larger_side_without_covering_toolbar() {
+        let work = rect(-500, -600, 0, -40);
+        let size = SIZE { cx: 600, cy: 400 };
+        let down = dropdown_rect(work, rect(-400, -400, -20, -360), -450, size).unwrap();
+        assert_eq!(
+            (down.left, down.top, down.right, down.bottom),
+            (-500, -360, 0, -40)
+        );
+        let up = dropdown_rect(work, rect(-400, -280, -20, -240), -450, size).unwrap();
+        assert_eq!((up.top, up.bottom), (-600, -280));
+        assert!(dropdown_rect(work, work, -450, size).is_none());
     }
 
     #[test]
@@ -768,9 +865,15 @@ mod tests {
             height_dpi: 96,
         };
         let place = |panel: &mut Follow, work, frame, dpi, drag| {
-            let r = panel
-                .layout(work, frame, panel.preferred(dpi), drag)
-                .unwrap();
+            let placement = Placement {
+                outer: frame,
+                frame,
+                work,
+                monitor: null_mut(),
+                dpi,
+                size: panel.preferred(dpi),
+            };
+            let r = panel.place(placement, false, drag).unwrap();
             (r.left, r.top, r.right, r.bottom)
         };
         let frame = rect(100, 100, 900, 600);

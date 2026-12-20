@@ -1,3 +1,4 @@
+mod dropdown;
 mod model;
 mod position;
 mod preview;
@@ -13,7 +14,7 @@ use model::{Command, Model};
 pub use position::coordinate;
 use position::Follow;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::VecDeque,
     io,
     mem::size_of,
@@ -85,6 +86,10 @@ struct Ui {
     preview: Option<preview::Dock>,
     data: RefCell<Model>,
     view: RefCell<View>,
+    dropdown: OnceCell<dropdown::Dropdown>,
+    hover_button: Cell<Hit>,
+    pending_hover: Cell<Option<Instant>>,
+    open_search: Cell<bool>,
     events: RefCell<VecDeque<Action>>,
     closed: Cell<bool>,
     destroyed: Cell<bool>,
@@ -94,6 +99,14 @@ struct Ui {
     target_drag: Cell<bool>,
     deferred_paint: Cell<bool>,
     follow: Cell<Option<Follow>>,
+}
+
+fn main_view(style: Style, toolbar: bool) -> View {
+    if toolbar {
+        View::toolbar(style)
+    } else {
+        View::new(style)
+    }
 }
 
 impl Panel {
@@ -198,7 +211,14 @@ impl Panel {
                     }),
                 }),
                 data: RefCell::new(Model::new(cfg, groups)),
-                view: RefCell::new(View::new(style)),
+                view: RefCell::new(main_view(
+                    style,
+                    !global && cfg.get("窗口位置", "两侧") == "上下",
+                )),
+                dropdown: OnceCell::new(),
+                hover_button: Cell::new(Hit::Empty),
+                pending_hover: Cell::new(None),
+                open_search: Cell::new(false),
                 events: RefCell::new(VecDeque::new()),
                 closed: Cell::new(false),
                 destroyed: Cell::new(false),
@@ -262,6 +282,7 @@ impl Panel {
         let reposition = {
             let data = self.ui.data.borrow();
             [
+                "窗口位置",
                 "窗口初始坐标x",
                 "窗口初始坐标y",
                 "窗口初始宽度",
@@ -314,6 +335,7 @@ impl Panel {
             self.ui.restyle(unsafe { GetDpiForWindow(self.ui.hwnd) });
         }
         self.ui.search(false);
+        self.ui.tick_list();
         self.ui.sync_hover_enter();
         if let Some(tip) = &mut self.tip {
             tip.tick(&self.ui);
@@ -340,12 +362,24 @@ impl Panel {
 
     pub fn message(&mut self, msg: &MSG) -> bool {
         let ui = &self.ui;
-        if msg.hwnd != ui.hwnd && msg.hwnd != ui.edit {
+        if msg.hwnd != ui.hwnd
+            && msg.hwnd != ui.edit
+            && !ui.dropdown.get().is_some_and(|d| msg.hwnd == d.hwnd)
+        {
             return false;
         }
         if msg.message == WM_MOUSEWHEEL || msg.message == WM_MOUSEHWHEEL {
             ui.wheel(msg.message, msg.wParam, msg.lParam);
             return true;
+        }
+        if msg.hwnd == ui.edit
+            && msg.message == WM_LBUTTONDOWN
+            && !ui.expanded()
+            && ui.view.borrow().is_toolbar()
+            && !ui.data.borrow().query.is_empty()
+        {
+            ui.expand();
+            ui.refresh(false);
         }
         if msg.message != WM_KEYDOWN {
             return false;
@@ -354,6 +388,7 @@ impl Panel {
         let ctrl = pressed(VK_CONTROL);
         let shift = pressed(VK_SHIFT);
         match key {
+            VK_ESCAPE if ui.expanded() || ui.open_search.get() => ui.collapse(),
             VK_ESCAPE => ui.closed.set(true),
             VK_RETURN => {
                 if msg.lParam & (1 << 30) == 0 {
@@ -361,7 +396,7 @@ impl Panel {
                     // corresponding mouse move. Preserve explicit arrow-key selection.
                     if ui.keyboard_cursor.get().is_none() {
                         let hit = ui.cursor_hit();
-                        ui.view.borrow_mut().hover = hit;
+                        ui.rows().borrow_mut().hover = hit;
                     }
                     ui.enter();
                 }
@@ -417,11 +452,34 @@ fn client(hwnd: HWND, mut p: POINT) -> POINT {
 
 impl Ui {
     fn push(&self, action: Action) {
+        // A hover-opened list deliberately leaves focus in the picker. Once
+        // the user commits a row, use the same focus handoff as a button click:
+        // releasing the hover hotkey must not leave Enter in the filename edit.
+        if matches!(action, Action::Execute(_)) && self.view.borrow().is_toolbar() {
+            unsafe {
+                if GetForegroundWindow() == self.target {
+                    SetForegroundWindow(self.hwnd);
+                }
+            }
+        }
+        if matches!(
+            action,
+            Action::Execute(_)
+                | Action::Paste(_)
+                | Action::Open(_)
+                | Action::More
+                | Action::Settings
+        ) {
+            self.collapse();
+        }
         self.events.borrow_mut().push_back(action);
     }
     fn redraw(&self) {
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
+            if let Some(list) = self.visible_list() {
+                InvalidateRect(list.hwnd, null(), 0);
+            }
         }
     }
 
@@ -454,7 +512,11 @@ impl Ui {
         let (flags, alpha, dark, font, modern) = {
             let v = self.view.borrow();
             (
-                v.style.flags(),
+                if v.is_toolbar() {
+                    WS_POPUP | WS_CLIPCHILDREN
+                } else {
+                    v.style.flags()
+                },
                 v.style.alpha,
                 v.style.dark as i32,
                 v.font(),
@@ -518,11 +580,18 @@ impl Ui {
     }
 
     fn restyle(&self, dpi: u32) {
+        let toolbar = !self.global && self.data.borrow().cfg.get("窗口位置", "两侧") == "上下";
         let next = Style::read(&self.data.borrow().cfg, dpi);
-        if self.view.borrow().style == next {
+        if self.view.borrow().style == next && self.view.borrow().is_toolbar() == toolbar {
             return;
         }
-        let old = self.view.replace(View::new(next));
+        self.collapse();
+        let old = self.view.replace(main_view(next, toolbar));
+        if let Some(list) = self.dropdown.get() {
+            list.view
+                .replace(View::dropdown(Style::read(&self.data.borrow().cfg, dpi)));
+            list.apply_alpha();
+        }
         self.apply_style();
         drop(old);
         self.resize();
@@ -544,6 +613,7 @@ impl Ui {
             }
         };
         self.position_edit();
+        self.place_list();
         unsafe {
             if radius > 0 && r.right > 0 && r.bottom > 0 {
                 let region = CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, radius, radius);
@@ -573,17 +643,18 @@ impl Ui {
 
     fn refresh(&self, reset: bool) {
         // The tab strip gains or loses a row when the visible categories change.
-        let old_y = self.view.borrow().edit().y;
-        let hovered = matches!(self.view.borrow().hover, Hit::Row(_));
+        let hovered = matches!(self.rows().borrow().hover, Hit::Row(_));
         self.view.borrow_mut().measure(&self.data.borrow(), reset);
+        self.position_edit();
+        if let Some(list) = self.visible_list() {
+            list.view.borrow_mut().measure(&self.data.borrow(), reset);
+            self.place_list();
+        }
         if hovered {
             let hit = self.cursor_hit();
-            self.view.borrow_mut().hover = hit;
+            self.rows().borrow_mut().hover = hit;
         }
         self.sync_hover_enter();
-        if self.view.borrow().edit().y != old_y {
-            self.position_edit();
-        }
         self.tip_changed.set(true);
         self.redraw();
     }
@@ -600,6 +671,13 @@ impl Ui {
             return;
         }
         self.data.borrow_mut().changed(text.to_owned());
+        if self.view.borrow().is_toolbar() {
+            if text.is_empty() {
+                self.collapse();
+            } else {
+                self.open_search.set(true);
+            }
+        }
         self.events
             .borrow_mut()
             .retain(|a| !matches!(a, Action::Search(_)));
@@ -621,6 +699,9 @@ impl Ui {
                 self.push(Action::Search(data.query.clone()));
             }
         }
+        if self.open_search.replace(false) {
+            self.expand();
+        }
         self.refresh(true);
     }
 
@@ -632,12 +713,16 @@ impl Ui {
 
     fn cursor_hit(&self) -> Hit {
         let mut point = POINT::default();
-        unsafe {
-            if GetCursorPos(&mut point) == 0 || WindowFromPoint(point) != self.hwnd {
+        let hwnd = unsafe {
+            if GetCursorPos(&mut point) == 0 {
                 return Hit::Empty;
             }
+            WindowFromPoint(point)
+        };
+        if hwnd != self.hwnd && !self.visible_list().is_some_and(|d| d.hwnd == hwnd) {
+            return Hit::Empty;
         }
-        self.view.borrow().hit(client(self.hwnd, point))
+        self.surface(hwnd).borrow().hit(client(hwnd, point))
     }
 
     // An automatically shown panel does not take focus from the dialog. Only
@@ -645,7 +730,7 @@ impl Ui {
     fn sync_hover_enter(&self) {
         let bind = !self.global
             && self.preview.is_none()
-            && matches!(self.view.borrow().hover, Hit::Row(_))
+            && matches!(self.rows().borrow().hover, Hit::Row(_))
             && unsafe { GetForegroundWindow() == self.target && IsWindowVisible(self.hwnd) != 0 };
         if self.hover_enter.get() == bind {
             return;
@@ -663,11 +748,26 @@ impl Ui {
 
     fn enter(&self) {
         self.search(true);
-        let hover = self.view.borrow().hover;
+        if self.view.borrow().is_toolbar() && !self.expanded() {
+            if self.data.borrow().query.is_empty() {
+                self.jump_active();
+            } else {
+                self.expand();
+                self.refresh(false);
+            }
+            return;
+        }
+        let hover = self.rows().borrow().hover;
         if let Hit::Row(i) = hover {
             self.select(i);
         }
         self.activate();
+    }
+
+    fn jump_active(&self) {
+        if let Some(path) = self.data.borrow().active_path() {
+            self.push(Action::Execute(path.to_owned()));
+        }
     }
 
     fn activate(&self) {
@@ -693,7 +793,11 @@ impl Ui {
 
     fn navigate(&self, key: u16) {
         self.search(true);
-        let page = self.view.borrow().page() as usize;
+        if self.view.borrow().is_toolbar() && !self.expanded() {
+            self.expand();
+            self.refresh(false);
+        }
+        let page = self.rows().borrow().page() as usize;
         let next = {
             let data = self.data.borrow();
             let n = data.len();
@@ -727,7 +831,7 @@ impl Ui {
 
     fn select(&self, index: usize) {
         self.data.borrow_mut().selected = Some(index);
-        let mut view = self.view.borrow_mut();
+        let mut view = self.rows().borrow_mut();
         view.reveal(index);
         view.hover = Hit::Empty;
         drop(view);
@@ -758,11 +862,13 @@ impl Ui {
             })
         };
         if let Some(g) = next {
-            self.group(g);
+            self.group(g, true);
         }
     }
 
-    fn group(&self, group: usize) {
+    fn group(&self, group: usize, focus: bool) {
+        self.open_search.set(false);
+        self.keyboard_cursor.set(None);
         {
             let mut data = self.data.borrow_mut();
             data.active = group;
@@ -774,14 +880,21 @@ impl Ui {
             .retain(|a| !matches!(a, Action::Search(_) | Action::Refresh));
         unsafe {
             SetWindowTextW(self.edit, w!(""));
-            SetFocus(self.edit);
+            if focus {
+                SetFocus(self.edit);
+            }
         }
+        self.expand();
         self.refresh(true);
-        self.push(Action::Refresh);
+        // Crossing static groups should not query every external manager.
+        if focus || matches!(group, 0 | 3 | 4) {
+            self.push(Action::Refresh);
+        }
     }
 
-    fn click(&self, p: POINT, double: bool) {
-        let hit = self.view.borrow().hit(p);
+    fn click(&self, hwnd: HWND, p: POINT, double: bool) {
+        let hit = self.surface(hwnd).borrow().hit(p);
+        self.pending_hover.set(None);
         self.tip_changed.set(true);
         match hit {
             Hit::Close => self.closed.set(true),
@@ -800,18 +913,16 @@ impl Ui {
                 drop(view);
                 self.redraw();
             }
-            Hit::Button(i) => {
-                let command = self.data.borrow().buttons[i].command;
-                match command {
-                    Command::Group(g) => self.group(g),
-                    Command::Paste => self.with_path(Action::Paste),
-                    Command::More => self.push(Action::More),
-                }
-            }
+            Hit::ActivePath => self.jump_active(),
+            Hit::Overflow => self.overflow(),
+            Hit::Button(i) => self.button(i, false),
+            Hit::Empty => self.collapse(),
             Hit::Scroll(horizontal) => {
-                self.view.borrow_mut().drag_bar(horizontal, p, true);
+                self.surface(hwnd)
+                    .borrow_mut()
+                    .drag_bar(horizontal, p, true);
                 unsafe {
-                    SetCapture(self.hwnd);
+                    SetCapture(hwnd);
                 }
                 self.redraw();
             }
@@ -820,23 +931,30 @@ impl Ui {
                     self.search(true);
                     return;
                 }
-                let single = !self.global && self.data.borrow().cfg.on("单击运行跳转", false);
+                let single = self.expanded()
+                    || (!self.global && self.data.borrow().cfg.on("单击运行跳转", false));
                 let was_selected = self.data.borrow().selected == Some(i);
                 self.select(i);
                 if (single && !double) || (!single && double && was_selected) {
                     self.activate();
                 }
-                unsafe {
-                    SetFocus(self.edit);
+                if hwnd == self.hwnd {
+                    unsafe {
+                        SetFocus(self.edit);
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    fn middle_click(&self, p: POINT) {
+    fn middle_click(&self, hwnd: HWND, p: POINT) {
         // Resolve the row from the button message, not the last hover or selection.
-        let hit = self.view.borrow().hit(p);
+        let hit = self.surface(hwnd).borrow().hit(p);
+        if hit == Hit::ActivePath {
+            self.jump_active();
+            return;
+        }
         let Hit::Row(i) = hit else {
             return;
         };
@@ -848,11 +966,11 @@ impl Ui {
         self.activate();
     }
 
-    fn mouse_move(&self, p: POINT) {
+    fn mouse_move(&self, hwnd: HWND, p: POINT) {
         if let Some(last) = self.keyboard_cursor.get() {
             let mut screen = p;
             unsafe {
-                ClientToScreen(self.hwnd, &mut screen);
+                ClientToScreen(hwnd, &mut screen);
             }
             if (screen.x, screen.y) == last {
                 return;
@@ -860,7 +978,7 @@ impl Ui {
             self.keyboard_cursor.set(None);
         }
         {
-            let mut v = self.view.borrow_mut();
+            let mut v = self.surface(hwnd).borrow_mut();
             if let Some((horizontal, _)) = v.drag {
                 v.drag_bar(horizontal, p, false);
             } else {
@@ -876,7 +994,7 @@ impl Ui {
             TrackMouseEvent(&mut TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
-                hwndTrack: self.hwnd,
+                hwndTrack: hwnd,
                 dwHoverTime: 0,
             });
         }
@@ -886,8 +1004,9 @@ impl Ui {
 
     fn wheel(&self, message: u32, w: WPARAM, l: LPARAM) {
         self.keyboard_cursor.set(None);
-        let p = client(self.hwnd, point(l));
-        let mut v = self.view.borrow_mut();
+        let hwnd = self.visible_list().map_or(self.hwnd, |d| d.hwnd);
+        let p = client(hwnd, point(l));
+        let mut v = self.surface(hwnd).borrow_mut();
         v.wheel += (w >> 16) as i16 as i32;
         let steps = v.wheel / WHEEL_DELTA as i32;
         v.wheel %= WHEEL_DELTA as i32;
@@ -909,10 +1028,41 @@ impl Ui {
         self.redraw();
     }
 
+    unsafe fn pointer_message(&self, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        match msg {
+            WM_MOUSEMOVE => self.mouse_move(hwnd, point(l)),
+            WM_MOUSELEAVE => {
+                self.keyboard_cursor.set(None);
+                self.surface(hwnd).borrow_mut().hover = Hit::Empty;
+                self.sync_hover_enter();
+                self.tip_changed.set(true);
+                self.redraw();
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => self.wheel(msg, w, l),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                self.click(hwnd, point(l), msg == WM_LBUTTONDBLCLK)
+            }
+            WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => self.middle_click(hwnd, point(l)),
+            WM_LBUTTONUP => {
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+            }
+            WM_CAPTURECHANGED => {
+                self.surface(hwnd).borrow_mut().drag = None;
+                self.redraw();
+            }
+            WM_CONTEXTMENU if w as HWND == hwnd => self.context((l != -1).then(|| point(l))),
+            _ => return DefWindowProcW(hwnd, msg, w, l),
+        }
+        0
+    }
+
     fn context(&self, screen: Option<POINT>) {
         let pos = if let Some(p) = screen {
-            let local = client(self.hwnd, p);
-            let hit = self.view.borrow().hit(local);
+            let hwnd = unsafe { WindowFromPoint(p) };
+            let local = client(hwnd, p);
+            let hit = self.surface(hwnd).borrow().hit(local);
             if let Hit::Row(row) = hit {
                 self.select(row);
             }
@@ -1026,6 +1176,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             if ui.hover_enter.replace(false) {
                 UnregisterHotKey(hwnd, 1);
             }
+            if ui.dropdown.get().is_some() {
+                UnregisterHotKey(hwnd, 2);
+            }
             ui.destroyed.set(true);
             ui.closed.set(true);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1047,11 +1200,23 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             EndPaint(hwnd, &ps);
         }
         WM_SIZE => ui.resize(),
+        WM_MOVE => ui.place_list(),
+        WM_SHOWWINDOW if w == 0 => {
+            ui.collapse();
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        WM_ACTIVATE if w & 0xffff == WA_INACTIVE as usize => {
+            ui.collapse();
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
         WM_MOVING | WM_SIZING => {
             ui.manual_layout.set(true);
             return DefWindowProcW(hwnd, msg, w, l);
         }
         WM_GETMINMAXINFO => {
+            if ui.view.borrow().is_toolbar() {
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
             let work = position::work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
             let view = ui.view.borrow();
             let (cx, cy) = view.minimum();
@@ -1103,35 +1268,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         // panel even if the left click has since released the hover hotkey.
         WM_HOTKEY if w == 1 && !ui.global && (l >> 16) as u16 == VK_RETURN => {
             let hit = ui.cursor_hit();
-            ui.view.borrow_mut().hover = hit;
+            ui.rows().borrow_mut().hover = hit;
             let foreground = GetForegroundWindow();
             if (foreground == ui.target || foreground == ui.hwnd) && matches!(hit, Hit::Row(_)) {
                 ui.enter();
             }
             ui.sync_hover_enter();
         }
-        WM_MOUSEMOVE => ui.mouse_move(point(l)),
-        WM_MOUSELEAVE => {
-            ui.keyboard_cursor.set(None);
-            ui.view.borrow_mut().hover = Hit::Empty;
-            ui.sync_hover_enter();
-            ui.tip_changed.set(true);
-            ui.redraw();
-        }
-        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => ui.wheel(msg, w, l),
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => ui.click(point(l), msg == WM_LBUTTONDBLCLK),
-        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => ui.middle_click(point(l)),
-        WM_LBUTTONUP => {
-            if GetCapture() == hwnd {
-                ReleaseCapture();
-            }
-        }
-        WM_CAPTURECHANGED => {
-            ui.view.borrow_mut().drag = None;
-            ui.redraw();
-        }
-        WM_CONTEXTMENU if w as HWND == hwnd => ui.context((l != -1).then(|| point(l))),
-        _ => return DefWindowProcW(hwnd, msg, w, l),
+        WM_HOTKEY if w == 2 => ui.collapse(),
+        _ => return ui.pointer_message(hwnd, msg, w, l),
     }
     0
 }
@@ -1195,7 +1340,7 @@ impl Tooltip {
             }
             self.due = None;
             if !matches!(
-                ui.view.borrow().hover,
+                ui.cursor_hit(),
                 Hit::Empty | Hit::Header | Hit::Edit | Hit::Scroll(_)
             ) {
                 let data = ui.data.borrow();
@@ -1213,15 +1358,14 @@ impl Tooltip {
         let mut p = POINT::default();
         unsafe {
             GetCursorPos(&mut p);
-            if WindowFromPoint(p) != ui.hwnd {
-                return;
-            }
         }
-        let hit = ui.view.borrow().hover;
+        let hit = ui.cursor_hit();
         {
             let data = ui.data.borrow();
             let text = match hit {
                 Hit::Row(i) => data.get(i).map(|e| e.path.as_str()),
+                Hit::ActivePath => data.active_path(),
+                Hit::Overflow => Some("更多按钮"),
                 Hit::Button(i) => data.buttons.get(i).map(|b| match b.command {
                     Command::Group(g) => data.groups[g].0.as_str(),
                     Command::Paste => "复制并粘贴到目标窗口",

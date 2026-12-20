@@ -73,27 +73,27 @@ fn layout(
     outside.map(|r| (r, 0))
 }
 
+// Unlike a live toolbar, the preview must never be clamped over its owner.
+fn toolbar_layout(work: RECT, owner: RECT, height: i32, gap: i32) -> Option<RECT> {
+    position::toolbar_rect(work, owner, height, gap)
+        .filter(|r| r.bottom <= owner.top || r.top >= owner.bottom)
+}
+
 impl Dock {
-    pub(super) unsafe fn place(&self, ui: &Ui) {
-        if IsIconic(self.owner) != 0 {
-            return;
-        }
-        let work = position::work_area(MonitorFromWindow(self.owner, MONITOR_DEFAULTTONEAREST));
-        let mut owner = RECT::default();
+    unsafe fn side_layout(
+        &self,
+        ui: &Ui,
+        work: RECT,
+        owner: RECT,
+        dpi: u32,
+    ) -> Option<(RECT, i32)> {
         let mut client = RECT::default();
         let mut p = POINT::default();
-        if GetWindowRect(self.owner, &mut owner) == 0
-            || GetClientRect(self.owner, &mut client) == 0
-            || ClientToScreen(self.owner, &mut p) == 0
-        {
-            return;
+        if GetClientRect(self.owner, &mut client) == 0 || ClientToScreen(self.owner, &mut p) == 0 {
+            return None;
         }
         OffsetRect(&mut client, p.x, p.y);
-        let dpi = GetDpiForWindow(self.owner);
         let settings_scale = GetWindowLongPtrW(self.owner, GWLP_USERDATA) as u32;
-        if ui.view.borrow().style.dpi != dpi {
-            ui.restyle(dpi);
-        }
         let requested = self.size.get();
         let size = outer_size(
             SIZE {
@@ -103,7 +103,7 @@ impl Dock {
             ui.view.borrow().style.flags(),
             dpi,
         );
-        let Some((r, inset)) = layout(
+        layout(
             work,
             owner,
             client,
@@ -111,7 +111,29 @@ impl Dock {
             dpi,
             settings_scale,
             IsZoomed(self.owner) != 0,
-        ) else {
+        )
+    }
+
+    pub(super) unsafe fn place(&self, ui: &Ui) {
+        if IsIconic(self.owner) != 0 {
+            return;
+        }
+        let work = position::work_area(MonitorFromWindow(self.owner, MONITOR_DEFAULTTONEAREST));
+        let mut owner = RECT::default();
+        if GetWindowRect(self.owner, &mut owner) == 0 {
+            return;
+        }
+        let dpi = GetDpiForWindow(self.owner);
+        if ui.view.borrow().style.dpi != dpi {
+            ui.restyle(dpi);
+        }
+        let placement = if ui.view.borrow().is_toolbar() {
+            let height = ui.view.borrow().minimum().1;
+            toolbar_layout(work, owner, height, scale(4, 96, dpi)).map(|r| (r, 0))
+        } else {
+            self.side_layout(ui, work, owner, dpi)
+        };
+        let Some((r, inset)) = placement else {
             RemovePropW(self.owner, INSET);
             ShowWindow(ui.hwnd, SW_HIDE);
             return;
@@ -272,6 +294,28 @@ impl Drop for Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toolbar_preview_hides_rather_than_covering_settings_when_neither_edge_fits() {
+        let work = RECT {
+            left: -1280,
+            top: -800,
+            right: 0,
+            bottom: -40,
+        };
+        let mut owner = RECT {
+            left: -1100,
+            top: -710,
+            right: -300,
+            bottom: -50,
+        };
+        let r = toolbar_layout(work, owner, 48, 4).unwrap();
+        assert_eq!((r.left, r.right), (owner.left, owner.right));
+        assert!(r.bottom <= owner.top);
+        owner.top = -780;
+        assert!(toolbar_layout(work, owner, 48, 4).is_none());
+        assert!(toolbar_layout(work, work, 48, 4).is_none());
+    }
 
     #[test]
     fn maximized_preview_reserves_a_column_in_scaled_settings_not_monitor_units() {

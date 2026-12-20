@@ -125,6 +125,16 @@ impl Model {
         }
     }
 
+    // The manager catalog already puts the active pane/tab first, independently
+    // of the currently selected group, search result or highlighted row.
+    pub fn active_path(&self) -> Option<&str> {
+        self.groups
+            .first()?
+            .1
+            .first()
+            .map(|entry| entry.path.as_str())
+    }
+
     pub fn path(&self) -> Option<&str> {
         self.get(self.selected.unwrap_or(0))
             .map(|entry| entry.path.as_str())
@@ -271,6 +281,29 @@ mod tests {
             path: path.into(),
             alias: alias.into(),
         }
+    }
+
+    #[test]
+    fn manager_button_ignores_selected_group_and_search() {
+        let cfg = Config::from_text("[基础配置]\n初始文本框内容=常用路径");
+        let mut model = Model::new(
+            &cfg,
+            vec![
+                (
+                    "当前打开".into(),
+                    vec![entry(r"D:\active", ""), entry(r"C:\other", "")],
+                ),
+                ("常用路径".into(), vec![entry(r"C:\favorite", "")]),
+            ],
+        );
+        assert_eq!(model.path(), Some(r"C:\favorite"));
+        assert_eq!(model.active_path(), Some(r"D:\active"));
+        model.changed("other".into());
+        model.search();
+        assert_eq!(model.path(), Some(r"C:\other"));
+        assert_eq!(model.active_path(), Some(r"D:\active"));
+        model.update(&cfg, vec![("当前打开".into(), vec![])]);
+        assert_eq!(model.active_path(), None);
     }
 
     #[test]

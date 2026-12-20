@@ -197,17 +197,26 @@ impl Menu {
         self.add(parent, "重载(&R)", Reload);
         self.add(parent, "退出(&E)", Quit);
     }
-    fn run(mut self, owner: HWND, point: POINT) -> Command {
+    fn run(self, owner: HWND, point: POINT) -> Command {
+        self.show(owner, point, None)
+    }
+    fn show(mut self, owner: HWND, point: POINT, bar: Option<RECT>) -> Command {
         unsafe {
             SetForegroundWindow(owner);
-            let id = TrackPopupMenu(
+            let exclude = bar.map(|rect| TPMPARAMS {
+                cbSize: std::mem::size_of::<TPMPARAMS>() as u32,
+                rcExclude: rect,
+            });
+            let id = TrackPopupMenuEx(
                 self.root,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                TPM_RETURNCMD
+                    | TPM_RIGHTBUTTON
+                    | TPM_NONOTIFY
+                    | if exclude.is_some() { TPM_VERTICAL } else { 0 },
                 point.x,
                 point.y,
-                0,
                 owner,
-                null(),
+                exclude.as_ref().map_or(null(), |params| params),
             );
             PostMessageW(owner, WM_NULL, 0, 0);
             if id <= 0 {
@@ -285,7 +294,22 @@ pub fn background(owner: HWND, paused: bool) -> Command {
 pub fn more(owner: HWND, cfg: &Config, local: bool) -> Command {
     let mut m = Menu::new();
     m.settings(m.root, cfg, local);
-    m.run(owner, mouse())
+    let mut bar = RECT::default();
+    if local
+        && cfg.get("窗口位置", "两侧") == "上下"
+        && unsafe { GetWindowRect(owner, &mut bar) != 0 }
+    {
+        m.show(
+            owner,
+            POINT {
+                x: mouse().x,
+                y: bar.bottom,
+            },
+            Some(bar),
+        )
+    } else {
+        m.run(owner, mouse())
+    }
 }
 fn computer() -> Vec<Entry> {
     let mut entries: Vec<_> = [
