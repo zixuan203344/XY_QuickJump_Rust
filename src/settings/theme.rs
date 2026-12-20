@@ -180,7 +180,7 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
     let id = draw.hdr.idFrom as i32;
     let nav = (NAV..NAV + PAGES.len() as i32).contains(&id);
     let group = (GROUP..GROUP + 6).contains(&id);
-    let foot = matches!(id, IDOK | IDCANCEL | RESET | RESET_ALL);
+    let foot = matches!(id, IDOK | IDCANCEL | RESET | RESET_ALL | APPLY | UNDO);
     let color = (widgets::PICK..widgets::PICK + 4).contains(&id);
     let swatch = SWATCHES.contains(&id);
     if !(nav

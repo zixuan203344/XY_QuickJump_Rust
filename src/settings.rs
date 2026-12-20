@@ -1,5 +1,6 @@
 //! One working copy shared by the structured pages and the complete INI editor.
 mod about;
+mod edits;
 mod layout;
 mod pages;
 mod persistence;
@@ -61,9 +62,11 @@ const SDK_BROWSE: i32 = 82;
 const SDK_INFO: i32 = 83;
 const SEARCH: i32 = 90;
 const RESULTS: i32 = 91;
-const PREVIEW_CHANGED: u32 = WM_APP + 2;
+const FIELD_CHANGED: u32 = WM_APP + 2;
 const SCALE_CHANGED: u32 = WM_APP + 3;
 const RESET_ALL: i32 = 15;
+const APPLY: i32 = 16;
+const UNDO: i32 = 17;
 const ACTION: u32 = WM_APP + 1;
 const RESET: i32 = 10;
 const BROWSE: i32 = 11;
@@ -148,10 +151,12 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             || code == CBN_EDITCHANGE as usize
             || code == EN_CHANGE as usize
             || (code == BN_CLICKED as usize && control == 0));
-    if (field_changed || msg == WM_SETTINGCHANGE || msg == WM_THEMECHANGED)
-        && Preview::attached(hwnd)
-    {
-        PostMessageW(hwnd, PREVIEW_CHANGED, 0, if field_changed { lp } else { 0 });
+    // Page construction runs hidden (WM_SETREDRAW). Its initial values are
+    // not user edits. Process real notifications after the control has settled.
+    if field_changed && IsWindowVisible(hwnd) != 0 {
+        PostMessageW(hwnd, FIELD_CHANGED, code, lp);
+    } else if matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED) && Preview::attached(hwnd) {
+        PostMessageW(hwnd, FIELD_CHANGED, 0, 0);
     }
     let id = match msg {
         WM_GETMINMAXINFO => {
@@ -249,7 +254,7 @@ pub enum Exit {
     Updating,
 }
 
-pub fn show(cfg: &Config, about: bool) -> Result<Exit> {
+pub fn show(cfg: Config, about: bool, applied: impl FnMut() -> Result<()>) -> Result<Exit> {
     unsafe {
         let _controls = widgets::Controls::load()?;
         let template = Template {
@@ -279,6 +284,7 @@ pub fn show(cfg: &Config, about: bool) -> Result<Exit> {
             widgets: widgets::Widgets::default(),
             preview: None,
             search: search::Search::default(),
+            edits: edits::History::default(),
             update: about::Update::default(),
             layout: Rc::new(layout::Layout::default()),
         };
@@ -286,12 +292,12 @@ pub fn show(cfg: &Config, about: bool) -> Result<Exit> {
         ui.position()?;
         ui.layout.attach(hwnd);
         ui.frame()?;
-        ui.render(cfg)?;
+        ui.render(&cfg)?;
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         let tab = PAGES.iter().position(|(page, _)| *page == ui.page).unwrap();
         SetFocus(GetDlgItem(hwnd, NAV + tab as i32));
-        ui.run(cfg)
+        ui.run(cfg, applied)
     }
 }
 
@@ -309,6 +315,7 @@ struct Form {
     preview: Option<Preview>,
     layout: Rc<layout::Layout>,
     search: search::Search,
+    edits: edits::History,
     update: about::Update,
 }
 
@@ -484,22 +491,24 @@ impl Form {
             "",
             WS_TABSTOP | WS_GROUP | WS_BORDER | ES_AUTOHSCROLL as u32,
             SEARCH,
-            [16, 423, 265, 28],
+            [16, 423, 197, 28],
         )?;
         SendMessageW(search, EM_SETCUEBANNER, 1, w!("搜索设置…  Ctrl+F") as isize);
         let margin = self.px(7) as isize;
         SendMessageW(search, EM_SETMARGINS, 3, margin | (margin << 16));
-        self.button("恢复本页默认", RESET, [299, 422, 111, 30])?;
-        self.button("恢复全部默认", RESET_ALL, [420, 422, 111, 30])?;
+        self.button("本页默认", RESET, [229, 422, 88, 30])?;
+        self.button("全部默认", RESET_ALL, [325, 422, 88, 30])?;
+        self.button("应用", APPLY, [429, 422, 66, 30])?;
+        self.button("撤销", UNDO, [503, 422, 66, 30])?;
         self.control(
             w!("BUTTON"),
             "保存(&S)",
             WS_TABSTOP | WS_GROUP | BS_DEFPUSHBUTTON as u32,
             IDOK,
-            [541, 422, 88, 30],
+            [585, 422, 74, 30],
         )?;
         SendMessageW(self.hwnd, DM_SETDEFID, IDOK as usize, 0);
-        self.button("取消", IDCANCEL, [639, 422, 88, 30])?;
+        self.button("取消", IDCANCEL, [667, 422, 64, 30])?;
         self.footer_tips()?;
         self.permanent = self.children.len();
         Ok(())
@@ -587,6 +596,8 @@ impl Form {
         if multiline {
             // EM_SETTEXTMODE / TM_PLAINTEXT: keep INI and path pastes free of formatting.
             SendMessageW(hwnd, WM_USER + 89, 1, 0);
+            // Rich Edit does not emit EN_CHANGE without EM_SETEVENTMASK.
+            SendMessageW(hwnd, WM_USER + 69, 0, 1);
         }
         let margin = self.px(5) as isize;
         SendMessageW(hwnd, EM_SETMARGINS, 3, margin | (margin << 16));
@@ -686,19 +697,12 @@ impl Form {
         self.fields.clear();
         theme::select(self.hwnd, cfg.get(palette::KEY, palette::DEFAULT));
         self.sync_tabs();
-        let reset = GetDlgItem(self.hwnd, RESET);
-        EnableWindow(
-            reset,
-            (!self.search.active() && self.page != Page::About) as i32,
-        );
-        SetWindowTextW(
-            reset,
-            if self.page == Page::Advanced {
-                w!("撤销全部修改")
-            } else {
-                w!("恢复本页默认")
-            },
-        );
+        let editable = !self.search.active() && self.page != Page::About;
+        for id in [RESET, APPLY] {
+            EnableWindow(GetDlgItem(self.hwnd, id), editable as i32);
+        }
+        self.edits.boundary();
+        self.sync_undo();
         let result = if self.search.active() {
             self.draw_results()
         } else {
@@ -745,11 +749,11 @@ impl Form {
     unsafe fn reset(&self, draft: &mut Config, original: &Config, all: bool) -> bool {
         let raw = self.page == Page::Advanced;
         let prompt = if all {
-            "将所有页面恢复为初始设置？自定义常用路径、分组和窗口规则也会重置。\r\n将先把磁盘上的个人配置.ini 备份到程序目录的 backups 文件夹。\r\n跳转历史和使用统计保留。点击「保存」后才生效。"
+            "将所有页面恢复为初始设置？自定义常用路径、分组和窗口规则也会重置。\r\n将先把磁盘上的个人配置.ini 备份到程序目录的 backups 文件夹。\r\n跳转历史和使用统计保留。「保存」写入全部页面，「应用」只写入当前页。"
         } else if raw {
-            "放弃所有页面的修改，恢复到打开设置时的内容？"
+            "高级配置包含整份 INI。将整份配置恢复为默认值？保留使用统计，写入前可以撤销。"
         } else {
-            "将本页（当前分组）的设置和列表恢复为初始值？其他页面不变，保存后生效。"
+            "将本页（当前分组）恢复为默认值？其他页面不变，应用或保存后生效。"
         };
         if MessageBoxW(
             self.hwnd,
@@ -760,12 +764,12 @@ impl Form {
         {
             return false;
         }
-        if all {
+        if all || raw {
             match persistence::reset(crate::home(), original) {
                 Ok((defaults, path)) => {
                     *draft = defaults;
                     let text = format!(
-                        "原配置已备份到：\r\n{}\r\n\r\n点击「保存」后才会恢复默认设置。",
+                        "原配置已备份到：\r\n{}\r\n\r\n点击「保存」写入全部页面，或点击「应用」只写入当前页。",
                         path.display()
                     );
                     MessageBoxW(
@@ -783,8 +787,6 @@ impl Form {
                     return false;
                 }
             }
-        } else if raw {
-            draft.clone_from(original);
         } else {
             let defaults = Config::from_text(include_str!("../assets/default.ini"));
             for field in &self.fields {
@@ -849,8 +851,13 @@ impl Form {
         Ok(())
     }
 
-    unsafe fn run(&mut self, original: &Config) -> Result<Exit> {
-        let mut draft = original.clone();
+    unsafe fn run(
+        &mut self,
+        mut saved: Config,
+        mut applied: impl FnMut() -> Result<()>,
+    ) -> Result<Exit> {
+        let mut draft = saved.clone();
+        let original = &mut saved;
         let mut recording: Option<(HWND, HWND)> = None;
         let mut picking: Option<HWND> = None;
         let mut msg = MSG::default();
@@ -880,7 +887,7 @@ impl Form {
                     }
                     continue;
                 }
-                if msg.message == PREVIEW_CHANGED {
+                if msg.message == FIELD_CHANGED {
                     let changed = self
                         .fields
                         .iter()
@@ -891,6 +898,9 @@ impl Form {
                         && matches!(key, palette::KEY | "深浅主题切换" | "界面风格" | "")
                     {
                         self.fill_palette(Some(key));
+                    }
+                    if let Some(i) = changed {
+                        self.record_field(&mut draft, i, msg.wParam);
                     }
                     if let Some(preview) = &self.preview {
                         if key == "界面风格" {
@@ -931,6 +941,7 @@ impl Form {
                 }
             }
             if msg.message == WM_MOUSEWHEEL && self.spin_wheel(&msg) {
+                self.edits.boundary();
                 continue;
             }
             let keydown = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
@@ -992,9 +1003,13 @@ impl Form {
             } else if keydown
                 && IsChild(self.hwnd, msg.hwnd) != 0
                 && GetKeyState(VK_CONTROL as i32) < 0
-                && key == VK_S
+                && (key == VK_S || (key == VK_Z && msg.hwnd != GetDlgItem(self.hwnd, SEARCH)))
             {
-                IDOK
+                if key == VK_S {
+                    IDOK
+                } else {
+                    UNDO
+                }
             } else {
                 if keydown
                     && key == VK_A
@@ -1015,6 +1030,22 @@ impl Form {
             };
             match id {
                 IDCANCEL => return Ok(Exit::Cancelled),
+                APPLY if !self.search.active() && self.page != Page::About => {
+                    if self.collect(&mut draft) {
+                        let page = edits::project(original, &draft, &self.fields);
+                        match persistence::save(original, &page) {
+                            Ok(()) => {
+                                *original = page;
+                                self.edits.boundary();
+                                if let Err(e) = applied() {
+                                    self.error(&format!("本页已写入，但刷新运行设置失败：{e:#}"));
+                                }
+                            }
+                            Err(e) => self.error(&format!("无法应用当前页：{e:#}")),
+                        }
+                    }
+                }
+                UNDO => self.undo(&mut draft)?,
                 IDOK => {
                     if self.collect(&mut draft) {
                         match persistence::save(original, &draft) {
@@ -1026,12 +1057,19 @@ impl Form {
                 _ if SWATCHES.contains(&id) => {
                     let combo = self.input(palette::KEY);
                     SendMessageW(combo, CB_SETCURSEL, (id - SWATCH + 1) as usize, 0);
-                    PostMessageW(self.hwnd, PREVIEW_CHANGED, 0, combo as isize);
+                    PostMessageW(
+                        self.hwnd,
+                        FIELD_CHANGED,
+                        CBN_SELCHANGE as usize,
+                        combo as isize,
+                    );
                 }
                 SEARCH => self.filter_settings(&mut draft)?,
                 RESULTS => self.open_result(&draft)?,
                 RESET | RESET_ALL => {
+                    let before = draft.text();
                     if self.reset(&mut draft, original, id == RESET_ALL) {
+                        self.edits.reset(self.page, self.group, before, &draft);
                         self.clear_search();
                         self.render(&draft)?;
                     }

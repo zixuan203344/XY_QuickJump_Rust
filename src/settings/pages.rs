@@ -581,7 +581,7 @@ impl Form {
                 )?;
                 self.edit("个人配置.ini", &cfg.text(), Kind::Ini, [176, 45, 551, 322])?;
                 self.label(
-                    "切换页面时解析此处内容。Ctrl+A 全选，Ctrl+S 保存。",
+                    "此页的「应用」会写入整份 INI。Ctrl+A 全选，Ctrl+Z 撤销，Ctrl+S 保存。",
                     [176, 378, 551, 24],
                 )?;
             }

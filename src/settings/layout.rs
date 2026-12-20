@@ -83,7 +83,7 @@ impl Space {
         if id == SEARCH {
             top += dy;
             width += self.extra_w.min(self.px(160));
-        } else if matches!(id, RESET | RESET_ALL | IDOK | IDCANCEL) {
+        } else if matches!(id, RESET | RESET_ALL | APPLY | UNDO | IDOK | IDCANCEL) {
             left += self.extra_w;
             top += dy;
         } else if SWATCHES.contains(&id) {

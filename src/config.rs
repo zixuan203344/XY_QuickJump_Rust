@@ -182,6 +182,47 @@ impl Config {
         }
         self.base = section(&self.raw, BASE).unwrap_or_default();
     }
+    // An applied change can be undone to an absent key or section. Copy its
+    // original representation instead of manufacturing a blank override.
+    pub fn copy_setting(&mut self, from: &Self, key: &str, list: bool) {
+        if list {
+            let range = |cfg: &Self| section(&cfg.raw, key).map(|r| r.start - 1..r.end);
+            let target = range(self).unwrap_or(self.raw.len()..self.raw.len());
+            let source = range(from).map_or(&[][..], |r| &from.raw[r]);
+            if self.raw[target.clone()] != *source {
+                self.raw.splice(target, source.iter().cloned());
+                self.base = section(&self.raw, BASE).unwrap_or_default();
+            }
+            return;
+        }
+        let index = |cfg: &Self| {
+            cfg.base.clone().find(|&i| {
+                cfg.raw[i]
+                    .split_once('=')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+            })
+        };
+        match (index(self), index(from)) {
+            (Some(i), Some(j)) => {
+                if self.raw[i] != from.raw[j] {
+                    self.raw[i].clone_from(&from.raw[j]);
+                }
+            }
+            (Some(i), None) => {
+                self.raw.remove(i);
+                self.base.end -= 1;
+            }
+            (None, Some(j)) => {
+                if self.base.start == 0 {
+                    self.raw.push(format!("[{BASE}]"));
+                    self.base = self.raw.len()..self.raw.len();
+                }
+                self.raw.insert(self.base.end, from.raw[j].clone());
+                self.base.end += 1;
+            }
+            (None, None) => {}
+        }
+    }
     pub fn blocked(&self, exe: &str) -> bool {
         !exe.is_empty()
             && self

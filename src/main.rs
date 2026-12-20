@@ -395,7 +395,8 @@ impl App {
                 self.pending_action = None;
                 self.waiting_menu = None;
                 control(PAUSE, 1);
-                let result = settings::show(&self.cfg, matches!(cmd, About));
+                let result =
+                    settings::show(self.cfg.clone(), matches!(cmd, About), || self.reload());
                 if matches!(result, Ok(settings::Exit::Updating)) {
                     control(WM_CLOSE, 0);
                     self.quit = true;
