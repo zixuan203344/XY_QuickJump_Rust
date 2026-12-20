@@ -147,7 +147,10 @@ impl Panel {
                 follow.origin.y,
                 1,
                 1,
-                if preview { target } else { null_mut() },
+                // WS_POPUP uses this as its owner, not as a child coordinate
+                // space. Windows keeps the panel above the picker even while
+                // the GUI thread is waiting for the shell to finish navigating.
+                if global { null_mut() } else { target },
                 null_mut(),
                 instance,
                 null(),
@@ -333,6 +336,12 @@ impl Panel {
             VK_ESCAPE => ui.closed.set(true),
             VK_RETURN => {
                 if msg.lParam & (1 << 30) == 0 {
+                    // Activating the owned panel may queue the key before the
+                    // corresponding mouse move. Preserve explicit arrow-key selection.
+                    if ui.keyboard_cursor.get().is_none() {
+                        let hit = ui.cursor_hit();
+                        ui.view.borrow_mut().hover = hit;
+                    }
                     ui.enter();
                 }
             }
@@ -452,7 +461,12 @@ impl Ui {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOOWNERZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_FRAMECHANGED,
             );
         }
     }
@@ -1014,6 +1028,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             ui.theme_changed.set(true);
             return DefWindowProcW(hwnd, msg, w, l);
         }
+        // Middle-click executes directly. Keep the active picker focused;
+        // unlike a left click it doesn't need to activate the search edit.
+        WM_MOUSEACTIVATE
+            if !ui.global
+                && matches!((l >> 16) as u32, WM_MBUTTONDOWN | WM_MBUTTONDBLCLK)
+                && GetForegroundWindow() == ui.target =>
+        {
+            return MA_NOACTIVATE as isize;
+        }
         WM_SETFOCUS => {
             SetFocus(ui.edit);
         }
@@ -1030,7 +1053,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             EN_SETFOCUS | EN_KILLFOCUS => ui.redraw(),
             _ => {}
         },
-        WM_HOTKEY if w == 1 && ui.hover_enter.get() => {
+        // A Return already queued during activation still belongs to this
+        // panel even if the left click has since released the hover hotkey.
+        WM_HOTKEY if w == 1 && !ui.global && (l >> 16) as u16 == VK_RETURN => {
             let hit = ui.cursor_hit();
             ui.view.borrow_mut().hover = hit;
             let foreground = GetForegroundWindow();

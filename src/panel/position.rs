@@ -491,6 +491,7 @@ impl Follow {
                     r.right - r.left,
                     r.bottom - r.top,
                     SWP_NOZORDER
+                        | SWP_NOOWNERZORDER
                         | SWP_NOACTIVATE
                         | SWP_NOSENDCHANGING
                         | if same_size { SWP_NOSIZE } else { 0 },
@@ -570,6 +571,11 @@ impl Follow {
             self.position(ui, bounds(parent));
             if IsWindowVisible(hwnd) == 0 {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            // Only the global panel follows an unrelated application's Z order.
+            // Restacking owned popups here could put them above a modal prompt.
+            if !ui.global {
+                return true;
             }
             let top = |w| GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
             let flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
