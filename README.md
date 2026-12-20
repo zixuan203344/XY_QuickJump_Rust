@@ -1,8 +1,45 @@
-# <img src="assets/quickjump.svg" width="40" alt=""> XY QuickJump Rust
+# <img src="assets/quickjump.svg" width="40" alt=""> XY QuickJump Rust · 快速跳转
 
-Windows x64 文件对话框快速跳转。用 Rust、Win32、Shell COM 和 UI Automation 重写 XiaoYao 快速跳转，不需要 AutoHotkey。核心与图形界面是两个独立进程，使用同目录配置。
+**在「打开」「另存为」或「选择文件夹」时，直接跳到文件管理器里已经打开的目录。** 不用复制路径，也不用从盘符重新逐级展开。支持 Windows x64，无需安装 AutoHotkey、.NET 或 Rust。
 
-Rust 重构作者：**zixuan203344**。原版作者：逍遥（[XiaoYao 快速跳转](https://github.com/lch319/XiaoYao_QuickJump)）。可在「关于」中查看当前版本及使用统计。
+[下载 Windows x64 便携版](https://github.com/zixuan203344/XY_QuickJump_Rust/releases/latest) · [版本记录](https://github.com/zixuan203344/XY_QuickJump_Rust/releases) · [反馈问题](https://github.com/zixuan203344/XY_QuickJump_Rust/issues) · [编译与打包](#构建与发布)
+
+## 快速开始
+
+1. 从最新正式版的 **Assets** 下载 `XY_QuickJump_Rust-v0.2.2-windows-x64.zip`，不要选 `Source code`。解压到有写权限的目录，保留 `plugin` 子目录。
+2. 运行 `xy-quickjump.exe`，它会启动同目录的后台核心。在资源管理器里打开一个目录，然后在应用中打开文件对话框。
+3. 按 **Ctrl+F** 跳到最近活动的文件管理器目录。想选其他位置时，在跟随窗口中搜索，鼠标移到目标行后按 **回车** 或 **中键**。例如，选中 A 后滑到 B 再按回车，就会进入 B。
+
+| 操作 | 适用场景 |
+| --- | --- |
+| `Ctrl+F` | 文件对话框内一键跳转；仅运行核心时也可用 |
+| `Ctrl+D` | 呼出跟随窗口，或聚焦已有的搜索框 |
+| `Ctrl+G` | 打开快速菜单，用数字或字母选择路径 |
+| `Shift` / `Ctrl` + 选择 | 分别为复制路径、在资源管理器打开 |
+| 右键路径 | 维护常用路径、设置默认目录 |
+
+## 界面预览
+
+| 现代 · 深色 | 经典 · 浅色 |
+| :---: | :---: |
+| ![现代跟随窗口，常用目录与多行分组](docs/screenshots/modern.png) | ![经典跟随窗口，名称与路径分列](docs/screenshots/classic.png) |
+
+**外观和实时预览** · 选择主题、字体和颜色，旁边的只读面板会立即显示修改效果。
+
+![外观设置与停靠的实时预览](docs/screenshots/appearance.png)
+
+<details>
+<summary>关于、项目地址与更新提示</summary>
+
+![关于页面：版本、作者、GitHub 和检查更新](docs/screenshots/about.png)
+
+</details>
+
+## 升级与更新提示
+
+在 **设置 → 关于** 点击带 GitHub 图标的地址打开本仓库。「检查更新」仅在点击时访问 GitHub 的最新正式版地址，显示版本比较结果，不会自动下载、安装或上传个人配置。检查失败时可直接点「下载与日志」。
+
+升级时先退出托盘程序；如果只运行后台，执行 `.\xy-quickjump-core.exe --stop`。备份 `个人配置.ini` 和 `ICO\历史跳转.ini`，再将新版两个 EXE 和 `plugin` 一起解压覆盖到原目录。不要同时运行两版，以免争用热键。
 
 ## 选择运行方式
 
@@ -29,18 +66,16 @@ Rust 重构作者：**zixuan203344**。原版作者：逍遥（[XiaoYao 快速�
 
 依赖已缓存时可运行 `.\package.ps1 -Offline`。只构建核心：`cargo build --release --locked --bin xy-quickjump-core`。运行 `cargo test --locked` 执行单元测试。
 
-## 操作
+## 跟随窗口与自动跳转
 
-1. 在文件管理器打开目标目录，再打开任意支持的文件对话框。`Ctrl+F` 选取最近活动的文件管理器路径；`Ctrl+G` 弹出菜单；`Ctrl+D` 显示跟随窗口或聚焦已有搜索框。后两个热键仅在图形程序运行时注册。
-2. 菜单支持数字和字母加速键。按住 `Shift` 选择复制路径，按住 `Ctrl` 选择在资源管理器中打开。全局热键默认留空，可另设为在普通窗口中复制或打开。
-3. 面板按当前打开、常用、历史、全部、DO 收藏及自定义分组浏览。在「设置 → 顶部按钮 → 分组按钮布局」选择「单行模式」（默认，放不下时左右滚动）或「多行模式」（随窗口宽度自动换行，不显示左右箭头）。保存后已打开的面板同步更新。输入关键词过滤，回车或双击执行；右键维护常用和默认路径。Everything 不可用时仍可本地过滤。
-4. 在「自动与跳转」分别设置弹出、默认目录与跳转方式。自动跳到文件管理器路径开启时只取活动路径，无可用管理器则不跳；否则可用历史首条或固定默认目录。程序屏蔽同时禁用热键与自动动作，窗口黑名单仅排除自动动作。
+- **路径分组**：当前打开、常用、历史、全部、DO 收藏及自定义分组。「设置 → 顶部按钮 → 分组按钮布局」可选单行滚动或多行自动换行。输入关键词过滤，回车或双击执行。Everything 不可用时仍可本地过滤。
+- **自动与跳转**：分别设置弹出、默认目录与跳转方式。自动跳到文件管理器路径开启时只取活动路径，无可用管理器则不跳；否则可用历史首条或固定默认目录。全局热键默认留空，可另设为在普通窗口中复制或打开。
 
 **悬停跳转**：在跟随窗口中，将鼠标移到路径项上按中键或回车即可直接跳转，无需先选中。已选中 A 再移到 B 时，回车跳转到 B。鼠标移出列表后，面板内的回车使用选中项；用方向键重新选择后也按键盘选择执行。中键点击空白处无动作。全局面板没有关联的文件对话框，中键和回车均按全局设置复制或打开路径。
 
 在「设置 → 外观」点击「选色」或输入六位十六进制颜色，字体可以从系统字体列表选择，也可输入名称前缀自动补全。留空恢复默认。数值框支持上下箭头和鼠标滚轮，每格增减 1，按住 `Ctrl` 每格增减 5。多行编辑区只在内容超出时显示对应方向的滚动条。
 
-### v0.2.1 行为说明
+### 运行与故障排查
 
 - 同一目录、同一版本共用一个后台。不同目录或版本的启动、重载和停止命令相互隔离。两个 EXE 应配套更新；Windows 全局快捷键依然不能重复占用。
 - 只有确认目标对话框已导航到目标目录或目标路径控件确已设置后，才写入历史。若加载目录期间切到其他应用，返回原窗口可重新触发自动动作。
@@ -108,4 +143,9 @@ ahk_exe QQ.exe=D:\接收文件
 - 「设置 → 搜索」默认自动识别正在运行的 Everything，在其安装目录和 SDK 子目录查找 `Everything64.dll`，找不到时使用程序旁的 `plugin\Everything64.dll`。自动模式显示实际路径，但不把本机路径写死在配置中。
 - 可点击「浏览」或填写本机 `Everything64.dll` 的绝对路径，保存后优先使用该文件。点击「自动识别」或清空路径可恢复自动模式。DLL 是 SDK，不是 Everything 主程序；仍需启动 Everything。1.5a 可将 `alpha_instance` 设为 `false`。SDK、实例或查询不可用时保留本地过滤结果。
 - 标准、旧式、目录树和 WPS 自绘对话框采用不同导航策略。特殊窗口可通过规则补充，实际支持取决于应用暴露的控件、目录可访问性及双方权限。跳转异常时检查权限和路径，或切换跳转方式。自定义窗口规则不保证每种私有控件都能操作。
-- `assets/get_tabs.lua`、`assets/Everything64.dll` 沿用原项目资源。Everything SDK 属于 [voidtools](https://www.voidtools.com/support/everything/sdk/)。WPS 适配使用 Windows UI Automation API，不加载原 AHK UIA 库。迁移范围与验收见 [PLAN.md](PLAN.md)。
+
+## 作者与致谢
+
+- **Rust 重构：[zixuan203344](https://github.com/zixuan203344)**。用 Rust、Win32、Shell COM 和 UI Automation 重构桌面交互与跳转逻辑，将后台核心与图形界面拆成独立进程。[迁移范围与设计](PLAN.md)
+- **原版作者：逍遥**，原项目 [XiaoYao 快速跳转](https://github.com/lch319/XiaoYao_QuickJump)。`assets/get_tabs.lua`、`assets/Everything64.dll` 沿用原项目资源。Everything SDK 来自 [voidtools](https://www.voidtools.com/support/everything/sdk/)。
+- 关于页的 GitHub 标志取自 [GitHub Octicons](https://github.com/primer/octicons/blob/main/icons/mark-github-24.svg)，[MIT 许可](assets/github.LICENSE)。

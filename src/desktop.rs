@@ -38,6 +38,10 @@ pub fn open(path: &Path) -> Result<()> {
     ensure!(path.is_dir(), "目录不存在：{}", path.display());
     shell("open", path)
 }
+pub fn open_url(url: &'static str) -> Result<()> {
+    shell("open", Path::new(url))
+}
+
 fn shell(verb: &str, path: &Path) -> Result<()> {
     unsafe {
         let code = ShellExecuteW(

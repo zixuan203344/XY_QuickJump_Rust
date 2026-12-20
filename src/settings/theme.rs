@@ -190,7 +190,16 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
         || color
         || matches!(
             id,
-            BROWSE | ADD | PICK_ALLOW | PICK_BLOCK | SDK_AUTO | SDK_BROWSE
+            BROWSE
+                | ADD
+                | PICK_ALLOW
+                | PICK_BLOCK
+                | SDK_AUTO
+                | SDK_BROWSE
+                | about::GITHUB
+                | about::ORIGINAL
+                | about::CHECK
+                | about::RELEASES
         )
         || (RECORD..RECORD + 6).contains(&id))
     {
@@ -281,7 +290,35 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
         );
         r.left += px(hwnd, 19);
     }
-    text(dc, child, r, ink, if nav { DT_LEFT } else { DT_CENTER });
+    if id == about::GITHUB {
+        let size = px(hwnd, 22);
+        let icon = LoadImageW(
+            GetModuleHandleW(null()),
+            2 as _,
+            IMAGE_ICON,
+            size,
+            size,
+            LR_SHARED,
+        );
+        DrawIconEx(
+            dc,
+            px(hwnd, 12),
+            (r.bottom - size) / 2,
+            icon,
+            size,
+            size,
+            0,
+            null_mut(),
+            DI_NORMAL,
+        );
+        r.left += px(hwnd, 44);
+    }
+    let align = if nav || id == about::GITHUB {
+        DT_LEFT
+    } else {
+        DT_CENTER
+    };
+    text(dc, child, r, ink, align);
     if state & CDIS_FOCUS != 0
         && SendMessageW(child, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0
     {

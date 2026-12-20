@@ -427,13 +427,13 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
         )],
         Page::About => &[(
             "",
-            "XY QuickJump Rust · 项目与作者、使用统计",
+            "XY QuickJump Rust · 作者、GitHub、检查更新与统计",
             concat!(
                 "版本 ",
                 env!("CARGO_PKG_VERSION"),
                 " 重构作者 ",
                 env!("CARGO_PKG_AUTHORS"),
-                " 逍遥 自动弹出常驻窗口次数 自动弹出菜单计数 手动弹出计数"
+                " 逍遥 项目 仓库 发布 下载 新版本 更新日志 自动弹出常驻窗口次数 自动弹出菜单计数 手动弹出计数"
             ),
         )],
     }

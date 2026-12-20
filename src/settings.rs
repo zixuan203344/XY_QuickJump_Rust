@@ -1,4 +1,5 @@
 //! One working copy shared by the structured pages and the complete INI editor.
+mod about;
 mod layout;
 mod pages;
 mod persistence;
@@ -272,6 +273,7 @@ pub fn show(cfg: &Config, about: bool) -> Result<bool> {
             widgets: widgets::Widgets::default(),
             preview: None,
             search: search::Search::default(),
+            update: about::Update::default(),
             layout: Rc::new(layout::Layout::default()),
         };
         SetWindowTextW(hwnd, wide(TITLE).as_ptr());
@@ -301,6 +303,7 @@ struct Form {
     preview: Option<Preview>,
     layout: Rc<layout::Layout>,
     search: search::Search,
+    update: about::Update,
 }
 
 impl Drop for Form {
@@ -852,6 +855,10 @@ impl Form {
                 _ => {}
             }
             if msg.hwnd == self.hwnd {
+                if msg.message == WM_TIMER && msg.wParam == about::TIMER {
+                    self.update.poll(self.hwnd);
+                    continue;
+                }
                 if msg.message == PREVIEW_CHANGED {
                     let changed = self
                         .fields
@@ -1010,6 +1017,11 @@ impl Form {
                 }
                 _ if (widgets::PICK..widgets::PICK + 4).contains(&id) => self.pick_color(id),
                 SDK_AUTO => self.detect_sdk(),
+                about::GITHUB | about::ORIGINAL | about::RELEASES | about::CHECK => {
+                    if let Err(e) = self.update.action(self.hwnd, id) {
+                        self.error(&format!("{e:#}"));
+                    }
+                }
                 BROWSE | ADD | SDK_BROWSE => {
                     if let Err(e) = self.browse(id) {
                         self.error(&format!("无法选择路径：{e}"));

@@ -585,43 +585,7 @@ impl Form {
                     [176, 378, 551, 24],
                 )?;
             }
-            Page::About => {
-                self.section(
-                    concat!("XY QuickJump Rust    v", env!("CARGO_PKG_VERSION")),
-                    12,
-                )?;
-                self.label(
-                    "在「打开」「另存为」或「选择文件夹」时，直接跳到文件管理器中的目录。\r\n也可以从常用路径和历史记录中选择，或使用 Everything 搜索本机文件。\r\n采用 Rust 和 Windows 原生界面重构，后台核心可独立运行，无需 AutoHotkey。",
-                    [176,45,551,78],
-                )?;
-                self.section("项目与作者", 134)?;
-                self.caption("Rust 重构作者", 176, 164, 112)?;
-                self.caption(env!("CARGO_PKG_AUTHORS"), 288, 164, 439)?;
-                self.caption("原版作者", 176, 195, 112)?;
-                self.caption("逍遥", 288, 195, 439)?;
-                self.caption("原版项目", 176, 226, 112)?;
-                self.label(
-                    "https://github.com/lch319/XiaoYao_QuickJump",
-                    [288, 230, 439, 22],
-                )?;
-                self.section("使用统计", 269)?;
-                let panel = i64::from(cfg.num("自动弹出常驻窗口次数", 0));
-                let menu = i64::from(cfg.num("自动弹出菜单计数", 0));
-                let manual = i64::from(cfg.num("手动弹出计数", 0));
-                for (label, count, x, y) in [
-                    ("自动弹出跟随窗口", panel, 176, 299),
-                    ("自动弹出菜单", menu, 460, 299),
-                    ("手动呼出", manual, 176, 331),
-                    ("合计", panel + menu + manual, 460, 331),
-                ] {
-                    self.caption(label, x, y, 145)?;
-                    self.label(&format!("{count} 次"), [x + 146, y + 4, 118, 23])?;
-                }
-                self.label(
-                    "配置文件位于程序目录。可在「高级配置」中查看和修改完整内容。",
-                    [176, 377, 551, 24],
-                )?;
-            }
+            Page::About => self.about(cfg)?,
         }
         Ok(())
     }

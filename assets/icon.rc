@@ -1,4 +1,6 @@
 1 ICON "assets/quickjump.ico"
+2 ICON "assets/github.ico"
+3 RCDATA "assets/github.LICENSE"
 #define QJ_FILENAME "xy-quickjump.exe"
 #define QJ_DESCRIPTION "XY QuickJump Rust - Desktop"
 #include "assets/version.rc2"
