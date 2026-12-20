@@ -55,7 +55,7 @@ fn layout(
     let right = work.right.min(client.right);
     let column = RECT {
         left: (right - size.cx - px(16))
-            .max(client.left + form_px(crate::settings::WIDTH))
+            .max(client.left + form_px(crate::popup::SETTINGS_WIDTH))
             .max(work.left),
         top: (client.top + form_px(12)).max(work.top),
         right: right - px(8),

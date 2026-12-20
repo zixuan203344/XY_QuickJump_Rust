@@ -1,4 +1,14 @@
-//! Shared data and navigation services; no dependency on the graphical frontend.
+//! Shared navigation and on-demand path controls. Settings and the updater
+//! live in the graphical executable, not in the background process.
+mod availability;
+pub mod desktop;
+pub mod icon;
+mod menu;
+pub mod palette;
+mod panel;
+pub mod popup;
+use popup::Groups;
+use target::Target;
 pub mod config;
 pub mod dialog;
 pub mod path_task;

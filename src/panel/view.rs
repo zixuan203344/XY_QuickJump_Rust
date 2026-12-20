@@ -5,7 +5,7 @@ use crate::palette::{self, mix};
 use model::title;
 
 fn color(text: &str, fallback: u32) -> u32 {
-    crate::colorref(text).unwrap_or(fallback)
+    palette::colorref(text).unwrap_or(fallback)
 }
 
 #[derive(PartialEq, Eq)]

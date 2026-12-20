@@ -9,7 +9,6 @@ mod theme;
 mod widgets;
 
 use crate::palette::{self, PALETTES};
-use crate::panel::Preview;
 use crate::sources::everything::sdk;
 use crate::{
     config::{hotkey, Config},
@@ -40,9 +39,9 @@ use windows_sys::{
         },
     },
 };
+use xy_quickjump::popup::{Preview, SettingsExit as Exit, SETTINGS_WIDTH as WIDTH};
 
 const TITLE: &str = "XiaoYao 快速跳转 · 设置";
-pub(crate) const WIDTH: i32 = 748;
 unsafe fn preview_inset(hwnd: HWND) -> i32 {
     Preview::inset(hwnd)
 }
@@ -248,13 +247,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     1
 }
 
-pub enum Exit {
-    Cancelled,
-    Saved,
-    Updating,
-}
-
-pub fn show(cfg: Config, about: bool, applied: impl FnMut() -> Result<()>) -> Result<Exit> {
+pub fn show(cfg: Config, about: bool, applied: &mut dyn FnMut() -> Result<()>) -> Result<Exit> {
     unsafe {
         let _controls = widgets::Controls::load()?;
         let template = Template {

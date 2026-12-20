@@ -1,3 +1,4 @@
+use crate::GUI_CLASS as CLASS;
 use crate::{config::Config, wide, Target};
 use anyhow::{ensure, Result};
 use std::{
@@ -11,7 +12,6 @@ use windows_sys::Win32::{
     System::{DataExchange::*, LibraryLoader::*, Memory::*, Registry::*, Threading::*},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
-use xy_quickjump::GUI_CLASS as CLASS;
 
 pub const TRAY: u32 = WM_APP + 1;
 pub const SETTINGS: u32 = WM_APP + 2;
@@ -38,6 +38,16 @@ pub fn open(path: &Path) -> Result<()> {
     ensure!(path.is_dir(), "目录不存在：{}", path.display());
     shell("open", path)
 }
+pub(crate) fn open_settings() -> Result<()> {
+    let gui = crate::home().join("xy-quickjump.exe");
+    if gui.is_file() {
+        std::process::Command::new(gui).arg("--settings").spawn()?;
+        Ok(())
+    } else {
+        shell("open", &crate::home().join("个人配置.ini"))
+    }
+}
+
 pub fn open_url(url: &'static str) -> Result<()> {
     shell("open", Path::new(url))
 }

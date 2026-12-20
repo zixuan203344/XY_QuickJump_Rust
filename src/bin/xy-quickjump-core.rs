@@ -3,7 +3,7 @@
 use anyhow::{ensure, Result};
 use std::{
     collections::HashMap,
-    env, fs, io,
+    env, fs,
     mem::zeroed,
     ptr::{null, null_mut},
     time::{Duration, Instant, SystemTime},
@@ -15,11 +15,12 @@ use windows_sys::Win32::{
         Ole::{OleInitialize, OleUninitialize},
         Threading::CreateMutexW,
     },
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 use xy_quickjump::{
     config::{hotkey, Config},
     path_task::PathTask,
+    popup::PopupHost,
     target::Target,
     *,
 };
@@ -27,6 +28,8 @@ use xy_quickjump::{
 struct Monitor {
     hwnd: HWND,
     gui: HWND,
+    popup: Option<PopupHost>,
+    take_over: bool,
     keys: Vec<i32>,
     cfg: Config,
     modified: Option<SystemTime>,
@@ -47,6 +50,8 @@ impl Monitor {
         Ok(Self {
             hwnd,
             gui: window(&GUI_CLASS),
+            popup: None,
+            take_over: false,
             keys: vec![],
             cfg: Config::load()?,
             modified: stamp(),
@@ -78,11 +83,24 @@ impl Monitor {
         self.local = false;
     }
     fn reload(&mut self) -> Result<()> {
+        let was_background = self.background();
         self.cfg = Config::load()?;
         self.modified = stamp();
         self.gui = window(&GUI_CLASS);
+        if !self.background() {
+            // The desktop controller restores open panels from 常驻窗口.dat.
+            self.popup = None;
+            self.take_over = false;
+        } else if !was_background {
+            // Restore existing panels after the GUI exits. Keep `seen` so
+            // switching mode never repeats auto-navigation or an auto-menu.
+            self.take_over = true;
+        }
         self.reset();
         Ok(())
+    }
+    fn background(&self) -> bool {
+        self.cfg.on("只保留核心后台", false)
     }
     fn bind(&mut self) {
         self.unbind();
@@ -96,7 +114,7 @@ impl Monitor {
             &[(4, "菜单全局热键"), (5, "常驻窗口全局热键")][..]
         };
         for &(id, key) in keys {
-            if id != 2 && self.gui.is_null() {
+            if id != 2 && self.gui.is_null() && !self.background() {
                 continue;
             }
             if let Some((mods, vk)) = hotkey(self.cfg.get(key, "")) {
@@ -111,17 +129,29 @@ impl Monitor {
             }
         }
     }
-    fn send(&self, id: usize, hwnd: HWND) {
-        if !self.gui.is_null() {
+    fn send(&mut self, id: usize, hwnd: HWND) -> Result<()> {
+        if self.background() {
+            // Ctrl+F has already navigated. It needs no visible surface.
+            if id != 2 {
+                let popup = self
+                    .popup
+                    .get_or_insert_with(|| PopupHost::background(self.hwnd, self.cfg.clone()));
+                popup.event(id, hwnd)?;
+            }
+        } else if !self.gui.is_null() {
             unsafe {
                 let mut pid = 0;
                 GetWindowThreadProcessId(self.gui, &mut pid);
                 if pid != 0 {
                     AllowSetForegroundWindow(pid);
-                    PostMessageW(self.gui, EVENT, id, hwnd as isize);
+                    ensure!(
+                        PostMessageW(self.gui, EVENT, id, hwnd as isize) != 0,
+                        "发送跳转窗口请求失败"
+                    );
                 }
             }
         }
+        Ok(())
     }
     fn error(&self, why: &str) {
         let _ = fs::write(home().join("核心错误.log"), why);
@@ -153,8 +183,7 @@ impl Monitor {
             }
             return Ok(());
         }
-        self.send(id, t.hwnd);
-        Ok(())
+        self.send(id, t.hwnd)
     }
     fn tick(&mut self) -> Result<()> {
         if !self.gui.is_null() && unsafe { IsWindow(self.gui) } == 0 {
@@ -179,6 +208,20 @@ impl Monitor {
         }
         if self.paused {
             return Ok(());
+        }
+        if self.take_over && self.gui.is_null() {
+            self.take_over = false;
+            if home().join("常驻窗口.dat").is_file() {
+                let mut popup = PopupHost::background(self.hwnd, self.cfg.clone());
+                popup.restore()?;
+                self.popup = Some(popup);
+            }
+        }
+        if let Some(popup) = &mut self.popup {
+            popup.tick()?;
+            if popup.idle() {
+                self.popup = None;
+            }
         }
         let hwnd = unsafe { GetForegroundWindow() };
         let changed = self.foreground != hwnd;
@@ -224,14 +267,13 @@ impl Monitor {
             }
             let result = result.and_then(|path| jump(t, &path, &self.cfg));
             if !automatic {
-                self.send(2, hwnd);
+                self.send(2, hwnd)?;
                 return result;
             }
             if let Err(e) = result {
                 self.error(&e.to_string());
             }
-            self.finish_auto(hwnd, t.pid);
-            return Ok(());
+            return self.finish_auto(hwnd, t.pid);
         }
         if !self.local
             || self.auto_excluded
@@ -259,30 +301,36 @@ impl Monitor {
                 Err(e) => self.error(&e.to_string()),
             }
         }
-        self.finish_auto(hwnd, t.pid);
-        Ok(())
+        self.finish_auto(hwnd, t.pid)
     }
 
-    fn finish_auto(&mut self, hwnd: HWND, pid: u32) {
+    fn finish_auto(&mut self, hwnd: HWND, pid: u32) -> Result<()> {
         // A focus change during source discovery, metadata or navigation must
         // not consume a window's one automatic action.
         if unsafe { GetForegroundWindow() } != hwnd {
-            return;
-        }
-        if self.cfg.on("自动弹出常驻窗口", true) || self.cfg.on("自动弹出菜单", false)
-        {
-            self.send(0, hwnd);
+            return Ok(());
         }
         self.seen.insert(hwnd, pid);
+        if self.cfg.on("自动弹出常驻窗口", true) || self.cfg.on("自动弹出菜单", false)
+        {
+            self.send(0, hwnd)?;
+        }
+        Ok(())
     }
     fn run(&mut self) -> Result<()> {
         unsafe {
             let mut msg = zeroed();
-            loop {
-                match GetMessageW(&mut msg, null_mut(), 0, 0) {
-                    0 => return Ok(()),
-                    -1 => return Err(io::Error::last_os_error().into()),
-                    _ => {}
+            while popup::next_message(self.popup.as_ref(), &mut msg)? {
+                // Panel Return hotkeys, WM_CLOSE and edit messages must not
+                // be mistaken for commands addressed to the hidden monitor.
+                if msg.hwnd != self.hwnd {
+                    if let Some(popup) = &mut self.popup {
+                        popup.dispatch(&msg);
+                    } else {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    continue;
                 }
                 let result = match msg.message {
                     WM_TIMER => self.tick(),
@@ -308,6 +356,7 @@ impl Monitor {
                     self.error(&format!("{e:#}"));
                 }
             }
+            Ok(())
         }
     }
 }
@@ -382,7 +431,11 @@ fn run() -> Result<()> {
     }
 }
 fn main() {
+    if let Some(code) = sources::everything::worker_exit_code() {
+        std::process::exit(code);
+    }
     unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         if OleInitialize(null()) < 0 {
             std::process::exit(1);
         }

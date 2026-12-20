@@ -1,6 +1,21 @@
 //! Matching light and dark colors for the jump panel and the settings accents.
 
 use crate::config::Config;
+
+pub fn colorref(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = text
+        .strip_prefix('#')
+        .or_else(|| text.strip_prefix("0x"))
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16)
+        .ok()
+        .map(|rgb| rgb.swap_bytes() >> 8)
+}
 use windows_sys::{
     core::w,
     Win32::{
@@ -155,7 +170,7 @@ impl Palette {
 }
 
 pub fn menu_color(cfg: &Config) -> Option<u32> {
-    crate::colorref(cfg.get("菜单背景颜色", "")).or_else(|| {
+    colorref(cfg.get("菜单背景颜色", "")).or_else(|| {
         let theme = selected(cfg);
         (theme.name != DEFAULT).then(|| theme.menu())
     })
