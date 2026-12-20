@@ -50,6 +50,7 @@ use windows_sys::{
 #[derive(Debug)]
 pub enum Action {
     Close,
+    Failed(String),
     Execute(String),
     Copy(String),
     Paste(String),
@@ -93,6 +94,7 @@ struct Ui {
     open_search: Cell<bool>,
     events: RefCell<VecDeque<Action>>,
     closed: Cell<bool>,
+    failure: Cell<Option<String>>,
     destroyed: Cell<bool>,
     theme_changed: Cell<bool>,
     tip_changed: Cell<bool>,
@@ -227,6 +229,7 @@ impl Panel {
                 open_search: Cell::new(false),
                 events: RefCell::new(VecDeque::new()),
                 closed: Cell::new(false),
+                failure: Cell::new(None),
                 destroyed: Cell::new(false),
                 theme_changed: Cell::new(false),
                 tip_changed: Cell::new(false),
@@ -340,7 +343,7 @@ impl Panel {
 
     pub fn tick(&mut self) -> Option<Action> {
         if self.ui.closed.get() || !self.ui.sync_position(false) {
-            return Some(Action::Close);
+            return Some(self.ui.failure.take().map_or(Action::Close, Action::Failed));
         }
         if self.ui.theme_changed.replace(false) {
             self.ui.restyle(unsafe { GetDpiForWindow(self.ui.hwnd) });
@@ -373,6 +376,9 @@ impl Panel {
 
     pub fn message(&mut self, msg: &MSG) -> bool {
         let ui = &self.ui;
+        if ui.closed.get() {
+            return false;
+        }
         if msg.hwnd != ui.hwnd
             && msg.hwnd != ui.edit
             && !ui.dropdown.get().is_some_and(|d| msg.hwnd == d.hwnd)
@@ -462,6 +468,42 @@ fn client(hwnd: HWND, mut p: POINT) -> POINT {
 }
 
 impl Ui {
+    // Never unwind into a Win32 callback. Retire only this panel, and report
+    // the fault from the host timer rather than reentering a window procedure.
+    fn callback<T: Default>(&self, work: impl FnOnce() -> T) -> T {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            Ok(value) => value,
+            Err(payload) => {
+                self.closed.set(true);
+                self.target_drag.set(false);
+                let detail = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("未知异常");
+                self.failure
+                    .set(Some(format!("跳转窗口异常，已关闭该面板：{detail}")));
+                T::default()
+            }
+        }
+    }
+
+    unsafe fn paint(&self, hwnd: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut ps);
+        // Pair BeginPaint/EndPaint even if rendering fails mid-frame.
+        self.callback(|| {
+            self.surface(hwnd).borrow_mut().paint(
+                dc,
+                &self.data.borrow(),
+                hwnd == self.hwnd && GetFocus() == self.edit,
+                self.global,
+                self.preview.is_some(),
+            );
+        });
+        EndPaint(hwnd, &ps);
+    }
+
     fn push(&self, action: Action) {
         // A hover-opened list deliberately leaves focus in the picker. Once
         // the user commits a row, use the same focus handoff as a button click:
@@ -1168,10 +1210,34 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     }
     Rc::increment_strong_count(raw);
     let ui = Rc::from_raw(raw);
+    if msg == WM_NCDESTROY {
+        if ui.hover_enter.replace(false) {
+            UnregisterHotKey(hwnd, 1);
+        }
+        if ui.dropdown.get().is_some() {
+            UnregisterHotKey(hwnd, 2);
+        }
+        ui.destroyed.set(true);
+        ui.closed.set(true);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(Rc::from_raw(raw));
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+    if ui.closed.get() {
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+    if msg == WM_PAINT {
+        ui.paint(hwnd);
+        return 0;
+    }
+    ui.callback(|| panel_message(&ui, hwnd, msg, w, l))
+}
+
+unsafe fn panel_message(ui: &Ui, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if let Some(dock) = &ui.preview {
         match msg {
             preview::DOCK => {
-                dock.place(&ui);
+                dock.place(ui);
                 return 0;
             }
             WM_NCHITTEST => return HTTRANSPARENT as isize,
@@ -1183,33 +1249,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     }
     match msg {
         WM_CLOSE => ui.closed.set(true),
-        WM_NCDESTROY => {
-            if ui.hover_enter.replace(false) {
-                UnregisterHotKey(hwnd, 1);
-            }
-            if ui.dropdown.get().is_some() {
-                UnregisterHotKey(hwnd, 2);
-            }
-            ui.destroyed.set(true);
-            ui.closed.set(true);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Rc::from_raw(raw));
-            return DefWindowProcW(hwnd, msg, w, l);
-        }
         WM_ERASEBKGND => return 1,
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut ps);
-            let focused = GetFocus() == ui.edit;
-            ui.view.borrow_mut().paint(
-                dc,
-                &ui.data.borrow(),
-                focused,
-                ui.global,
-                ui.preview.is_some(),
-            );
-            EndPaint(hwnd, &ps);
-        }
         WM_SIZE => ui.resize(),
         WM_MOVE => ui.place_list(),
         WM_SHOWWINDOW if w == 0 => {
@@ -1290,6 +1330,34 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         _ => return ui.pointer_message(hwnd, msg, w, l),
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reentrant_resize_retires_only_the_faulting_panel() {
+        let cfg = Config::from_text("[基础配置]");
+        let create = || Panel::create(null_mut(), false, &cfg, vec![], true).unwrap();
+        let mut panel = create();
+        let other = create();
+        // Simulate a synchronous size notification during a layout borrow.
+        let layout = panel.ui.view.borrow_mut();
+        unsafe {
+            SendMessageW(panel.hwnd(), WM_SIZE, 0, 0);
+        }
+        drop(layout);
+        assert!(
+            matches!(panel.tick(), Some(Action::Failed(reason)) if reason.contains("跳转窗口异常"))
+        );
+        drop(panel);
+        unsafe {
+            assert_ne!(IsWindow(other.hwnd()), 0);
+            SendMessageW(other.hwnd(), WM_SIZE, 0, 0);
+        }
+        assert!(!other.ui.closed.get());
+    }
 }
 
 struct Tooltip {

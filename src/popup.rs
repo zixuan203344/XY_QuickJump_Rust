@@ -619,8 +619,20 @@ impl PopupHost {
         let t = p.target.clone();
         let global = p.global;
         let cmd = match action {
-            Action::Close => {
+            Action::Close | Action::Failed(_) => {
                 self.panels.swap_remove(i);
+                if let Action::Failed(reason) = action {
+                    if self
+                        .pending_action
+                        .as_ref()
+                        .and_then(|a| a.target.as_ref())
+                        .is_some_and(|target| target.hwnd == t.hwnd)
+                    {
+                        self.pending_action = None;
+                    }
+                    self.remember()?;
+                    anyhow::bail!(reason);
+                }
                 return self.remember();
             }
             Action::Search(q) => {

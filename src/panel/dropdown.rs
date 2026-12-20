@@ -92,22 +92,15 @@ unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     }
     Rc::increment_strong_count(raw);
     let ui = Rc::from_raw(raw);
-    let Some(list) = ui.dropdown.get() else {
+    if ui.dropdown.get().is_none() || ui.closed.get() {
         return DefWindowProcW(hwnd, msg, w, l);
-    };
+    }
     match msg {
         WM_ERASEBKGND => return 1,
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut ps);
-            list.view
-                .borrow_mut()
-                .paint(dc, &ui.data.borrow(), false, false, false);
-            EndPaint(hwnd, &ps);
-        }
-        WM_CLOSE => ui.collapse(),
-        _ => return ui.pointer_message(hwnd, msg, w, l),
+        WM_PAINT => ui.paint(hwnd),
+        WM_CLOSE => ui.callback(|| ui.collapse()),
+        _ => return ui.callback(|| ui.pointer_message(hwnd, msg, w, l)),
     }
     0
 }

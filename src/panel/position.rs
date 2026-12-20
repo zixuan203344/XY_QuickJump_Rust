@@ -37,16 +37,18 @@ impl MovementHook {
             if hwnd != ui.target || ui.closed.get() {
                 return;
             }
-            match event {
-                EVENT_SYSTEM_MOVESIZESTART => {
-                    ui.target_drag.set(true);
-                    // WinEvent callbacks alone need not release GetMessage.
-                    PostMessageW(ui.hwnd, WM_NULL, 0, 0);
+            ui.callback(|| {
+                match event {
+                    EVENT_SYSTEM_MOVESIZESTART => {
+                        ui.target_drag.set(true);
+                        // WinEvent callbacks alone need not release GetMessage.
+                        PostMessageW(ui.hwnd, WM_NULL, 0, 0);
+                    }
+                    EVENT_SYSTEM_MOVESIZEEND => ui.finish_drag(),
+                    _ => {}
                 }
-                EVENT_SYSTEM_MOVESIZEEND => ui.finish_drag(),
-                _ => {}
-            }
-            ui.sync_position(true);
+                ui.sync_position(true);
+            });
         }
         let target = ui.target;
         if target.is_null() {

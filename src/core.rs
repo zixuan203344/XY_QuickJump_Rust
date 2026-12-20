@@ -4,7 +4,9 @@ use anyhow::{ensure, Result};
 use std::{
     collections::HashMap,
     env, fs,
+    io::Write,
     mem::zeroed,
+    panic::{catch_unwind, AssertUnwindSafe},
     ptr::{null, null_mut},
     time::{Duration, Instant, SystemTime},
 };
@@ -13,6 +15,10 @@ use windows_sys::Win32::{
     System::{
         LibraryLoader::GetModuleHandleW,
         Ole::{OleInitialize, OleUninitialize},
+        Recovery::{
+            RegisterApplicationRestart, UnregisterApplicationRestart, RESTART_NO_PATCH,
+            RESTART_NO_REBOOT,
+        },
         Threading::CreateMutexW,
     },
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
@@ -24,6 +30,28 @@ use xyjump::{
     target::Target,
     *,
 };
+
+// Keep lifecycle evidence separate from the last error consumed by the GUI.
+// No paths, window titles or search text belong in the lifecycle log.
+fn lifecycle(event: &str) {
+    let path = home().join("核心运行.log");
+    let rotate = fs::metadata(&path).is_ok_and(|m| m.len() >= 64 * 1024);
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!rotate)
+        .truncate(rotate)
+        .open(path)
+    {
+        let _ = writeln!(
+            file,
+            "{} v{} PID={} {event}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            env!("CARGO_PKG_VERSION"),
+            std::process::id()
+        );
+    }
+}
 
 struct Monitor {
     hwnd: HWND,
@@ -132,7 +160,7 @@ impl Monitor {
 
     fn set_paused(&mut self, pause: bool) -> Result<()> {
         ensure!(
-            self.background() || self.gui.is_null(),
+            self.background() || self.gui.is_null() || (self.user_paused && !pause),
             "请通过托盘菜单停用或恢复快速跳转"
         );
         if self.user_paused != pause {
@@ -163,9 +191,10 @@ impl Monitor {
         Ok(())
     }
 
-    fn poll_update(&mut self) -> Result<()> {
+    // Only a successful handoff authorizes the update helper to replace us.
+    fn poll_update(&mut self) -> Result<bool> {
         let Some(task) = &self.update else {
-            return Ok(());
+            return Ok(false);
         };
         if !task.finished() {
             let status = task.status();
@@ -173,18 +202,16 @@ impl Monitor {
                 self.update_status = status;
                 notice::show(status, false);
             }
-            return Ok(());
+            return Ok(false);
         }
         match self.update.take().unwrap().finish()? {
             update::Outcome::Message(text) => notice::show(&text, false),
             update::Outcome::Ready(package) => {
                 package.launch()?;
-                unsafe {
-                    PostQuitMessage(0);
-                }
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn bind(&mut self) {
@@ -269,7 +296,6 @@ impl Monitor {
         self.send(id, t.hwnd)
     }
     fn tick(&mut self) -> Result<()> {
-        self.poll_update()?;
         if !self.gui.is_null() && unsafe { IsWindow(self.gui) } == 0 {
             self.gui = null_mut();
             self.paused = false;
@@ -398,10 +424,59 @@ impl Monitor {
         }
         Ok(())
     }
-    fn run(&mut self) -> Result<()> {
+    fn run(&mut self) -> Result<&'static str> {
+        let mut last_failure: Option<Instant> = None;
+        loop {
+            // A panic outside a native callback must not replay a partially
+            // completed jump. Discard the affected session and wait for focus
+            // to move before running automatic actions again.
+            let failure = catch_unwind(AssertUnwindSafe(|| self.pump()));
+            let repeated = last_failure.is_some_and(|at| at.elapsed() < Duration::from_secs(10));
+            let reason = match failure {
+                Ok(Ok(reason)) => return Ok(reason),
+                Ok(Err(e)) if repeated => return Err(e.context("无法恢复核心消息循环")),
+                Ok(Err(e)) => format!("读取窗口消息失败：{e:#}"),
+                Err(payload) => {
+                    let detail = payload
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| payload.downcast_ref::<&str>().copied())
+                        .unwrap_or("未知异常");
+                    format!("窗口处理异常：{detail}")
+                }
+            };
+            last_failure = Some(Instant::now());
+            self.reset();
+            self.popup = None;
+            self.take_over = false;
+            self.foreground = unsafe { GetForegroundWindow() };
+            if repeated {
+                lifecycle("连续异常，暂停自动操作");
+                self.user_paused = true;
+                self.error(&format!(
+                    "核心连续异常，已暂停自动操作。请执行 XYJumpCore.exe --resume 恢复。{reason}"
+                ));
+            } else {
+                lifecycle("窗口处理发生异常，恢复监视");
+                self.error(&format!("核心已恢复监视，已取消本次操作。{reason}"));
+            }
+        }
+    }
+
+    fn pump(&mut self) -> Result<&'static str> {
         unsafe {
             let mut msg = zeroed();
-            while popup::next_message(self.popup.as_ref(), &mut msg)? {
+            loop {
+                if !popup::next_message(self.popup.as_ref(), &mut msg)? {
+                    // A nested shell component can post WM_QUIT to our thread.
+                    // Explicit stop and updates have their own exit paths below.
+                    if IsWindow(self.hwnd) == 0 {
+                        return Ok("监视窗口已销毁");
+                    }
+                    lifecycle("收到意外 WM_QUIT，继续运行");
+                    self.error("收到意外的 WM_QUIT，核心仍在运行。");
+                    continue;
+                }
                 // Panel Return hotkeys, WM_CLOSE and edit messages must not
                 // be mistaken for commands addressed to the hidden monitor.
                 if msg.hwnd != self.hwnd {
@@ -414,7 +489,11 @@ impl Monitor {
                     continue;
                 }
                 let result = match msg.message {
-                    WM_TIMER => self.tick(),
+                    WM_TIMER => match self.poll_update() {
+                        Ok(true) => return Ok("已交接更新助手"),
+                        Ok(false) => self.tick(),
+                        Err(e) => Err(e),
+                    },
                     WM_HOTKEY => self.hotkey(msg.wParam),
                     PAUSE => {
                         self.paused = msg.wParam != 0;
@@ -434,7 +513,7 @@ impl Monitor {
                         self.seen.remove(&(msg.wParam as HWND));
                         Ok(())
                     }
-                    WM_CLOSE => return Ok(()),
+                    WM_CLOSE => return Ok("收到关闭请求 WM_CLOSE"),
                     _ => {
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
@@ -446,7 +525,6 @@ impl Monitor {
                     self.error(&format!("{e:#}"));
                 }
             }
-            Ok(())
         }
     }
 }
@@ -479,7 +557,10 @@ fn run() -> Result<()> {
         let version = arg
             .as_deref()
             .and_then(|s| s.strip_prefix("--gui-version="));
-        let request = if let Some(version) = version {
+        let recovered = arg.as_deref() == Some("--recovered");
+        let request = if recovered {
+            None
+        } else if let Some(version) = version {
             ensure!(
                 version == env!("CARGO_PKG_VERSION"),
                 "核心与图形程序版本不匹配"
@@ -490,7 +571,10 @@ fn run() -> Result<()> {
         };
         let current = window(&CORE_CLASS);
         if !current.is_null() {
-            if version.is_some() || (request.is_none() && !window(&GUI_CLASS).is_null()) {
+            if recovered
+                || version.is_some()
+                || (request.is_none() && !window(&GUI_CLASS).is_null())
+            {
                 return Ok(());
             }
             let msg = request.unwrap_or(CORE_MENU);
@@ -563,10 +647,42 @@ fn run() -> Result<()> {
         if let Err(e) = desktop::migrate_startup(&cfg) {
             notice::show(&format!("自启动项迁移失败：{e}"), true);
         }
-        let result = Monitor::new(hwnd, cfg).run();
-        DestroyWindow(hwnd);
+        let mut monitor = Monitor::new(hwnd, cfg);
+        lifecycle(if recovered {
+            "由 Windows 恢复启动"
+        } else {
+            "启动监视"
+        });
+        // Use Windows Error Reporting for native crashes, not another resident
+        // watchdog. Never opt into restarts after patching or system reboot.
+        let hr = RegisterApplicationRestart(
+            wide("--recovered").as_ptr(),
+            RESTART_NO_PATCH | RESTART_NO_REBOOT,
+        );
+        if hr < 0 {
+            monitor.error(&format!(
+                "Windows 异常恢复注册失败（{hr:#x}），核心继续运行。"
+            ));
+        }
+        if recovered {
+            monitor.error("Windows 已在异常后重新启动快速跳转核心。");
+        }
+        let result = monitor.run();
+        if hr >= 0 {
+            UnregisterApplicationRestart();
+        }
+        drop(monitor);
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        }
+        lifecycle(
+            result
+                .as_ref()
+                .copied()
+                .unwrap_or("消息循环异常停止，详见核心错误.log"),
+        );
         CloseHandle(mutex);
-        result
+        result.map(|_| ())
     }
 }
 fn main() {
@@ -591,12 +707,7 @@ fn main() {
         if let Err(e) = result {
             let message = format!("{e:#}");
             let _ = fs::write(home().join("核心错误.log"), &message);
-            if !env::args()
-                .nth(1)
-                .is_some_and(|s| s.starts_with("--gui-version="))
-            {
-                desktop::alert(&message);
-            }
+            desktop::alert(&message);
             std::process::exit(1);
         }
     }

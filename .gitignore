@@ -20,6 +20,7 @@
 **/ICO/历史跳转.ini
 常驻窗口.dat
 核心错误.log
+核心运行.log
 *.tmp
 *.bak
 
