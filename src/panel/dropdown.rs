@@ -106,11 +106,6 @@ unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 .paint(dc, &ui.data.borrow(), false, false, false);
             EndPaint(hwnd, &ps);
         }
-        WM_SIZE => {
-            let mut r = RECT::default();
-            GetClientRect(hwnd, &mut r);
-            list.view.borrow_mut().resize(r.right, r.bottom);
-        }
         WM_CLOSE => ui.collapse(),
         _ => return ui.pointer_message(hwnd, msg, w, l),
     }
@@ -170,7 +165,14 @@ impl Ui {
                 None
             }
         };
-        let x = self.view.borrow().anchor_x(button);
+        let view = self.view.borrow();
+        let x = view.anchor_x(button);
+        let offset = if button.is_some() {
+            x - size.cx / 2
+        } else {
+            view.style.px(8)
+        };
+        drop(view);
         unsafe {
             let mut bar = RECT::default();
             if GetWindowRect(self.hwnd, &mut bar) == 0 || IsWindowVisible(self.hwnd) == 0 {
@@ -178,11 +180,20 @@ impl Ui {
                 return;
             }
             let work = position::work_area(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST));
-            let left = bar.left + x - if button.is_some() { size.cx / 2 } else { 0 };
-            let Some(r) = position::dropdown_rect(work, bar, left, size) else {
+            let Some(r) = position::dropdown_rect(work, bar, bar.left + offset, size) else {
                 self.collapse();
                 return;
             };
+            let region =
+                list.view
+                    .borrow_mut()
+                    .callout_region(r, bar.left + x, r.bottom <= bar.top);
+            if let Some(region) = region {
+                if SetWindowRgn(list.hwnd, region, 0) == 0 {
+                    DeleteObject(region);
+                }
+                InvalidateRect(list.hwnd, null(), 0);
+            }
             SetWindowPos(
                 list.hwnd,
                 HWND_TOP,

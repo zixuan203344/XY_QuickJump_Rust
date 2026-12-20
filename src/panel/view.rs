@@ -1,3 +1,4 @@
+mod callout;
 mod ink;
 
 use super::*;
@@ -492,6 +493,7 @@ enum Mode {
 pub(super) struct View {
     pub style: Style,
     mode: Mode,
+    callout: Option<callout::Callout>,
     pub expanded: bool,
     has_active_path: bool,
     search_status: bool,
@@ -544,6 +546,7 @@ impl View {
         }
         Self {
             mode,
+            callout: None,
             expanded: false,
             has_active_path: false,
             search_status: false,
@@ -591,7 +594,7 @@ impl View {
     pub fn anchor_x(&self, button: Option<usize>) -> i32 {
         let l = &self.layout;
         let Some(index) = button else {
-            return l.search.x;
+            return l.search.x + l.search.w / 2;
         };
         let r = if index < l.visible {
             l.button(self.tabs[index], self.tab_offset)
@@ -609,7 +612,7 @@ impl View {
         if self.mode == Mode::Dropdown {
             return (
                 s.px(220),
-                self.row_height() + self.footer_height() + 2 * s.px(5),
+                self.row_height() + self.footer_height() + 2 * s.px(5) + callout::arrow_height(s),
             );
         }
         let lines = if s.modern {
@@ -666,7 +669,7 @@ impl View {
         let row = self.row_height();
         let inset = 2 * s.px(5);
         let max = s.px(360);
-        let mut fixed = inset + self.footer_height();
+        let mut fixed = inset + self.footer_height() + callout::arrow_height(s);
         let vertical = self.count > (max - fixed) / row;
         let needed = self.extent + inset + if vertical { self.bar_width() } else { 0 };
         let cx = needed.max(self.line * 22).clamp(s.px(365), s.px(480));
@@ -783,11 +786,18 @@ impl View {
             return;
         }
         let foot = self.footer_height();
-        l.foot = Area::new(0, h - foot, w, foot);
         if self.mode == Mode::Dropdown {
             let pad = self.style.px(5);
-            l.list = Area::new(pad, pad, (w - 2 * pad).max(1), (h - foot - 2 * pad).max(1));
+            let body = self.callout.as_ref().map_or(l.screen, |c| c.body());
+            l.foot = Area::new(pad, body.y + body.h - foot, (w - 2 * pad).max(1), foot);
+            l.list = Area::new(
+                pad,
+                body.y + pad,
+                l.foot.w,
+                (body.h - foot - 2 * pad).max(1),
+            );
         } else {
+            l.foot = Area::new(0, h - foot, w, foot);
             self.arrange_panel(&mut l);
         }
         l.row = self.row_height();
@@ -981,8 +991,12 @@ impl View {
         if !c.prepare(dc, w, h) {
             return;
         }
-        c.fill(l.screen, s.border, radius);
-        c.fill(l.screen.inset(1, 1), s.bg, radius);
+        if let Some(callout) = &self.callout {
+            callout.paint(c, s);
+        } else {
+            c.fill(l.screen, s.border, radius);
+            c.fill(l.screen.inset(1, 1), s.bg, radius);
+        }
         if self.mode != Mode::Dropdown {
             self.paint_controls(data, edit_focus, global, preview, radius);
         }
@@ -1427,7 +1441,11 @@ mod tests {
             let mut m = Model::new(&cfg, vec![]);
             v.measure(&m, true);
             let empty = v.dropdown_size();
-            v.resize(empty.cx, empty.cy);
+            let rect = |sz: SIZE| Area::new(0, 0, sz.cx, sz.cy).rect();
+            let region = v.callout_region(rect(empty), 100, false).unwrap();
+            unsafe {
+                DeleteObject(region);
+            }
             let p = POINT {
                 x: empty.cx / 2,
                 y: empty.cy / 2,
@@ -1444,7 +1462,10 @@ mod tests {
             v.measure(&m, true);
             let size = v.dropdown_size();
             assert!(size.cy > empty.cy && size.cy <= 360);
-            v.resize(size.cx, size.cy);
+            let region = v.callout_region(rect(size), 100, false).unwrap();
+            unsafe {
+                DeleteObject(region);
+            }
             assert_eq!(v.layout.list.h, v.page() * v.layout.row);
             assert!(v.hit(p) == Hit::Row(0));
             v.reveal(99);
