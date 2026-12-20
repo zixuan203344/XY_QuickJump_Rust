@@ -1,3 +1,5 @@
+mod ink;
+
 use super::*;
 use crate::palette::{self, mix};
 use model::title;
@@ -222,16 +224,22 @@ impl Canvas {
                 if bitmap.is_null() {
                     return false;
                 }
-                let old = SelectObject(self.dc, bitmap);
-                if self.original.is_null() {
-                    self.original = old;
-                } else {
-                    DeleteObject(old);
-                }
+                self.select_bitmap(bitmap, w, h);
             }
-            self.size = (w, h);
         }
         true
+    }
+
+    fn select_bitmap(&mut self, bitmap: HBITMAP, w: i32, h: i32) {
+        unsafe {
+            let old = SelectObject(self.dc, bitmap);
+            if self.original.is_null() {
+                self.original = old;
+            } else {
+                DeleteObject(old);
+            }
+        }
+        self.size = (w, h);
     }
 
     fn width(&mut self, text: &str) -> i32 {
@@ -412,6 +420,7 @@ impl Layout {
 pub(super) struct View {
     pub style: Style,
     canvas: Canvas,
+    ink: ink::Probe,
     mark: crate::icon::Icon,
     body: Font,
     bold: Font,
@@ -449,6 +458,7 @@ impl View {
             mark: crate::icon::Icon::load(style.px(24)),
             style,
             canvas,
+            ink: ink::Probe::new(),
             body,
             bold,
             line: metrics.tmHeight.max(1),
@@ -543,6 +553,7 @@ impl View {
     }
 
     pub fn resize(&mut self, w: i32, h: i32) {
+        self.ink.invalidate(0);
         let s = &self.style;
         let px = |n| s.px(n);
         let pad = px(if s.modern { 10 } else { 3 });
@@ -636,7 +647,11 @@ impl View {
         let x_max = (self.extent - l.list.w).max(0);
         let y_max = (self.count - l.page).max(0);
         self.left = (self.left + dx).clamp(0, x_max);
-        self.top = (self.top + dy).clamp(0, y_max);
+        let top = (self.top + dy).clamp(0, y_max);
+        if top != self.top {
+            self.ink.invalidate(4 + self.tabs.len());
+            self.top = top;
+        }
         let t = self.style.px(if self.style.modern { 9 } else { 13 });
         let min = self.style.px(18);
         l.bars[0] = (y_max > 0).then(|| {
@@ -816,16 +831,20 @@ impl View {
                 SelectObject(c.dc, self.body.0);
             }
         }
-        for (hit, rect, text) in [
+        for (slot, (hit, rect, text)) in [
             (Hit::Close, l.close, "×"),
             (Hit::More, l.more, "⋯"),
             (Hit::Arrow(-1), l.arrows[0], "‹"),
             (Hit::Arrow(1), l.arrows[1], "›"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if hit == self.hover {
                 c.fill(rect, s.hover, radius);
             }
-            c.label(rect, text, s.fg, DT_CENTER);
+            let ink = self.ink.measure(slot, rect, self.body.0, text, DT_CENTER);
+            c.label(ink.center(rect, true), text, s.fg, DT_CENTER);
         }
         c.clip(l.tabs);
         for (i, button) in data.buttons.iter().enumerate() {
@@ -846,12 +865,18 @@ impl View {
             }
             c.fill(r.inset(1, 1), bg, radius);
             let ink = if active { contrast(s.accent) } else { s.fg };
-            c.label(
-                r.inset(px(3), 0),
-                &button.text,
-                ink,
-                DT_CENTER | DT_END_ELLIPSIS,
-            );
+            // With a null pen GDI's RoundRect leaves its final column and
+            // row untouched. Center on the painted button, not the hit box.
+            let mut area = r.inset(px(3), 1);
+            if s.modern {
+                area.w -= 1;
+                area.h -= 1;
+            }
+            let flags = DT_CENTER | DT_END_ELLIPSIS;
+            let glyphs = self
+                .ink
+                .measure(4 + i, area, self.body.0, &button.text, flags);
+            c.label(glyphs.center(area, true), &button.text, ink, flags);
         }
         c.restore();
         c.fill(
@@ -893,6 +918,8 @@ impl View {
                 h: l.row,
                 ..l.list
             };
+            // One slot per line/column, including the optional folder name.
+            let slot = 4 + self.tabs.len() + 2 * (i - self.top) as usize;
             let selected = data.selected == Some(i as usize);
             if selected || self.hover == Hit::Row(i as usize) {
                 c.fill(r, if selected { s.selection } else { s.hover }, radius);
@@ -920,8 +947,20 @@ impl View {
                     ..r
                 };
                 let name = title(entry);
+                let flags = DT_PATH_ELLIPSIS | DT_END_ELLIPSIS;
                 if s.names && name != entry.path {
-                    let (heading, path) = a.stacked(self.bold_line, self.line, px(1));
+                    let (mut heading, mut path) = a.stacked(self.bold_line, self.line, px(1));
+                    let first = self
+                        .ink
+                        .measure(slot, heading, self.bold.0, name, DT_END_ELLIPSIS);
+                    let last = self
+                        .ink
+                        .measure(slot + 1, path, self.body.0, &entry.path, flags);
+                    let above = heading.y - a.y + first.top;
+                    let below = a.y + a.h - path.y - path.h + last.bottom;
+                    let shift = (below - above) / 2;
+                    heading.y += shift;
+                    path.y += shift;
                     unsafe {
                         SelectObject(c.dc, self.bold.0);
                     }
@@ -929,45 +968,36 @@ impl View {
                     unsafe {
                         SelectObject(c.dc, self.body.0);
                     }
-                    c.label(
-                        path,
-                        &entry.path,
-                        s.subtle,
-                        DT_PATH_ELLIPSIS | DT_END_ELLIPSIS,
-                    );
+                    c.label(path, &entry.path, s.subtle, flags);
                 } else {
-                    c.label(
-                        a.centered(self.line),
-                        &entry.path,
-                        ink,
-                        DT_PATH_ELLIPSIS | DT_END_ELLIPSIS,
-                    );
+                    let glyphs = self.ink.measure(slot, a, self.body.0, &entry.path, flags);
+                    c.label(glyphs.center(a, false), &entry.path, ink, flags);
                 }
             } else {
-                let r = r.centered(self.line);
                 let x = r.x - self.left + px(5);
                 if s.names {
+                    let name = Area {
+                        x,
+                        w: self.column - px(6),
+                        ..r
+                    };
+                    let glyphs =
+                        self.ink
+                            .measure(slot, name, self.body.0, title(entry), DT_END_ELLIPSIS);
                     c.label(
-                        Area {
-                            x,
-                            w: self.column - px(6),
-                            ..r
-                        },
+                        glyphs.center(name, false),
                         title(entry),
                         ink,
                         DT_END_ELLIPSIS,
                     );
                 }
-                c.label(
-                    Area {
-                        x: x + self.column,
-                        w: self.extent - self.column,
-                        ..r
-                    },
-                    &entry.path,
-                    ink,
-                    0,
-                );
+                let path = Area {
+                    x: x + self.column,
+                    w: self.extent - self.column,
+                    ..r
+                };
+                let glyphs = self.ink.measure(slot + 1, r, self.body.0, &entry.path, 0);
+                c.label(glyphs.center(path, false), &entry.path, ink, 0);
             }
         }
         c.restore();

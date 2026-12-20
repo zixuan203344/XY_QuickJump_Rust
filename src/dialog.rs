@@ -10,9 +10,10 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::HWND,
+    Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE},
     UI::{
         Input::KeyboardAndMouse::{
-            IsWindowEnabled, MapVirtualKeyW, MAPVK_VK_TO_VSC, VK_F4, VK_RETURN,
+            IsWindowEnabled, MapVirtualKeyW, MAPVK_VK_TO_VSC, VK_D, VK_RETURN,
         },
         WindowsAndMessaging::*,
     },
@@ -119,6 +120,10 @@ impl Target {
                 && unsafe { IsWindowEnabled(edit) != 0 && IsWindowVisible(edit) != 0 },
             "目标输入框已关闭或对话框失去焦点"
         );
+        self.set_text(edit, value)
+    }
+
+    fn set_text(&self, edit: HWND, value: &str) -> Result<()> {
         let buf = wide(value);
         ensure!(
             send(edit, WM_SETTEXT, 0, buf.as_ptr() as isize) == Some(1)
@@ -204,7 +209,7 @@ struct Controls {
     breadcrumb: HWND,
     toolbar: HWND,
     folder_combo: HWND,
-    rebar: HWND,
+    address_band: HWND,
     shell: HWND,
     tree: HWND,
     browse: bool,
@@ -226,7 +231,7 @@ impl Controls {
                 "SysHeader32" => controls.header = true,
                 "SHELLDLL_DefView" => controls.shell = hwnd,
                 "SHBrowseForFolder ShellNameSpace Control" => controls.browse = true,
-                "ReBarWindow32" => controls.rebar = hwnd,
+                "Address Band Root" => controls.address_band = hwnd,
                 // cmb2: the legacy common dialog's read-only "Look in" list.
                 "ComboBox"
                     if (GetDlgCtrlID(hwnd) == 0x471
@@ -434,68 +439,114 @@ fn send_picker(exe: &str, title: &str, accept: &str) -> bool {
         })
 }
 
-// F4 gives the address combo (not necessarily its edit) focus and opens
-// history. Close that list only after verifying the control's ancestry.
-fn address_ready(target: Target, edit: HWND) -> bool {
-    if edit.is_null() || !target.owns(edit) || !target.active() {
-        return false;
+// Freeze only the shell address band during its edit-to-breadcrumb transition.
+// The file list and the rest of the dialog must remain live.
+struct AddressBand {
+    target: Target,
+    hwnd: HWND,
+}
+
+impl AddressBand {
+    fn pause(target: Target, controls: &Controls) -> Result<Self> {
+        let hwnd = controls.address_band;
+        ensure!(
+            target.active()
+                && target.owns(controls.breadcrumb)
+                && target.owns(hwnd)
+                && unsafe { IsWindowVisible(hwnd) != 0 && IsChild(hwnd, controls.breadcrumb) != 0 },
+            "地址栏不可用，未提交选择"
+        );
+        let guard = Self { target, hwnd };
+        send(hwnd, WM_SETREDRAW, 0, 0).context("地址栏未响应")?;
+        Ok(guard)
     }
-    unsafe {
-        if IsWindowVisible(edit) == 0 || IsWindowEnabled(edit) == 0 {
-            return false;
-        }
-        let combo = GetParent(edit);
-        let focus = target.focused();
-        if focus != Some(edit) && focus != Some(combo) {
-            return false;
-        }
-        if class_name(combo, &mut [0; 128]) == "ComboBox"
-            && send(combo, CB_GETDROPPEDSTATE, 0, 0) == Some(1)
+
+    // WM_SETREDRAW clears WS_VISIBLE on the band itself. Check each child
+    // below it so we never write to a stale edit hidden behind the breadcrumb.
+    fn showing(&self, mut child: HWND) -> bool {
+        if !self.target.owns(child)
+            || !self.target.owns(self.hwnd)
+            || unsafe { IsChild(self.hwnd, child) == 0 }
         {
-            send(combo, CB_SHOWDROPDOWN, 0, 0);
+            return false;
         }
-        target.focused() == Some(edit) && target.active()
+        while child != self.hwnd {
+            unsafe {
+                if child.is_null() || GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
+                    return false;
+                }
+                child = GetParent(child);
+            }
+        }
+        true
+    }
+
+    fn ready(&self, edit: HWND) -> bool {
+        self.target.active()
+            && self.target.focused() == Some(edit)
+            && self.showing(edit)
+            && unsafe { IsWindowEnabled(edit) != 0 }
+    }
+
+    fn editor(&self, controls: &Controls) -> Result<HWND> {
+        if self.ready(controls.address) {
+            return Ok(controls.address);
+        }
+        // Alt+D selects the location without opening the F4 history list.
+        // Deliver the mnemonic only to the verified shell toolbar.
+        let scan = unsafe { MapVirtualKeyW(VK_D as u32, MAPVK_VK_TO_VSC) };
+        let flags = 1 | ((scan as isize) << 16) | (1 << 29);
+        ensure!(
+            self.target.active()
+                && unsafe {
+                    PostMessageW(controls.breadcrumb, WM_SYSCHAR, b'd' as usize, flags) != 0
+                },
+            "未能定位地址栏，未提交选择"
+        );
+        let deadline = Instant::now() + Duration::from_millis(750);
+        while self.target.active() && Instant::now() < deadline {
+            if let Some(edit) = self.target.focused() {
+                if self.ready(edit) && Controls::inspect(self.target).address == edit {
+                    return Ok(edit);
+                }
+            }
+            sleep(Duration::from_millis(5));
+        }
+        bail!("未能聚焦地址栏，未提交选择")
     }
 }
 
-fn address_edit(target: Target, controls: &Controls) -> Result<HWND> {
-    if address_ready(target, controls.address) {
-        return Ok(controls.address);
-    }
-    let bar = if controls.rebar.is_null() {
-        controls.breadcrumb
-    } else {
-        controls.rebar
-    };
-    ensure!(
-        !controls.breadcrumb.is_null() && target.owns(bar) && target.active(),
-        "地址栏不可用，未提交选择"
-    );
-    post_key(bar, VK_F4)?;
-    for _ in 0..30 {
-        sleep(Duration::from_millis(10));
-        if !target.active() {
-            break;
-        }
-        let edit = Controls::inspect(target).address;
-        if address_ready(target, edit) {
-            return Ok(edit);
+impl Drop for AddressBand {
+    fn drop(&mut self) {
+        if self.target.owns(self.hwnd) {
+            unsafe {
+                if send(self.hwnd, WM_SETREDRAW, 1, 0).is_none() {
+                    PostMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
+                }
+                RedrawWindow(
+                    self.hwnd,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+                );
+            }
         }
     }
-    bail!("未能聚焦地址栏，未提交选择")
 }
 
 // Deliver the key directly to the address control, bypassing the dialog
 // manager's default-button processing. Never retry via the filename box.
 fn navigate_address(target: Target, controls: &Controls, path: &str) -> Result<()> {
-    let edit = address_edit(target, controls)?;
+    let previous = target.focused();
+    let band = AddressBand::pause(target, controls)?;
+    let edit = band.editor(controls)?;
     let old = text(edit).context("无法读取地址栏")?;
-    ensure!(address_ready(target, edit), "地址栏已失去焦点");
-    target.write(edit, path)?;
+    ensure!(band.ready(edit), "地址栏已失去焦点");
+    target.set_text(edit, path)?;
     let result = (|| {
         ensure!(
             Controls::inspect(target).address == edit
-                && address_ready(target, edit)
+                && band.ready(edit)
                 && text(edit).as_deref() == Some(path),
             "地址栏内容或焦点已改变，未提交选择"
         );
@@ -505,14 +556,29 @@ fn navigate_address(target: Target, controls: &Controls, path: &str) -> Result<(
         if target.owns(edit) {
             send(edit, WM_KEYUP, VK_RETURN as usize, flags | 0xc0000000);
         }
-        target.wait_for(path, || Ok(Controls::inspect(target).at(target, path)))
+        let mut paused = Some(band);
+        target.wait_for(path, || {
+            if let Some(guard) = &paused {
+                if !guard.showing(controls.breadcrumb) {
+                    return Ok(false);
+                }
+                paused.take();
+            }
+            Ok(Controls::inspect(target).at(target, path))
+        })
     })();
-    if result.is_err()
-        && target.active()
-        && target.focused() == Some(edit)
-        && text(edit).as_deref() == Some(path)
-    {
-        target.write(edit, &old).context("还原地址栏失败")?;
+    // The shell can leave focus in the hidden address editor after switching
+    // back to breadcrumbs. Do not move focus if the user has already moved it.
+    if target.active() && target.focused() == Some(edit) {
+        if unsafe { IsWindowVisible(edit) == 0 } {
+            let focus = previous.filter(|&hwnd| {
+                target.owns(hwnd)
+                    && unsafe { IsWindowVisible(hwnd) != 0 && IsWindowEnabled(hwnd) != 0 }
+            });
+            let _ = target.focus(focus.unwrap_or(controls.file));
+        } else if result.is_err() && text(edit).as_deref() == Some(path) {
+            target.write(edit, &old).context("还原地址栏失败")?;
+        }
     }
     result
 }
