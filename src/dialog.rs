@@ -281,12 +281,14 @@ impl Controls {
         let mut parent = GetParent(hwnd);
         while parent != target.hwnd && !parent.is_null() {
             match class_name(parent, &mut [0; 128]) {
-                "Breadcrumb Parent" | "Address Band Root" | "msctls_progress32"
-                | "ReBarWindow32" => {
+                "Breadcrumb Parent" | "Address Band Root" => {
                     self.address = hwnd;
                     return;
                 }
-                "SearchBox" | "SearchEditBoxWrapperClass" | "SHELLDLL_DefView" => return,
+                "SearchBox"
+                | "SearchEditBoxWrapperClass"
+                | "SHELLDLL_DefView"
+                | "ReBarWindow32" => return,
                 "ComboBoxEx32" | "ComboBox" => {
                     rank = rank.max(if GetDlgCtrlID(parent) == 0x47c { 3 } else { 2 });
                 }
@@ -416,42 +418,106 @@ pub fn current(hwnd: HWND) -> Option<String> {
     None
 }
 
-// F4 is handled by the shell's address band. Unlike Ctrl+L via SendInput this
-// cannot leak a shortcut into another application if the foreground changes.
-fn address_edit(target: Target, controls: &Controls) -> Option<HWND> {
-    if !controls.address.is_null() && target.focused() == Some(controls.address) {
-        return Some(controls.address);
+fn send_picker(exe: &str, title: &str, accept: &str) -> bool {
+    ["QQ.exe", "QQNT.exe", "TIM.exe", "WeChat.exe", "Weixin.exe"]
+        .iter()
+        .any(|name| exe.eq_ignore_ascii_case(name))
+        || [title, accept].iter().any(|s| {
+            ["发送", "上传", "附件", "选择文件夹", "选择目录"]
+                .iter()
+                .any(|word| s.contains(word))
+                || s.split(|ch: char| !ch.is_ascii_alphabetic()).any(|word| {
+                    ["send", "upload", "attach", "folder"]
+                        .iter()
+                        .any(|s| word.eq_ignore_ascii_case(s))
+                })
+        })
+}
+
+// F4 gives the address combo (not necessarily its edit) focus and opens
+// history. Close that list only after verifying the control's ancestry.
+fn address_ready(target: Target, edit: HWND) -> bool {
+    if edit.is_null() || !target.owns(edit) || !target.active() {
+        return false;
     }
-    if controls.breadcrumb.is_null() || !target.active() {
-        return None;
+    unsafe {
+        if IsWindowVisible(edit) == 0 || IsWindowEnabled(edit) == 0 {
+            return false;
+        }
+        let combo = GetParent(edit);
+        let focus = target.focused();
+        if focus != Some(edit) && focus != Some(combo) {
+            return false;
+        }
+        if class_name(combo, &mut [0; 128]) == "ComboBox"
+            && send(combo, CB_GETDROPPEDSTATE, 0, 0) == Some(1)
+        {
+            send(combo, CB_SHOWDROPDOWN, 0, 0);
+        }
+        target.focused() == Some(edit) && target.active()
+    }
+}
+
+fn address_edit(target: Target, controls: &Controls) -> Result<HWND> {
+    if address_ready(target, controls.address) {
+        return Ok(controls.address);
     }
     let bar = if controls.rebar.is_null() {
         controls.breadcrumb
     } else {
         controls.rebar
     };
-    if !target.owns(bar) {
-        return None;
-    }
-    post_key(bar, VK_F4).ok()?;
-    for _ in 0..15 {
+    ensure!(
+        !controls.breadcrumb.is_null() && target.owns(bar) && target.active(),
+        "地址栏不可用，未提交选择"
+    );
+    post_key(bar, VK_F4)?;
+    for _ in 0..30 {
         sleep(Duration::from_millis(10));
         if !target.active() {
             break;
         }
-        if let Some(edit) = target.focused() {
-            if edit != controls.file
-                && class_name(edit, &mut [0; 128]) == "Edit"
-                && Controls::inspect(target).address == edit
-            {
-                return Some(edit);
-            }
+        let edit = Controls::inspect(target).address;
+        if address_ready(target, edit) {
+            return Ok(edit);
         }
     }
-    None
+    bail!("未能聚焦地址栏，未提交选择")
 }
 
-fn submit_edit(target: Target, edit: HWND, input: &str, path: &str, filename: bool) -> Result<()> {
+// Deliver the key directly to the address control, bypassing the dialog
+// manager's default-button processing. Never retry via the filename box.
+fn navigate_address(target: Target, controls: &Controls, path: &str) -> Result<()> {
+    let edit = address_edit(target, controls)?;
+    let old = text(edit).context("无法读取地址栏")?;
+    ensure!(address_ready(target, edit), "地址栏已失去焦点");
+    target.write(edit, path)?;
+    let result = (|| {
+        ensure!(
+            Controls::inspect(target).address == edit
+                && address_ready(target, edit)
+                && text(edit).as_deref() == Some(path),
+            "地址栏内容或焦点已改变，未提交选择"
+        );
+        let flags =
+            1 | ((unsafe { MapVirtualKeyW(VK_RETURN as u32, MAPVK_VK_TO_VSC) } as isize) << 16);
+        send(edit, WM_KEYDOWN, VK_RETURN as usize, flags).context("地址栏未响应")?;
+        if target.owns(edit) {
+            send(edit, WM_KEYUP, VK_RETURN as usize, flags | 0xc0000000);
+        }
+        target.wait_for(path, || Ok(Controls::inspect(target).at(target, path)))
+    })();
+    if result.is_err()
+        && target.active()
+        && target.focused() == Some(edit)
+        && text(edit).as_deref() == Some(path)
+    {
+        target.write(edit, &old).context("还原地址栏失败")?;
+    }
+    result
+}
+
+fn submit_filename(target: Target, edit: HWND, input: &str, path: &str) -> Result<()> {
     ensure!(!edit.is_null(), "未找到目标输入框");
     target.focus(edit)?;
     let old = text(edit).context("无法读取原有输入内容")?;
@@ -461,7 +527,7 @@ fn submit_edit(target: Target, edit: HWND, input: &str, path: &str, filename: bo
         target.enter(edit)?;
         target.wait_for(path, || {
             let controls = Controls::inspect(target);
-            if filename && target.owns(edit) {
+            if target.owns(edit) {
                 if let Some(value) = text(edit) {
                     needs_restore(&old, input, &value)?;
                 }
@@ -470,29 +536,26 @@ fn submit_edit(target: Target, edit: HWND, input: &str, path: &str, filename: bo
         })
     })();
 
-    if filename {
-        // File dialogs may leave the injected path in place even after a
-        // successful navigation. Do not refocus the edit to perform cleanup.
-        if target.active() && target.owns(edit) {
-            let value = text(edit).context("无法重新读取文件名")?;
-            if needs_restore(&old, input, &value)? {
-                target.write(edit, &old).context("还原文件名失败")?;
-            }
-        } else {
-            result?;
-            bail!("原文件名输入框不可用，无法还原文件名");
+    // A legacy dialog may leave the injected path in place after navigation.
+    if target.active() && target.owns(edit) {
+        let value = text(edit).context("无法重新读取文件名")?;
+        if needs_restore(&old, input, &value)? {
+            target.write(edit, &old).context("还原文件名失败")?;
         }
-    } else if result.is_err()
-        && target.active()
-        && target.focused() == Some(edit)
-        && text(edit).as_deref() == Some(input)
-    {
-        target.write(edit, &old).context("还原地址栏失败")?;
+    } else {
+        result?;
+        bail!("原文件名输入框不可用，无法还原文件名");
     }
     result
 }
 
-fn navigate(target: Target, controls: &Controls, path: &str, mode: i32) -> Result<()> {
+fn navigate(
+    target: Target,
+    controls: &Controls,
+    path: &str,
+    mode: i32,
+    picker: bool,
+) -> Result<()> {
     let standard = controls.standard();
     // SetForegroundWindow can return before the other thread restores focus.
     // Synchronize with its message queue before taking the focus snapshot.
@@ -506,6 +569,28 @@ fn navigate(target: Target, controls: &Controls, path: &str, mode: i32) -> Resul
         target.active() && target.focused() == original_focus,
         "目标控件已失去焦点"
     );
+    // File/folder senders can interpret a directory in the filename field
+    // as an attachment. The safety rule takes precedence over legacy modes.
+    if picker {
+        ensure!(
+            Path::new(path).is_absolute(),
+            "发送窗口只能跳转到本地或网络目录"
+        );
+    }
+    if !controls.breadcrumb.is_null() && (picker || matches!(mode, 1 | 2)) {
+        return navigate_address(target, controls, path);
+    }
+    if picker {
+        ensure!(
+            !controls.tree.is_null(),
+            "此窗口没有可导航的地址栏或目录树，未提交选择"
+        );
+        automation::select_tree(target, controls.tree, path, false)?;
+        if standard && !controls.browse {
+            return target.wait_for(path, || Ok(Controls::inspect(target).at(target, path)));
+        }
+        return Ok(());
+    }
     let tree_first = match mode {
         2 => controls.browse || controls.file.is_null(),
         3 | 4 => true,
@@ -539,7 +624,7 @@ fn navigate(target: Target, controls: &Controls, path: &str, mode: i32) -> Resul
         // not a filename. Changing this field must not start extraction.
         ensure!(!controls.file.is_null(), "未找到可操作的目录树或路径输入框");
         if mode == 5 && !controls.browse {
-            return submit_edit(target, controls.file, path, path, true);
+            return submit_filename(target, controls.file, path, path);
         }
         let edit = controls.file;
         ensure!(target.owns(edit), "目标路径输入框不可用");
@@ -596,30 +681,15 @@ fn navigate(target: Target, controls: &Controls, path: &str, mode: i32) -> Resul
         }
         return Ok(());
     }
-    // F4 can open an address-history popup which steals focus. Use that strategy
-    // only when explicitly selected; the normal route restores the filename.
-    if mode == 2 && controls.modern() {
-        let focus = target.focused();
-        if let Some(edit) = address_edit(target, controls) {
-            submit_edit(target, edit, path, path, false)?;
-            if target.active() && target.focused() == Some(edit) && target.owns(controls.file) {
-                let _ = target.focus(controls.file);
-            }
-            return Ok(());
-        }
-        ensure!(
-            target.active() && target.focused() == focus,
-            "地址栏未就绪或焦点已改变"
-        );
-    }
     if mode == 5 || path.ends_with(['\\', '/']) || path.contains("://") {
-        submit_edit(target, controls.file, path, path, true)
+        submit_filename(target, controls.file, path, path)
     } else {
-        submit_edit(target, controls.file, &format!("{path}\\"), path, true)
+        submit_filename(target, controls.file, &format!("{path}\\"), path)
     }
 }
 
-pub fn jump(hwnd: HWND, path: &str, cfg: &Config) -> Result<()> {
+pub fn jump(dialog: &crate::target::Target, path: &str, cfg: &Config) -> Result<()> {
+    let hwnd = dialog.hwnd;
     ensure!(!path.is_empty() && !path.contains('\0'), "目标路径无效");
     let target = Target::new(hwnd).context("目标窗口已关闭")?;
     if class_name(hwnd, &mut [0; 128]) == "Qt5QWindowIcon" {
@@ -629,7 +699,15 @@ pub fn jump(hwnd: HWND, path: &str, cfg: &Config) -> Result<()> {
     }
     target.activate()?;
     let controls = Controls::inspect(target);
-    navigate(target, &controls, path, cfg.num("跳转方式", 1))?;
+    let ok = unsafe { GetDlgItem(hwnd, IDOK) };
+    let accept = if target.owns(ok) { text(ok) } else { None };
+    // IFileDialog in FOS_PICKFOLDERS mode has a direct edt1 rather than a
+    // filename combo. It accepts the directory on Enter even when titled "Open".
+    let folder = !controls.breadcrumb.is_null()
+        && !controls.file.is_null()
+        && unsafe { GetParent(controls.file) == hwnd && GetDlgCtrlID(controls.file) == 0x480 };
+    let picker = folder || send_picker(&dialog.exe, &dialog.title, accept.as_deref().unwrap_or(""));
+    navigate(target, &controls, path, cfg.num("跳转方式", 1), picker)?;
     if cfg.on("自动按修改时间排序", false) && !controls.shell.is_null() && target.active()
     {
         let direction = cfg.get("修改时间排序方向", "降序");
@@ -644,6 +722,18 @@ pub fn jump(hwnd: HWND, path: &str, cfg: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_protection_covers_generic_titles_and_custom_action_labels() {
+        assert!(send_picker("QQ.exe", "打开", "打开(&O)"));
+        assert!(send_picker("qqnt.EXE", "Open", "Open"));
+        assert!(send_picker("other.exe", "发送文件夹", "确定"));
+        assert!(send_picker("other.exe", "打开", "发送(&S)"));
+        assert!(send_picker("other.exe", "Open", "&Attach"));
+        assert!(send_picker("other.exe", "Select Folder", "OK"));
+        assert!(!send_picker("editor.exe", "Save As", "Save"));
+        assert!(!send_picker("editor.exe", "Sender notes", "Open"));
+    }
 
     #[test]
     fn localized_address_is_an_absolute_location_not_a_leaf_or_prefix() {

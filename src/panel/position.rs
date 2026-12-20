@@ -3,6 +3,78 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::{
+    System::Threading::GetCurrentThreadId,
+    UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
+};
+
+// WinEvents are delivered out of context on the installing GUI thread.
+// Defer movement to its message loop, never reenter the panel from a callback.
+pub(super) const MOVED: u32 = WM_APP + 20;
+
+pub(super) struct MovementHook(HWINEVENTHOOK);
+
+impl MovementHook {
+    pub(super) fn new(target: HWND) -> Option<Self> {
+        unsafe extern "system" fn location(
+            hook: HWINEVENTHOOK,
+            _: u32,
+            hwnd: HWND,
+            object: i32,
+            child: i32,
+            _: u32,
+            _: u32,
+        ) {
+            if object == OBJID_WINDOW
+                && child == 0
+                && !hwnd.is_null()
+                && GetAncestor(hwnd, GA_ROOT) == hwnd
+            {
+                PostThreadMessageW(GetCurrentThreadId(), MOVED, hook as usize, hwnd as isize);
+            }
+        }
+        if target.is_null() {
+            return None;
+        }
+        unsafe {
+            let thread = GetWindowThreadProcessId(target, null_mut());
+            if thread == 0 {
+                return None;
+            }
+            let hook = SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                null_mut(),
+                Some(location),
+                0,
+                thread,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            // Regular ticks still handle missed notifications and inaccessible windows.
+            (!hook.is_null()).then(|| Self(hook))
+        }
+    }
+
+    pub(super) fn matches(&self, msg: &MSG) -> bool {
+        self.0 as usize == msg.wParam
+    }
+}
+
+impl Drop for MovementHook {
+    fn drop(&mut self) {
+        unsafe {
+            UnhookWinEvent(self.0);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Placement {
+    frame: RECT,
+    work: RECT,
+    monitor: HMONITOR,
+    size: SIZE,
+}
 
 struct Coordinates {
     frame: RECT,
@@ -211,6 +283,7 @@ pub(super) struct Follow {
     parent_screen: bool,
     offset: POINT,
     last: RECT,
+    placement: Option<Placement>,
     pub origin: POINT,
     pub width: i32,
     pub height: i32,
@@ -285,6 +358,7 @@ impl Follow {
             parent_screen,
             offset,
             last: RECT::default(),
+            placement: None,
             origin,
             width: c
                 .evaluate(cfg.get("窗口初始宽度", "300"))
@@ -390,10 +464,22 @@ impl Follow {
             client.cy = client.cy.max(scale(h, style.dpi, dpi));
             outer_size(client, style.flags(), dpi)
         };
+        self.placement = Some(Placement {
+            frame,
+            work,
+            monitor,
+            size,
+        });
         let Some(r) = self.layout(work, frame, size, manual.then_some(now)) else {
             return;
         };
-        if (now.left, now.top, now.right, now.bottom) != (r.left, r.top, r.right, r.bottom) {
+        Self::move_to(hwnd, now, r);
+    }
+
+    fn move_to(hwnd: HWND, now: RECT, r: RECT) {
+        let same_size =
+            now.right - now.left == r.right - r.left && now.bottom - now.top == r.bottom - r.top;
+        if !same_size || now.left != r.left || now.top != r.top {
             unsafe {
                 // The old monitor's WM_GETMINMAXINFO can be larger than the new
                 // work area. This rectangle already includes the destination limits.
@@ -404,10 +490,51 @@ impl Follow {
                     r.top,
                     r.right - r.left,
                     r.bottom - r.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                    SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | SWP_NOSENDCHANGING
+                        | if same_size { SWP_NOSIZE } else { 0 },
                 );
             }
         }
+    }
+
+    // During a drag only the origin normally changes. Reuse the dimensions
+    // measured on the last full sync; DPI and work-area changes take the full path.
+    pub(super) fn moved(&mut self, ui: &Ui) {
+        let target = self.target;
+        unsafe {
+            if ui.manual_layout.get()
+                || ui.closed.get()
+                || GetWindowThreadProcessId(target, null_mut()) != self.thread
+                || IsWindowVisible(ui.hwnd) == 0
+                || IsWindowVisible(target) == 0
+                || IsIconic(target) != 0
+            {
+                return;
+            }
+        }
+        let frame = bounds(target);
+        if let Some(placement) = self.placement {
+            let old = placement.frame;
+            if (frame.left, frame.top, frame.right, frame.bottom)
+                == (old.left, old.top, old.right, old.bottom)
+            {
+                return;
+            }
+            if self.parent_screen
+                && unsafe { MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST) }
+                    == placement.monitor
+            {
+                let now = self.last;
+                if let Some(r) = self.layout(placement.work, frame, placement.size, None) {
+                    self.placement = Some(Placement { frame, ..placement });
+                    Self::move_to(ui.hwnd, now, r);
+                    return;
+                }
+            }
+        }
+        self.position(ui, frame);
     }
 
     pub fn sync(&mut self, ui: &Ui) -> bool {
@@ -509,6 +636,7 @@ mod tests {
             parent_screen: true,
             offset: POINT { x: 0, y: 20 },
             last: RECT::default(),
+            placement: None,
             origin: POINT::default(),
             width: 301,
             height: 361,

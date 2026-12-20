@@ -716,7 +716,7 @@ impl App {
                 _ => {}
             }
         }
-        if !self.panels.iter_mut().any(|p| p.view.key(msg)) {
+        if !self.panels.iter_mut().any(|p| p.view.message(msg)) {
             unsafe {
                 TranslateMessage(msg);
                 DispatchMessageW(msg);

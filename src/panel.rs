@@ -68,6 +68,7 @@ pub enum Action {
 pub struct Panel {
     ui: Rc<Ui>,
     follow: Follow,
+    movement: Option<position::MovementHook>,
     tip: Option<Tooltip>,
     _icons: crate::icon::WindowIcons,
 }
@@ -204,6 +205,11 @@ impl Panel {
             let mut panel = Self {
                 ui,
                 follow,
+                movement: if preview {
+                    None
+                } else {
+                    position::MovementHook::new(target)
+                },
                 tip,
                 _icons: crate::icon::WindowIcons::attach(hwnd),
             };
@@ -299,8 +305,17 @@ impl Panel {
         }
     }
 
-    pub fn key(&mut self, msg: &MSG) -> bool {
+    pub fn message(&mut self, msg: &MSG) -> bool {
         let ui = &self.ui;
+        if msg.hwnd.is_null() && msg.message == position::MOVED {
+            if msg.lParam as HWND == ui.target
+                && self.movement.as_ref().is_some_and(|hook| hook.matches(msg))
+            {
+                self.follow.moved(ui);
+                return true;
+            }
+            return false;
+        }
         if msg.hwnd != ui.hwnd && msg.hwnd != ui.edit {
             return false;
         }
