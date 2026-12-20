@@ -1,4 +1,4 @@
-use super::FILES;
+use super::{Program, FILES};
 use anyhow::{ensure, Context, Result};
 use semver::Version;
 use std::{
@@ -178,24 +178,29 @@ pub(super) fn install(
     root: &Path,
     next: &Path,
     backup: &Path,
+    initiator: Program,
     restart: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     for dir in [root, next, backup, &next.join("plugin")] {
         ensure!(present(dir, true)?, "缺少更新目录：{}", dir.display());
     }
     ensure!(
-        present(&backup.join(FILES[0]), false)?,
-        "缺少旧版主程序备份"
+        present(&backup.join(initiator.file()), false)?,
+        "缺少更新助手的原程序备份"
     );
-    fs::create_dir(backup.join("plugin")).context("无法创建插件备份目录")?;
+    let full = initiator == Program::Gui || present(&root.join(Program::Gui.file()), false)?;
     let plugin = root.join("plugin");
-    let created = !present(&plugin, true)?;
+    let has_plugin_dir = present(&plugin, true)?;
+    if full || has_plugin_dir {
+        fs::create_dir(backup.join("plugin")).context("无法创建插件备份目录")?;
+    }
+    let created = full && !has_plugin_dir;
     if created {
         fs::create_dir(&plugin).context("无法创建插件目录")?;
     }
     let paths = FILES.map(|name| {
-        // 备份中的主程序副本正在执行本次更新，原件暂存在 next，供失败时还原。
-        let saved = if name == FILES[0] {
+        // 助手正从备份副本运行，对应原件暂存在 next，供失败时还原。
+        let saved = if name == initiator.file() {
             next.join("previous.exe")
         } else {
             backup.join(name)
@@ -205,12 +210,18 @@ pub(super) fn install(
     let mut undo = Vec::with_capacity(FILES.len() * 2);
     let result = (|| {
         for (name, (source, target, saved)) in FILES.into_iter().zip(&paths) {
+            if !full && name == Program::Gui.file() {
+                continue;
+            }
             ensure!(present(source, false)?, "缺少新版文件：{name}");
             if present(target, false)? {
                 move_file(target, saved).with_context(|| format!("备份 {name} 失败"))?;
                 undo.push((saved, target));
             } else {
                 ensure!(name.starts_with("plugin/"), "缺少原程序：{name}");
+                if !full {
+                    continue;
+                }
             }
             move_file(source, target).with_context(|| format!("替换 {name} 失败"))?;
             undo.push((target, source));
@@ -241,6 +252,7 @@ pub(super) fn install(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{replace, reserve_gui};
     use super::*;
     use std::{io::Write, os::windows::fs::OpenOptionsExt};
     use zip::{write::SimpleFileOptions, ZipWriter};
@@ -316,20 +328,22 @@ mod tests {
         }
     }
 
-    fn prepared(test: impl FnOnce(&Path, &Path, &Path)) {
+    fn prepared(initiator: Program, test: impl FnOnce(&Path, &Path, &Path)) {
         temporary(|dir| {
             let [root, next, backup] = ["root", "next", "backup"].map(|name| dir.join(name));
             for path in [&root, &next, &backup] {
                 fs::create_dir(path).unwrap();
             }
             unpack(&archive(&FILES, None), &next).unwrap();
-            for name in &FILES[..2] {
-                fs::write(root.join(name), b"old").unwrap();
+            fs::write(root.join(Program::Core.file()), b"old").unwrap();
+            if initiator == Program::Gui {
+                fs::write(root.join(initiator.file()), b"old").unwrap();
             }
-            fs::copy(root.join(FILES[0]), backup.join(FILES[0])).unwrap();
-            let _helper = lock(&backup.join(FILES[0]));
+            let helper = backup.join(initiator.file());
+            fs::copy(root.join(initiator.file()), &helper).unwrap();
+            let _helper = lock(&helper);
             test(&root, &next, &backup);
-            assert_eq!(fs::read(backup.join(FILES[0])).unwrap(), b"old");
+            assert_eq!(fs::read(helper).unwrap(), b"old");
         });
     }
 
@@ -343,7 +357,7 @@ mod tests {
 
     #[test]
     fn install_preserves_user_files_and_backs_up_only_existing_files() {
-        prepared(|root, next, backup| {
+        prepared(Program::Gui, |root, next, backup| {
             let personal = ["个人配置.ini", "ICO/历史跳转.ini", "plugin/custom.lua"];
             for name in personal {
                 let path = root.join(name);
@@ -351,7 +365,7 @@ mod tests {
                 fs::write(path, b"user").unwrap();
             }
             fs::write(root.join(FILES[2]), b"old dll").unwrap();
-            install(root, next, backup, || {
+            install(root, next, backup, Program::Gui, || {
                 for name in FILES {
                     assert_eq!(fs::read(root.join(name))?, name.as_bytes());
                 }
@@ -368,12 +382,94 @@ mod tests {
     }
 
     #[test]
+    fn core_handoff_excludes_gui_only_in_the_original_installation() {
+        temporary(|root| {
+            let guard = reserve_gui(root).unwrap().unwrap();
+            assert!(reserve_gui(root).unwrap().is_none());
+            assert!(reserve_gui(&root.join("another")).unwrap().is_some());
+            drop(guard);
+            assert!(reserve_gui(root).unwrap().is_some());
+        });
+    }
+
+    #[test]
+    fn standalone_core_stays_a_single_file() {
+        prepared(Program::Core, |root, next, backup| {
+            replace(root, next, backup, Program::Core, [], || {
+                assert_eq!(fs::read(root.join(FILES[1]))?, FILES[1].as_bytes());
+                assert!(!root.join(FILES[0]).exists());
+                assert!(!root.join("plugin").exists());
+                Ok(())
+            })
+            .unwrap();
+            assert!(!next.exists());
+            assert!(!backup.join("plugin").exists());
+        });
+    }
+
+    #[test]
+    fn standalone_core_updates_only_installed_plugins() {
+        prepared(Program::Core, |root, next, backup| {
+            fs::create_dir(root.join("plugin")).unwrap();
+            fs::write(root.join(FILES[3]), b"old lua").unwrap();
+            install(root, next, backup, Program::Core, || Ok(())).unwrap();
+            assert_eq!(fs::read(root.join(FILES[3])).unwrap(), FILES[3].as_bytes());
+            assert_eq!(fs::read(backup.join(FILES[3])).unwrap(), b"old lua");
+            assert!(!root.join(FILES[2]).exists());
+            assert!(!root.join(FILES[0]).exists());
+        });
+    }
+
+    #[test]
+    fn standalone_core_restarts_original_after_failed_upgrade() {
+        prepared(Program::Core, |root, next, backup| {
+            let starts = std::cell::Cell::new(0);
+            let error = replace(root, next, backup, Program::Core, [], || {
+                let bytes = fs::read(root.join(FILES[1]))?;
+                starts.set(starts.get() + 1);
+                if starts.get() == 1 {
+                    assert_eq!(bytes, FILES[1].as_bytes());
+                    anyhow::bail!("启动被拒绝");
+                }
+                assert_eq!(bytes, b"old");
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("启动被拒绝"));
+            assert_eq!(starts.get(), 2);
+            assert!(!root.join(FILES[0]).exists());
+            assert!(!root.join("plugin").exists());
+        });
+    }
+
+    #[test]
+    fn core_upgrades_companion_gui_and_plugins_in_full_installation() {
+        prepared(Program::Core, |root, next, backup| {
+            fs::write(root.join(FILES[0]), b"old gui").unwrap();
+            fs::create_dir(root.join("plugin")).unwrap();
+            fs::write(root.join(FILES[2]), b"old dll").unwrap();
+            install(root, next, backup, Program::Core, || {
+                for name in FILES {
+                    assert_eq!(fs::read(root.join(name))?, name.as_bytes());
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(fs::read(backup.join(FILES[0])).unwrap(), b"old gui");
+            assert_eq!(fs::read(backup.join(FILES[2])).unwrap(), b"old dll");
+        });
+    }
+
+    #[test]
     fn locked_replacement_restores_even_the_file_just_backed_up() {
-        prepared(|root, next, backup| {
+        prepared(Program::Gui, |root, next, backup| {
             fs::create_dir(root.join("plugin")).unwrap();
             fs::write(root.join(FILES[3]), b"old lua").unwrap();
             let _blocked = lock(&next.join(FILES[3]));
-            assert!(install(root, next, backup, || panic!("不能启动不完整的新版")).is_err());
+            assert!(install(root, next, backup, Program::Gui, || {
+                panic!("不能启动不完整的新版")
+            })
+            .is_err());
             assert_eq!(fs::read(root.join(FILES[0])).unwrap(), b"old");
             assert_eq!(fs::read(root.join(FILES[1])).unwrap(), b"old");
             assert!(!root.join(FILES[2]).exists());
@@ -383,8 +479,8 @@ mod tests {
 
     #[test]
     fn restart_failure_restores_old_files_and_removes_new_directory() {
-        prepared(|root, next, backup| {
-            let err = install(root, next, backup, || {
+        prepared(Program::Gui, |root, next, backup| {
+            let err = install(root, next, backup, Program::Gui, || {
                 assert_eq!(fs::read(root.join(FILES[3]))?, FILES[3].as_bytes());
                 anyhow::bail!("启动被拒绝")
             })
@@ -399,9 +495,9 @@ mod tests {
 
     #[test]
     fn rollback_reports_locked_backup_and_keeps_restoring_other_files() {
-        prepared(|root, next, backup| {
+        prepared(Program::Gui, |root, next, backup| {
             let mut blocked = None;
-            let err = install(root, next, backup, || {
+            let err = install(root, next, backup, Program::Gui, || {
                 blocked = Some(lock(&backup.join(FILES[1])));
                 anyhow::bail!("启动失败")
             })

@@ -22,6 +22,7 @@ pub enum Command {
     Home,
     Reload,
     Suspend,
+    Background(u32),
     Quit,
     Toggle(&'static str),
     ShowDefault,
@@ -190,6 +191,9 @@ impl Menu {
             self.add(parent, "窗口信息", Info);
         }
         self.add(parent, "设置(&D)", Settings);
+        if cfg.on("只保留核心后台", false) {
+            self.add(parent, "后台控制(&B)…", Background(crate::CORE_MENU));
+        }
         self.add(parent, "重载(&R)", Reload);
         self.add(parent, "退出(&E)", Quit);
     }
@@ -261,6 +265,23 @@ pub fn tray(owner: HWND, suspended: bool) -> Command {
     m.add(m.root, "退出(&E)", Quit);
     m.run(owner, mouse())
 }
+pub fn background(owner: HWND, paused: bool) -> Command {
+    let mut m = Menu::new();
+    if paused {
+        m.add(m.root, "恢复快速跳转(&P)", Background(crate::CORE_RESUME));
+    } else {
+        m.add(m.root, "暂停快速跳转(&P)", Background(crate::CORE_PAUSE));
+    }
+    m.add(m.root, "设置(&D)", Settings);
+    m.add(m.root, "重载配置(&R)", Reload);
+    m.divider();
+    m.add(m.root, "检查更新(&C)", Background(crate::CHECK_UPDATE));
+    m.add(m.root, "立即更新(&U)", Background(crate::INSTALL_UPDATE));
+    m.divider();
+    m.add(m.root, "退出核心(&E)", Quit);
+    m.run(owner, mouse())
+}
+
 pub fn more(owner: HWND, cfg: &Config, local: bool) -> Command {
     let mut m = Menu::new();
     m.settings(m.root, cfg, local);

@@ -37,6 +37,9 @@ struct Monitor {
     foreground: HWND,
     local: bool,
     paused: bool,
+    user_paused: bool,
+    update: Option<update::Task>,
+    update_status: &'static str,
     seen: HashMap<HWND, u32>,
     pending: Option<(bool, PathTask)>,
     auto_excluded: bool,
@@ -45,27 +48,30 @@ struct Monitor {
     poll: Instant,
 }
 impl Monitor {
-    fn new(hwnd: HWND) -> Result<Self> {
+    fn new(hwnd: HWND, cfg: Config) -> Self {
         let now = Instant::now();
-        Ok(Self {
+        Self {
             hwnd,
             gui: window(&GUI_CLASS),
             popup: None,
-            take_over: false,
+            take_over: cfg.on("只保留核心后台", false),
             keys: vec![],
-            cfg: Config::load()?,
+            cfg,
             modified: stamp(),
             active: None,
             foreground: null_mut(),
             local: false,
             paused: false,
+            user_paused: false,
+            update: None,
+            update_status: "",
             seen: HashMap::new(),
             pending: None,
             auto_excluded: false,
             since: now,
             checked: now,
             poll: now,
-        })
+        }
     }
     fn unbind(&mut self) {
         for key in self.keys.drain(..) {
@@ -91,10 +97,15 @@ impl Monitor {
             // The desktop controller restores open panels from 常驻窗口.dat.
             self.popup = None;
             self.take_over = false;
+            if !self.gui.is_null() {
+                self.user_paused = false;
+            }
         } else if !was_background {
             // Restore existing panels after the GUI exits. Keep `seen` so
             // switching mode never repeats auto-navigation or an auto-menu.
             self.take_over = true;
+        } else if let Some(popup) = &mut self.popup {
+            popup.apply_config(&self.cfg, self.modified)?;
         }
         self.reset();
         Ok(())
@@ -102,6 +113,80 @@ impl Monitor {
     fn background(&self) -> bool {
         self.cfg.on("只保留核心后台", false)
     }
+    fn popup(&mut self) -> &mut PopupHost {
+        self.popup
+            .get_or_insert_with(|| PopupHost::background(self.hwnd, self.cfg.clone()))
+    }
+
+    fn finish_dispatch(&mut self) {
+        if let Some(popup) = &mut self.popup {
+            if let Some((cfg, modified)) = popup.take_saved() {
+                self.cfg.clone_from(cfg);
+                self.modified = modified;
+            }
+            if popup.idle() {
+                self.popup = None;
+            }
+        }
+    }
+
+    fn set_paused(&mut self, pause: bool) -> Result<()> {
+        ensure!(
+            self.background() || self.gui.is_null(),
+            "请通过托盘菜单停用或恢复快速跳转"
+        );
+        if self.user_paused != pause {
+            self.user_paused = pause;
+            self.reset();
+            // Dropping the live surface releases its hover hotkey as well.
+            // Its saved window list is retained for resumption.
+            self.popup = None;
+            self.take_over = !pause && self.background();
+        }
+        notice::show(
+            if pause {
+                "快速跳转已暂停。再次运行核心程序可恢复。"
+            } else {
+                "快速跳转已恢复。"
+            },
+            false,
+        );
+        Ok(())
+    }
+
+    fn start_update(&mut self, install: bool) -> Result<()> {
+        ensure!(self.update.is_none(), "更新任务正在进行中");
+        let task = update::Task::start(install)?;
+        self.update_status = task.status();
+        notice::show(self.update_status, false);
+        self.update = Some(task);
+        Ok(())
+    }
+
+    fn poll_update(&mut self) -> Result<()> {
+        let Some(task) = &self.update else {
+            return Ok(());
+        };
+        if !task.finished() {
+            let status = task.status();
+            if status != self.update_status {
+                self.update_status = status;
+                notice::show(status, false);
+            }
+            return Ok(());
+        }
+        match self.update.take().unwrap().finish()? {
+            update::Outcome::Message(text) => notice::show(&text, false),
+            update::Outcome::Ready(package) => {
+                package.launch()?;
+                unsafe {
+                    PostQuitMessage(0);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn bind(&mut self) {
         self.unbind();
         let keys = if self.local {
@@ -130,14 +215,10 @@ impl Monitor {
         }
     }
     fn send(&mut self, id: usize, hwnd: HWND) -> Result<()> {
-        if self.background() {
-            // Ctrl+F has already navigated. It needs no visible surface.
-            if id != 2 {
-                let popup = self
-                    .popup
-                    .get_or_insert_with(|| PopupHost::background(self.hwnd, self.cfg.clone()));
-                popup.event(id, hwnd)?;
-            }
+        if self.background() || (id == 2 && self.gui.is_null()) {
+            // The same manual counter is used in both modes. Event 2 never
+            // opens a window and the idle host is released after dispatch.
+            self.popup().event(id, hwnd)?;
         } else if !self.gui.is_null() {
             unsafe {
                 let mut pid = 0;
@@ -155,15 +236,17 @@ impl Monitor {
     }
     fn error(&self, why: &str) {
         let _ = fs::write(home().join("核心错误.log"), why);
-        if !self.gui.is_null() {
-            unsafe {
-                PostMessageW(self.gui, FAILED, 0, 0);
-            }
+        if self.background()
+            || self.gui.is_null()
+            || unsafe { PostMessageW(self.gui, FAILED, 0, 0) == 0 }
+        {
+            notice::show(why, true);
         }
     }
     fn hotkey(&mut self, id: usize) -> Result<()> {
         let Some(t) = &self.active else { return Ok(()) };
         if self.paused
+            || self.user_paused
             || unsafe { GetForegroundWindow() } != t.hwnd
             || self.local != (id <= 3)
             || !t.valid()
@@ -186,6 +269,7 @@ impl Monitor {
         self.send(id, t.hwnd)
     }
     fn tick(&mut self) -> Result<()> {
+        self.poll_update()?;
         if !self.gui.is_null() && unsafe { IsWindow(self.gui) } == 0 {
             self.gui = null_mut();
             self.paused = false;
@@ -206,22 +290,19 @@ impl Monitor {
                 self.reload()?;
             }
         }
-        if self.paused {
+        if self.paused || self.user_paused {
             return Ok(());
         }
         if self.take_over && self.gui.is_null() {
             self.take_over = false;
-            if home().join("常驻窗口.dat").is_file() {
-                let mut popup = PopupHost::background(self.hwnd, self.cfg.clone());
-                popup.restore()?;
-                self.popup = Some(popup);
-            }
+            let mut popup = PopupHost::background(self.hwnd, self.cfg.clone());
+            popup.restore()?;
+            // Restoring a picker is not a new open: don't navigate or count twice.
+            self.seen.extend(popup.restored_targets());
+            self.popup = Some(popup);
         }
         if let Some(popup) = &mut self.popup {
             popup.tick()?;
-            if popup.idle() {
-                self.popup = None;
-            }
         }
         let hwnd = unsafe { GetForegroundWindow() };
         let changed = self.foreground != hwnd;
@@ -267,8 +348,8 @@ impl Monitor {
             }
             let result = result.and_then(|path| jump(t, &path, &self.cfg));
             if !automatic {
-                self.send(2, hwnd)?;
-                return result;
+                result?;
+                return self.send(2, hwnd);
             }
             if let Err(e) = result {
                 self.error(&e.to_string());
@@ -341,6 +422,14 @@ impl Monitor {
                         Ok(())
                     }
                     RELOAD => self.reload(),
+                    CORE_MENU => {
+                        let paused = self.user_paused;
+                        self.popup().control_menu(paused)
+                    }
+                    CORE_PAUSE | CORE_RESUME => self.set_paused(msg.message == CORE_PAUSE),
+                    CHECK_UPDATE | INSTALL_UPDATE => {
+                        self.start_update(msg.message == INSTALL_UPDATE)
+                    }
                     REARM => {
                         self.seen.remove(&(msg.wParam as HWND));
                         Ok(())
@@ -352,6 +441,7 @@ impl Monitor {
                         Ok(())
                     }
                 };
+                self.finish_dispatch();
                 if let Err(e) = result {
                     self.error(&format!("{e:#}"));
                 }
@@ -367,28 +457,71 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     }
     DefWindowProcW(hwnd, msg, w, l)
 }
+fn command(arg: &str) -> Result<u32> {
+    Ok(match arg {
+        "--stop" => WM_CLOSE,
+        "--reload" => RELOAD,
+        "--menu" => CORE_MENU,
+        "--pause" => CORE_PAUSE,
+        "--resume" => CORE_RESUME,
+        "--check-update" => CHECK_UPDATE,
+        "--update" => INSTALL_UPDATE,
+        _ => anyhow::bail!(
+            "支持 --menu、--pause、--resume、--reload、--stop、--check-update 和 --update"
+        ),
+    })
+}
+
 fn run() -> Result<()> {
     unsafe {
         let class = wide(&CORE_CLASS);
         let arg = env::args().nth(1);
-        if let Some(version) = arg
+        let version = arg
             .as_deref()
-            .and_then(|s| s.strip_prefix("--gui-version="))
-        {
+            .and_then(|s| s.strip_prefix("--gui-version="));
+        let request = if let Some(version) = version {
             ensure!(
                 version == env!("CARGO_PKG_VERSION"),
                 "核心与图形程序版本不匹配"
             );
-        } else if let Some(arg) = arg {
-            let hwnd = window(&CORE_CLASS);
-            let msg = match arg.as_str() {
-                "--stop" => WM_CLOSE,
-                "--reload" => RELOAD,
-                _ => anyhow::bail!("参数应为 --stop 或 --reload"),
-            };
-            if !hwnd.is_null() {
-                ensure!(PostMessageW(hwnd, msg, 0, 0) != 0, "发送核心控制消息失败");
+            None
+        } else {
+            arg.as_deref().map(command).transpose()?
+        };
+        let current = window(&CORE_CLASS);
+        if !current.is_null() {
+            if version.is_some() || (request.is_none() && !window(&GUI_CLASS).is_null()) {
+                return Ok(());
             }
+            let msg = request.unwrap_or(CORE_MENU);
+            if msg == CORE_MENU {
+                let mut pid = 0;
+                GetWindowThreadProcessId(current, &mut pid);
+                AllowSetForegroundWindow(pid);
+            }
+            if PostMessageW(current, msg, 0, 0) == 0 {
+                let error = GetLastError();
+                if error != ERROR_ACCESS_DENIED
+                    || !desktop::elevate(&Config::existing()?, arg.as_deref())?
+                {
+                    anyhow::bail!("发送核心控制消息失败（Windows 错误 {error}）");
+                }
+            }
+            return Ok(());
+        }
+        match request {
+            Some(WM_CLOSE | RELOAD) => return Ok(()),
+            Some(CORE_PAUSE | CORE_RESUME) => anyhow::bail!("当前目录的核心尚未运行"),
+            Some(CHECK_UPDATE) => {
+                if let update::Outcome::Message(text) = update::run(false, &Default::default())? {
+                    desktop::alert(&text);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        let cfg = Config::load()?;
+        if version.is_none() && desktop::elevate(&cfg, arg.as_deref())? {
             return Ok(());
         }
         let mutex = CreateMutexW(null(), 0, class.as_ptr());
@@ -424,25 +557,43 @@ fn run() -> Result<()> {
             !hwnd.is_null() && SetTimer(hwnd, 1, 50, None) != 0,
             "初始化监视器失败"
         );
-        let result = Monitor::new(hwnd)?.run();
+        if let Some(msg) = request {
+            PostMessageW(hwnd, msg, 0, 0);
+        }
+        let result = Monitor::new(hwnd, cfg).run();
         DestroyWindow(hwnd);
         CloseHandle(mutex);
         result
     }
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(update::MODE)) {
+        if update::apply().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(code) = sources::everything::worker_exit_code() {
         std::process::exit(code);
     }
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        if OleInitialize(null()) < 0 {
-            std::process::exit(1);
-        }
-        let result = run();
-        OleUninitialize();
+        let result = if OleInitialize(null()) < 0 {
+            Err(anyhow::anyhow!("初始化 Windows OLE 失败"))
+        } else {
+            let result = run();
+            OleUninitialize();
+            result
+        };
         if let Err(e) = result {
-            let _ = fs::write(home().join("核心错误.log"), format!("{e:#}"));
+            let message = format!("{e:#}");
+            let _ = fs::write(home().join("核心错误.log"), &message);
+            if !env::args()
+                .nth(1)
+                .is_some_and(|s| s.starts_with("--gui-version="))
+            {
+                desktop::alert(&message);
+            }
             std::process::exit(1);
         }
     }

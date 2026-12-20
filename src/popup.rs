@@ -58,8 +58,9 @@ impl Host {
     }
 
     fn notify(&self, message: &str) {
-        if let Self::Desktop(desk, _) = self {
-            desk.notify(message);
+        match self {
+            Self::Desktop(desk, _) => desk.notify(message),
+            Self::Background(_) => crate::notice::show(message, false),
         }
     }
 }
@@ -206,6 +207,7 @@ pub struct PopupHost {
     host: Host,
     cfg: Config,
     modified: Option<SystemTime>,
+    stored: bool,
     panels: Vec<Session>,
     availability: Option<availability::Availability>,
     waiting_menu: Option<WaitingMenu>,
@@ -221,6 +223,40 @@ impl PopupHost {
         Self::new(Host::Background(hwnd), cfg)
     }
 
+    pub fn control_menu(&mut self, paused: bool) -> Result<()> {
+        let cmd = menu::background(self.host.hwnd(), paused);
+        self.handle(cmd, None, true)
+    }
+
+    // The monitor is the only file watcher in background mode. A popup
+    // write goes back to the monitor in the same dispatch, not on a later tick.
+    pub fn take_saved(&mut self) -> Option<(&Config, Option<SystemTime>)> {
+        std::mem::take(&mut self.stored).then_some((&self.cfg, self.modified))
+    }
+
+    pub fn apply_config(&mut self, cfg: &Config, modified: Option<SystemTime>) -> Result<()> {
+        self.cfg.clone_from(cfg);
+        self.modified = modified;
+        self.stored = false;
+        self.waiting_menu = None;
+        self.pending_action = None;
+        let previous = self.panels.len();
+        self.panels
+            .retain(|p| p.target.valid() && !cfg.blocked(&p.target.exe));
+        self.refresh();
+        if self.panels.len() != previous {
+            self.remember()?;
+        }
+        Ok(())
+    }
+
+    pub fn restored_targets(&self) -> impl Iterator<Item = (HWND, u32)> + '_ {
+        self.panels
+            .iter()
+            .filter(|p| !p.global)
+            .map(|p| (p.target.hwnd, p.target.pid))
+    }
+
     pub fn idle(&self) -> bool {
         self.panels.is_empty() && self.waiting_menu.is_none() && self.pending_action.is_none()
     }
@@ -231,6 +267,7 @@ impl PopupHost {
             host,
             cfg,
             modified: stamp(),
+            stored: false,
             panels: vec![],
             availability: None,
             waiting_menu: None,
@@ -277,6 +314,7 @@ impl PopupHost {
         cfg.save()?;
         self.cfg = cfg;
         self.modified = stamp();
+        self.stored = matches!(self.host, Host::Background(_));
         Ok(())
     }
     fn count(&mut self, key: &str) -> Result<()> {
@@ -301,8 +339,10 @@ impl PopupHost {
         Ok(())
     }
     pub fn restore(&mut self) -> Result<()> {
-        let Ok(data) = fs::read_to_string(home().join("常驻窗口.dat")) else {
-            return Ok(());
+        let data = match fs::read_to_string(home().join("常驻窗口.dat")) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
         };
         for line in data.lines() {
             let mut it = line.split_whitespace();
@@ -313,6 +353,7 @@ impl PopupHost {
                 continue;
             };
             if it.next().and_then(|v| v.parse::<u32>().ok()) != Some(t.pid)
+                || unsafe { IsWindowVisible(t.hwnd) == 0 }
                 || t.auto_blocked(&self.cfg)
             {
                 continue;
@@ -434,6 +475,8 @@ impl PopupHost {
                 }
             }
             Home => desktop::open(home())?,
+            Background(message) => control(message, 0),
+            Reload if matches!(self.host, Host::Background(_)) => control(RELOAD, 0),
             Reload => self.reload()?,
             Suspend => {
                 self.paused = !self.paused;
@@ -706,7 +749,9 @@ impl PopupHost {
     }
 
     pub fn tick(&mut self) -> Result<()> {
-        if self.poll.elapsed() >= Duration::from_millis(750) {
+        if matches!(self.host, Host::Desktop(..))
+            && self.poll.elapsed() >= Duration::from_millis(750)
+        {
             self.poll = Instant::now();
             let modified = stamp();
             if modified.is_some() && modified != self.modified {

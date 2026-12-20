@@ -53,12 +53,17 @@ pub fn open_url(url: &'static str) -> Result<()> {
 }
 
 fn shell(verb: &str, path: &Path) -> Result<()> {
+    execute(verb, path, None)
+}
+
+fn execute(verb: &str, path: &Path, arg: Option<&str>) -> Result<()> {
+    let params = arg.map(wide);
     unsafe {
         let code = ShellExecuteW(
             null_mut(),
             wide(verb).as_ptr(),
             wide(&path.to_string_lossy()).as_ptr(),
-            null(),
+            params.as_ref().map_or(null(), |s| s.as_ptr()),
             null(),
             SW_SHOWNORMAL,
         ) as isize;
@@ -66,9 +71,10 @@ fn shell(verb: &str, path: &Path) -> Result<()> {
         Ok(())
     }
 }
-pub fn elevate(cfg: &Config) -> Result<bool> {
+pub fn elevate(cfg: &Config, arg: Option<&str>) -> Result<bool> {
     if cfg.on("管理员启动", false) && unsafe { IsUserAnAdmin() } == 0 {
-        shell("runas", &env::current_exe()?)?;
+        // Only pass the already parsed application switch to the UAC launch.
+        execute("runas", &env::current_exe()?, arg)?;
         return Ok(true);
     }
     Ok(false)

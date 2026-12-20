@@ -1,14 +1,7 @@
 use super::*;
 use crate::{
     desktop,
-    update::{self, Outcome, Prepared},
-};
-use std::{
-    sync::{
-        atomic::{AtomicU8, Ordering},
-        Arc,
-    },
-    thread::{self, JoinHandle},
+    update::{Outcome, Prepared, Task},
 };
 
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
@@ -79,10 +72,8 @@ impl Form {
 
 #[derive(Default)]
 pub(super) struct Update {
-    task: Option<JoinHandle<Result<Outcome>>>,
-    progress: Arc<AtomicU8>,
-    phase: u8,
-    installing: bool,
+    task: Option<Task>,
+    phase: &'static str,
     result: String,
 }
 
@@ -93,12 +84,7 @@ impl Update {
             return;
         }
         let message = if self.task.is_some() {
-            match self.phase {
-                0 => "正在查询 GitHub 最新正式版…",
-                1 => "正在下载更新包和校验文件…",
-                2 => "正在校验并解压更新包…",
-                _ => "正在准备重启…",
-            }
+            self.phase
         } else if self.result.is_empty() {
             "从 GitHub 获取最新正式版。"
         } else {
@@ -120,16 +106,15 @@ impl Update {
             GITHUB => desktop::open_url(REPO),
             ORIGINAL => desktop::open_url(ORIGINAL_URL),
             CHECK | INSTALL if self.task.is_none() => {
-                self.installing = id == INSTALL;
-                self.phase = 0;
-                self.progress.store(0, Ordering::Relaxed);
-                let progress = self.progress.clone();
                 ensure!(SetTimer(hwnd, TIMER, 150, None) != 0, "无法启动更新计时器");
-                match thread::Builder::new().spawn(move || update::run(id == INSTALL, &progress)) {
-                    Ok(task) => self.task = Some(task),
+                match Task::start(id == INSTALL) {
+                    Ok(task) => {
+                        self.phase = task.status();
+                        self.task = Some(task);
+                    }
                     Err(e) => {
                         KillTimer(hwnd, TIMER);
-                        return Err(e.into());
+                        return Err(e);
                     }
                 }
                 self.display(hwnd);
@@ -140,8 +125,11 @@ impl Update {
     }
 
     pub(super) unsafe fn poll(&mut self, hwnd: HWND) -> Result<Option<Prepared>> {
-        if !self.task.as_ref().is_some_and(JoinHandle::is_finished) {
-            let phase = self.progress.load(Ordering::Relaxed);
+        let Some(task) = &self.task else {
+            return Ok(None);
+        };
+        if !task.finished() {
+            let phase = task.status();
             if phase != self.phase {
                 self.phase = phase;
                 self.display(hwnd);
@@ -149,16 +137,11 @@ impl Update {
             return Ok(None);
         }
         KillTimer(hwnd, TIMER);
-        let result = self
-            .task
-            .take()
-            .unwrap()
-            .join()
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("更新任务意外中断")));
-        match result {
+        let installing = task.installing;
+        match self.task.take().unwrap().finish() {
             Ok(Outcome::Message(text)) => self.message(hwnd, &text),
             Ok(Outcome::Ready(package)) => return Ok(Some(package)),
-            Err(_) if !self.installing => self.message(hwnd, "检查失败，请检查网络后重试。"),
+            Err(_) if !installing => self.message(hwnd, "检查失败，请检查网络后重试。"),
             Err(e) => {
                 self.message(hwnd, "更新失败，当前版本未改变。");
                 return Err(e);

@@ -1,7 +1,6 @@
 #![windows_subsystem = "windows"]
 
 mod settings;
-mod update;
 
 use std::env;
 use windows_sys::Win32::{
@@ -14,12 +13,13 @@ use xy_quickjump::{
     palette::{self, colorref},
     popup, sources,
     target::Target,
-    wide, window, CORE_CLASS,
+    update, wide,
 };
 
 fn start() -> anyhow::Result<()> {
     let cfg = Config::load()?;
-    if desktop::elevate(&cfg)? {
+    let arg = env::args().nth(1).filter(|s| s == "--settings");
+    if desktop::elevate(&cfg, arg.as_deref())? {
         return Ok(());
     }
     popup::run_desktop(cfg, settings::show)

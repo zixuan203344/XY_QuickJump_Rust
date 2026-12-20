@@ -1,12 +1,14 @@
-//! Shared navigation and on-demand path controls. Settings and the updater
-//! live in the graphical executable, not in the background process.
+//! Shared navigation, on-demand controls and updates. The graphical settings
+//! editor and permanent tray remain exclusive to the desktop executable.
 mod availability;
 pub mod desktop;
 pub mod icon;
 mod menu;
+pub mod notice;
 pub mod palette;
 mod panel;
 pub mod popup;
+pub mod update;
 use popup::Groups;
 use target::Target;
 pub mod config;
@@ -40,6 +42,13 @@ pub const PAUSE: u32 = WM_APP + 11;
 pub const RELOAD: u32 = WM_APP + 12;
 pub const FAILED: u32 = WM_APP + 13;
 pub const REARM: u32 = WM_APP + 14;
+// Unlike PAUSE (the controller's temporary settings/menu lock), the user's
+// pause must survive opening and closing the settings window.
+pub const CORE_MENU: u32 = WM_APP + 15;
+pub const CORE_PAUSE: u32 = WM_APP + 16;
+pub const CORE_RESUME: u32 = WM_APP + 17;
+pub const CHECK_UPDATE: u32 = WM_APP + 18;
+pub const INSTALL_UPDATE: u32 = WM_APP + 19;
 pub fn window(class: &str) -> HWND {
     unsafe { FindWindowW(wide(class).as_ptr(), std::ptr::null()) }
 }

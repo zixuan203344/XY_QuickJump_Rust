@@ -1,9 +1,11 @@
-//! The current GUI's backup runs the installer, so neither live executable
-//! has to be overwritten until its original process has actually exited.
+//! The initiating executable's backup runs the installer after handoff.
 mod download;
 mod files;
+mod task;
 
-use crate::{home, window, Config, CORE_CLASS};
+pub use task::Task;
+
+use crate::{config::Config, home, instance_name, wide, window, CORE_CLASS, GUI_CLASS};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     env, fs,
@@ -18,10 +20,10 @@ use std::{
     sync::atomic::{AtomicU8, Ordering},
 };
 use windows_sys::Win32::{
-    Foundation::WAIT_OBJECT_0,
+    Foundation::{GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0},
     Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
     System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+        CreateMutexW, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     },
     UI::WindowsAndMessaging::GetWindowThreadProcessId,
@@ -35,6 +37,26 @@ const FILES: [&str; 4] = [
 ];
 const LATEST: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
 pub const MODE: &str = "--apply-update";
+const GUI_BUSY: &str = "同目录的当前版本图形程序正在运行，请先退出图形程序，或在「关于」中更新。";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Program {
+    Gui,
+    Core,
+}
+
+impl Program {
+    fn file(self) -> &'static str {
+        FILES[self as usize]
+    }
+
+    fn from_path(path: &Path) -> Option<Self> {
+        let name = path.file_name()?;
+        [Self::Gui, Self::Core]
+            .into_iter()
+            .find(|p| name == std::ffi::OsStr::new(p.file()))
+    }
+}
 
 pub enum Outcome {
     Message(String),
@@ -42,21 +64,17 @@ pub enum Outcome {
 }
 
 pub fn run(install: bool, progress: &AtomicU8) -> Result<Outcome> {
+    let exe = env::current_exe()?;
+    let initiator = Program::from_path(&exe);
+    if install && initiator == Some(Program::Core) {
+        ensure!(window(&GUI_CLASS).is_null(), GUI_BUSY);
+    }
     let (version, bytes) = match download::fetch(install, progress)? {
         download::Release::Current(message) => return Ok(Outcome::Message(message)),
         download::Release::New(version, bytes) => (version, bytes),
     };
     let root = home();
-    let gui = env::current_exe()?;
-    ensure!(
-        gui.file_name() == Some(FILES[0].as_ref()),
-        "请恢复程序原文件名后再更新"
-    );
-    let mut core_pid = 0;
-    unsafe {
-        GetWindowThreadProcessId(window(&CORE_CLASS), &mut core_pid);
-    }
-    ensure!(core_pid != 0, "未找到当前版本的配套核心");
+    let initiator = initiator.context("请恢复程序原文件名后再更新")?;
     let backups = root.join("backups");
     fs::create_dir_all(&backups).context("无法创建备份目录")?;
     ensure!(
@@ -70,6 +88,7 @@ pub fn run(install: bool, progress: &AtomicU8) -> Result<Outcome> {
     ));
     fs::create_dir(&backup)?;
     let mut prepared = Prepared {
+        initiator,
         backup,
         helper: None,
         committed: false,
@@ -79,12 +98,19 @@ pub fn run(install: bool, progress: &AtomicU8) -> Result<Outcome> {
     files::stage(&bytes, &version, &next).context("更新包解压或版本校验失败")?;
     drop(bytes);
     progress.store(3, Ordering::Relaxed);
-    let helper = prepared.backup.join(FILES[0]);
-    fs::copy(gui, &helper).context("无法备份图形程序")?;
-    let mut child = Command::new(helper)
-        .arg(MODE)
-        .arg(process::id().to_string())
-        .arg(core_pid.to_string())
+    let helper = prepared.backup.join(initiator.file());
+    fs::copy(exe, &helper).context("无法备份当前程序")?;
+    let mut command = Command::new(helper);
+    command.arg(MODE).arg(process::id().to_string());
+    if initiator == Program::Gui {
+        let mut core_pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(window(&CORE_CLASS), &mut core_pid);
+        }
+        ensure!(core_pid != 0, "未找到当前版本的配套核心");
+        command.arg(core_pid.to_string());
+    }
+    let mut child = command
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -96,13 +122,14 @@ pub fn run(install: bool, progress: &AtomicU8) -> Result<Outcome> {
     ready
         .read_exact(&mut signal)
         .context("更新助手无法确认当前程序与核心的身份")?;
+    ensure!(signal != [2], GUI_BUSY);
     ensure!(signal == [1], "更新助手未就绪");
     Ok(Outcome::Ready(prepared))
 }
 
-// Closing settings or discarding a result closes the anonymous pipe. The
-// helper may proceed only after an explicit handoff from the settings loop.
+// Discarding a result closes the anonymous pipe without authorizing replacement.
 pub struct Prepared {
+    initiator: Program,
     backup: PathBuf,
     helper: Option<Child>,
     committed: bool,
@@ -110,7 +137,13 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn launch(mut self) -> Result<()> {
-        let only = Config::existing()?.on("只保留核心后台", false);
+        let only = match self.initiator {
+            Program::Gui => Config::existing()?.on("只保留核心后台", false),
+            Program::Core => {
+                ensure!(window(&GUI_CLASS).is_null(), GUI_BUSY);
+                true
+            }
+        };
         self.helper
             .as_mut()
             .unwrap()
@@ -161,8 +194,8 @@ fn running(pid: u32, path: &Path) -> Result<OwnedHandle> {
     }
 }
 
-fn restart(root: &Path, index: usize) -> Result<()> {
-    let mut child = Command::new(root.join(FILES[index]))
+fn restart(root: &Path, program: Program) -> Result<()> {
+    let mut child = Command::new(root.join(program.file()))
         .current_dir(root)
         .spawn()
         .context("无法重启程序")?;
@@ -170,6 +203,27 @@ fn restart(root: &Path, index: usize) -> Result<()> {
         bail!("程序启动后异常退出：{:?}", child.try_wait()?);
     }
     Ok(())
+}
+
+// Match Desktop::create in the original installation, not the helper's backup
+// directory. Hold the guard through replacement so a GUI cannot race handoff.
+fn reserve_gui(root: &Path) -> Result<Option<OwnedHandle>> {
+    let class = wide(&instance_name(
+        "Controller",
+        root,
+        env!("CARGO_PKG_VERSION"),
+    ));
+    unsafe {
+        let raw = CreateMutexW(std::ptr::null(), 0, class.as_ptr());
+        let status = GetLastError();
+        if raw.is_null() && status == ERROR_ACCESS_DENIED {
+            // An elevated controller may already hold the mutex.
+            return Ok(None);
+        }
+        ensure!(!raw.is_null(), "无法确认图形程序是否已退出");
+        let handle = OwnedHandle::from_raw_handle(raw);
+        Ok((status != ERROR_ALREADY_EXISTS).then_some(handle))
+    }
 }
 
 pub fn apply() -> Result<()> {
@@ -180,23 +234,43 @@ pub fn apply() -> Result<()> {
             && backup
                 .file_name()
                 .is_some_and(|s| s.to_string_lossy().starts_with("upgrade-")),
-        "请从关于页启动更新"
+        "请从程序的更新入口启动更新"
     );
     let root = backups.parent().context("未找到程序目录")?;
     let next = backup.join("next");
     let mut args = env::args().skip(2);
     let mut pid = || -> Result<u32> { Ok(args.next().context("缺少原进程信息")?.parse()?) };
-    let gui = running(pid()?, &root.join(FILES[0]))?;
-    let core = running(pid()?, &root.join(FILES[1]))?;
-    io::stdout().write_all(&[1])?;
+    let initiator = Program::from_path(&env::current_exe()?).context("无效的更新助手")?;
+    let gui = if initiator == Program::Gui {
+        Some(running(pid()?, &root.join(Program::Gui.file()))?)
+    } else {
+        None
+    };
+    let core = running(pid()?, &root.join(Program::Core.file()))?;
+    ensure!(args.next().is_none(), "原进程信息不符");
+    let guard = if initiator == Program::Core {
+        reserve_gui(root)?
+    } else {
+        None
+    };
+    let busy = initiator == Program::Core && guard.is_none();
+    io::stdout().write_all(&[if busy { 2 } else { 1 }])?;
     io::stdout().flush()?;
     let mut mode = [0];
-    if io::stdin().read(&mut mode)? == 0 {
+    if busy || io::stdin().read(&mut mode)? == 0 {
         return Ok(());
     }
-    ensure!(mode[0] <= 1, "无效的重启方式");
-    let start = || restart(root, mode[0] as usize);
-    if let Err(e) = replace(root, &next, backup, [gui, core], start) {
+    let program = match mode[0] {
+        0 if initiator == Program::Gui => Program::Gui,
+        1 => Program::Core,
+        _ => bail!("无效的重启方式"),
+    };
+    let processes = gui.into_iter().chain([core]);
+    let result = replace(root, &next, backup, initiator, processes, || {
+        restart(root, program)
+    });
+    drop(guard);
+    if let Err(e) = result {
         crate::desktop::alert(&format!("自动更新失败：{e:#}"));
     }
     Ok(())
@@ -206,7 +280,8 @@ fn replace(
     root: &Path,
     next: &Path,
     backup: &Path,
-    processes: [OwnedHandle; 2],
+    initiator: Program,
+    processes: impl IntoIterator<Item = OwnedHandle>,
     start: impl Fn() -> Result<()>,
 ) -> Result<()> {
     for handle in processes {
@@ -214,7 +289,7 @@ fn replace(
             bail!("原进程未及时退出，文件未替换。请退出后手动重新启动。");
         }
     }
-    if let Err(error) = files::install(root, next, backup, &start) {
+    if let Err(error) = files::install(root, next, backup, initiator, &start) {
         if error.is::<files::IncompleteRollback>() {
             return Err(error.context(format!("备份位置：{}", backup.display())));
         }
