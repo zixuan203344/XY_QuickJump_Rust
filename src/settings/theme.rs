@@ -290,7 +290,7 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
         );
         r.left += px(hwnd, 19);
     }
-    if id == about::GITHUB {
+    if matches!(id, about::GITHUB | about::ORIGINAL) {
         let size = px(hwnd, 22);
         let icon = LoadImageW(
             GetModuleHandleW(null()),
@@ -302,7 +302,7 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
         );
         DrawIconEx(
             dc,
-            px(hwnd, 12),
+            (r.right - size) / 2,
             (r.bottom - size) / 2,
             icon,
             size,
@@ -311,14 +311,9 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
             null_mut(),
             DI_NORMAL,
         );
-        r.left += px(hwnd, 44);
-    }
-    let align = if nav || id == about::GITHUB {
-        DT_LEFT
     } else {
-        DT_CENTER
-    };
-    text(dc, child, r, ink, align);
+        text(dc, child, r, ink, if nav { DT_LEFT } else { DT_CENTER });
+    }
     if state & CDIS_FOCUS != 0
         && SendMessageW(child, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0
     {

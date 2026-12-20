@@ -34,15 +34,20 @@ impl Form {
             [176, 70, 551, 22],
         )?;
         self.section("项目与作者", 93)?;
-        self.caption(
-            concat!("Rust 重构：", env!("CARGO_PKG_AUTHORS")),
-            176,
-            116,
-            280,
-        )?;
-        self.caption("原版作者：逍遥", 460, 116, 267)?;
-        self.button(REPO, GITHUB, [176, 146, 424, 36])?;
-        self.button("原版项目", ORIGINAL, [612, 146, 115, 36])?;
+        for (id, author, url, y) in [
+            (
+                GITHUB,
+                concat!("Rust 重构：", env!("CARGO_PKG_AUTHORS")),
+                REPO,
+                120,
+            ),
+            (ORIGINAL, "原版项目：逍遥", ORIGINAL_URL, 158),
+        ] {
+            // Keep the full URL as the accessible name of the icon-only button.
+            self.button(url, id, [176, y, 34, 34])?;
+            self.caption(author, 220, y + 4, 174)?;
+            self.label(url.trim_start_matches("https://"), [396, y + 8, 331, 22])?;
+        }
         self.section("版本更新", 196)?;
         self.label(
             "悬停路径后按回车或中键即可跳转。升级前请退出程序，保留配置和历史文件。",

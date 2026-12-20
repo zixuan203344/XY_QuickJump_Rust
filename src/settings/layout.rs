@@ -104,7 +104,8 @@ impl Space {
             // Cuts run through the input areas in pages.rs, not their labels.
             let columns: &[i32] = match (self.page, y) {
                 (Page::Favorites | Page::Rules, _) => &[520],
-                (Page::About, 146 | 248 | 254) => &[370],
+                (Page::About, 120..=166) => &[550],
+                (Page::About, 248 | 254) => &[370],
                 (Page::Search, 108..=112) => &[500],
                 (Page::General, 74) | (Page::Jump, 42..=46) => &[320, 520, 680],
                 _ => &[370, 615],
