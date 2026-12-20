@@ -43,7 +43,7 @@ impl MovementHook {
                     // WinEvent callbacks alone need not release GetMessage.
                     PostMessageW(ui.hwnd, WM_NULL, 0, 0);
                 }
-                EVENT_SYSTEM_MOVESIZEEND => ui.target_drag.set(false),
+                EVENT_SYSTEM_MOVESIZEEND => ui.finish_drag(),
                 _ => {}
             }
             ui.sync_position(true);
@@ -524,28 +524,37 @@ impl Follow {
         let Some(r) = self.layout(work, frame, size, manual.then_some(now)) else {
             return;
         };
-        Self::move_to(hwnd, now, r);
+        Self::move_to(ui, now, r, false);
     }
 
-    fn move_to(hwnd: HWND, now: RECT, r: RECT) {
+    fn move_to(ui: &Ui, now: RECT, r: RECT, translate: bool) {
         let same_size =
             now.right - now.left == r.right - r.left && now.bottom - now.top == r.bottom - r.top;
         if !same_size || now.left != r.left || now.top != r.top {
+            let mut flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
+            if same_size {
+                flags |= SWP_NOSIZE;
+                // The classic frame and edit can synchronously repaint on
+                // every move. Reuse the composited surface until drag end.
+                if translate
+                    && ui.target_drag.get()
+                    && ui.view.try_borrow().is_ok_and(|v| !v.style.modern)
+                {
+                    flags |= SWP_NOREDRAW | SWP_DEFERERASE;
+                    ui.deferred_paint.set(true);
+                }
+            }
             unsafe {
                 // The old monitor's WM_GETMINMAXINFO can be larger than the new
                 // work area. This rectangle already includes the destination limits.
                 SetWindowPos(
-                    hwnd,
+                    ui.hwnd,
                     null_mut(),
                     r.left,
                     r.top,
                     r.right - r.left,
                     r.bottom - r.top,
-                    SWP_NOZORDER
-                        | SWP_NOOWNERZORDER
-                        | SWP_NOACTIVATE
-                        | SWP_NOSENDCHANGING
-                        | if same_size { SWP_NOSIZE } else { 0 },
+                    flags,
                 );
             }
         }
@@ -561,8 +570,13 @@ impl Follow {
         if frame.left == p.frame.left && frame.top == p.frame.top {
             return true;
         }
+        let inside = outer.left >= p.work.left
+            && outer.top >= p.work.top
+            && outer.right <= p.work.right
+            && outer.bottom <= p.work.bottom;
         if !self.parent_screen
-            || unsafe { MonitorFromRect(&outer, MONITOR_DEFAULTTONEAREST) } != p.monitor
+            || (!inside
+                && unsafe { MonitorFromRect(&outer, MONITOR_DEFAULTTONEAREST) } != p.monitor)
         {
             return false;
         }
@@ -572,7 +586,7 @@ impl Follow {
         };
         self.placement = Some(Placement { outer, frame, ..p });
         self.moved_since_tick = true;
-        Self::move_to(ui.hwnd, now, r);
+        Self::move_to(ui, now, r, true);
         true
     }
 
@@ -587,33 +601,33 @@ impl Follow {
                 }
                 return true;
             }
+            let mut outer = RECT::default();
+            if GetWindowRect(parent, &mut outer) == 0 {
+                return false;
+            }
+            // Samples and location callbacks often refer to the same frame.
+            // No extra window queries are needed until the rectangle changes.
+            if event
+                && ui.target_drag.get()
+                && self.placement.is_some_and(|p| {
+                    (outer.left, outer.top, outer.right, outer.bottom)
+                        == (p.outer.left, p.outer.top, p.outer.right, p.outer.bottom)
+                })
+            {
+                return true;
+            }
             if self.thread == 0
                 || GetWindowThreadProcessId(parent, null_mut()) != self.thread
                 || IsWindowVisible(parent) == 0
             {
                 return false;
             }
-            let mut outer = RECT::default();
             if IsIconic(parent) != 0 {
-                ui.target_drag.set(false);
+                ui.finish_drag();
                 if IsWindowVisible(hwnd) != 0 {
                     ShowWindow(hwnd, SW_HIDE);
                 }
                 return true;
-            }
-            if GetWindowRect(parent, &mut outer) == 0 {
-                return false;
-            }
-            // A regular tick disarms sampling even if the move-end event
-            // was lost (for example, when another window took capture).
-            if !event && ui.target_drag.get() {
-                let mut info = GUITHREADINFO {
-                    cbSize: size_of::<GUITHREADINFO>() as u32,
-                    ..Default::default()
-                };
-                ui.target_drag.set(
-                    GetGUIThreadInfo(self.thread, &mut info) != 0 && info.hwndMoveSize == parent,
-                );
             }
             let visible = IsWindowVisible(hwnd) != 0;
             let manual = ui.manual_layout.get();

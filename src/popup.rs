@@ -14,14 +14,23 @@ use menu::Command;
 use panel::{Action, Panel};
 use std::collections::HashMap;
 use std::{
+    cell::OnceCell,
     env, fs,
     mem::zeroed,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::Path,
     ptr::null_mut,
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant, SystemTime},
 };
-use windows_sys::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
+use windows_sys::Win32::{
+    Foundation::*,
+    System::Threading::{
+        CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_ALL_ACCESS,
+    },
+    UI::WindowsAndMessaging::*,
+};
 
 pub(super) type Groups = Vec<(String, Vec<Entry>)>;
 pub use panel::Preview;
@@ -202,6 +211,7 @@ pub struct PopupHost {
     waiting_menu: Option<WaitingMenu>,
     pending_action: Option<PendingAction>,
     search: Option<Search>,
+    drag_timer: OnceCell<Option<OwnedHandle>>,
     paused: bool,
     poll: Instant,
     quit: bool,
@@ -226,6 +236,7 @@ impl PopupHost {
             waiting_menu: None,
             pending_action: None,
             search: None,
+            drag_timer: OnceCell::new(),
             paused: false,
             poll: now,
             quit: false,
@@ -666,6 +677,34 @@ impl PopupHost {
         Ok(())
     }
 
+    // A one-shot timer is armed only while dragging. Incoming Windows
+    // messages wake the loop immediately instead of waiting out a sleep.
+    fn wait_for_drag(&self) {
+        unsafe {
+            let timer = self.drag_timer.get_or_init(|| {
+                let handle = CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                );
+                (!handle.is_null()).then(|| OwnedHandle::from_raw_handle(handle))
+            });
+            if let Some(timer) = timer {
+                let handle = timer.as_raw_handle();
+                let due = -10_000i64; // 1 ms, in 100 ns units
+                if SetWaitableTimer(handle, &due, 0, None, std::ptr::null(), 0) != 0
+                    && MsgWaitForMultipleObjectsEx(1, &handle, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                        != WAIT_FAILED
+                {
+                    return;
+                }
+            }
+        }
+        // High-resolution waitable timers require Windows 10 1803 or later.
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
     pub fn tick(&mut self) -> Result<()> {
         if self.poll.elapsed() >= Duration::from_millis(750) {
             self.poll = Instant::now();
@@ -789,24 +828,33 @@ pub fn run_desktop(cfg: Config, show: ShowSettings) -> Result<()> {
 // Only sample while a picker is being dragged. A core without a visible
 // panel stays on its normal blocking message loop.
 pub fn next_message(host: Option<&PopupHost>, msg: &mut MSG) -> Result<bool> {
-    loop {
-        let mut dragging = false;
-        if let Some(host) = host {
+    if let Some(host) = host {
+        loop {
+            let mut dragging = false;
             for panel in &host.panels {
                 dragging |= panel.view.sample_drag();
             }
-        }
-        unsafe {
             if !dragging {
-                return match GetMessageW(msg, null_mut(), 0, 0) {
-                    -1 => Err(std::io::Error::last_os_error().into()),
-                    n => Ok(n != 0),
-                };
+                break;
             }
-            if PeekMessageW(msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                return Ok(msg.message != WM_QUIT);
+            if unsafe { PeekMessageW(msg, null_mut(), 0, 0, PM_REMOVE) } == 0 {
+                host.wait_for_drag();
+                continue;
             }
+            // In core-only mode the 50 ms monitor timer shares this thread
+            // with the picker. Defer file, rule and search work, not input.
+            if msg.hwnd == host.host.hwnd()
+                && msg.message == WM_TIMER
+                && msg.wParam == 1
+                && host.panels.iter().any(|p| p.view.still_dragging())
+            {
+                continue;
+            }
+            return Ok(msg.message != WM_QUIT);
         }
-        std::thread::sleep(Duration::from_millis(2));
+    }
+    match unsafe { GetMessageW(msg, null_mut(), 0, 0) } {
+        -1 => Err(std::io::Error::last_os_error().into()),
+        n => Ok(n != 0),
     }
 }

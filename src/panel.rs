@@ -92,6 +92,7 @@ struct Ui {
     tip_changed: Cell<bool>,
     manual_layout: Cell<bool>,
     target_drag: Cell<bool>,
+    deferred_paint: Cell<bool>,
     follow: Cell<Option<Follow>>,
 }
 
@@ -205,6 +206,7 @@ impl Panel {
                 tip_changed: Cell::new(false),
                 manual_layout: Cell::new(false),
                 target_drag: Cell::new(false),
+                deferred_paint: Cell::new(false),
                 follow: Cell::new(Some(follow)),
             });
             let tip = (!preview).then(|| Tooltip::new(hwnd));
@@ -281,6 +283,27 @@ impl Panel {
 
     pub fn sample_drag(&self) -> bool {
         self.ui.target_drag.get() && self.ui.sync_position(true)
+    }
+
+    // Keep the regular host timer as a watchdog for cancelled native drags.
+    pub fn still_dragging(&self) -> bool {
+        let ui = &self.ui;
+        if !ui.target_drag.get() {
+            return false;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let tid = unsafe { GetWindowThreadProcessId(ui.target, null_mut()) };
+        if tid != 0
+            && unsafe { GetGUIThreadInfo(tid, &mut info) != 0 }
+            && info.hwndMoveSize == ui.target
+        {
+            return true;
+        }
+        ui.finish_drag();
+        false
     }
 
     pub fn tick(&mut self) -> Option<Action> {
@@ -399,6 +422,20 @@ impl Ui {
     fn redraw(&self) {
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+
+    fn finish_drag(&self) {
+        self.target_drag.set(false);
+        if self.deferred_paint.replace(false) && !self.destroyed.get() {
+            unsafe {
+                RedrawWindow(
+                    self.hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+                );
+            }
         }
     }
 
