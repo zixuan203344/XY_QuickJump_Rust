@@ -133,7 +133,7 @@ fn control(msg: u32, value: usize) {
 }
 fn connect() -> Result<()> {
     if window(&CORE_CLASS).is_null() {
-        let mut child = std::process::Command::new(home().join("xy-quickjump-core.exe"))
+        let mut child = std::process::Command::new(home().join(crate::CORE_EXE))
             .arg(concat!("--gui-version=", env!("CARGO_PKG_VERSION")))
             .spawn()?;
         let start = Instant::now();

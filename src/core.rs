@@ -17,7 +17,7 @@ use windows_sys::Win32::{
     },
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
-use xy_quickjump::{
+use xyjump::{
     config::{hotkey, Config},
     path_task::PathTask,
     popup::PopupHost,
@@ -559,6 +559,9 @@ fn run() -> Result<()> {
         );
         if let Some(msg) = request {
             PostMessageW(hwnd, msg, 0, 0);
+        }
+        if let Err(e) = desktop::migrate_startup(&cfg) {
+            notice::show(&format!("自启动项迁移失败：{e}"), true);
         }
         let result = Monitor::new(hwnd, cfg).run();
         DestroyWindow(hwnd);

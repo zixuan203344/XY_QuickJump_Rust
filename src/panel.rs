@@ -116,7 +116,7 @@ impl Panel {
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance,
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-                lpszClassName: w!("XYQuickJump.Rust.Panel"),
+                lpszClassName: w!("XYJump.Panel"),
                 ..Default::default()
             };
             ensure!(

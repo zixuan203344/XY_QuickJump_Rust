@@ -25,13 +25,16 @@ use std::{
     time::SystemTime,
 };
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+pub(crate) const GUI_EXE: &str = "XYJump.exe";
+pub(crate) const CORE_EXE: &str = "XYJumpCore.exe";
+
 // Both executables derive the same identity independently, including for
 // --stop/--reload. The absolute installation path must never enter a mutex name.
 fn instance_name(role: &str, dir: &Path, version: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     dir.as_os_str().to_ascii_lowercase().hash(&mut hasher);
-    format!("XYQuickJump.Rust.{role}.{version}.{:016x}", hasher.finish())
+    format!("XYJump.{role}.{version}.{:016x}", hasher.finish())
 }
 pub static CORE_CLASS: LazyLock<String> =
     LazyLock::new(|| instance_name("Core", home(), env!("CARGO_PKG_VERSION")));

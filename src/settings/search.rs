@@ -427,7 +427,7 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
         )],
         Page::About => &[(
             "",
-            "XY QuickJump Rust · 作者、GitHub、检查更新与统计",
+            "XYJump · 作者、GitHub、检查更新与统计",
             concat!(
                 "版本 ",
                 env!("CARGO_PKG_VERSION"),

@@ -20,16 +20,16 @@ try {
     $previous = $null
     try {
         New-Item -ItemType Directory -Path $plugin -Force | Out-Null
-        $files = 'xy-quickjump.exe','xy-quickjump-core.exe','plugin/Everything64.dll','plugin/get_tabs.lua'
+        $files = 'XYJump.exe','XYJumpCore.exe','plugin/Everything64.dll','plugin/get_tabs.lua'
         foreach ($file in $files) {
             Copy-Item -LiteralPath (Join-Path 'target\release' $file) -Destination (Join-Path $stage $file)
         }
         # 更新器只接受版本匹配的 ZIP、同名 SHA-256 和四个规范相对路径。
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $version = (Get-Item -LiteralPath "$stage\xy-quickjump.exe").VersionInfo.ProductVersion
+        $version = (Get-Item -LiteralPath "$stage\XYJump.exe").VersionInfo.ProductVersion
         $release = Join-Path $PSScriptRoot "release\v$version"
         New-Item -ItemType Directory -Force -Path $release | Out-Null
-        $name = "XY_QuickJump_Rust-v$version-windows-x64.zip"
+        $name = "XYJump-v$version-x64.zip"
         $archive = Join-Path $release $name
         $temp = "$stage.zip"
         try {
@@ -47,7 +47,7 @@ try {
             if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
         }
         if (Test-Path -LiteralPath $dest) {
-            $active = Get-Process -Name 'xy-quickjump','xy-quickjump-core' -ErrorAction SilentlyContinue |
+            $active = Get-Process -Name 'XYJump','XYJumpCore','xy-quickjump','xy-quickjump-core' -ErrorAction SilentlyContinue |
                 Where-Object { $_.Path -and ([IO.Path]::GetDirectoryName($_.Path) -eq $dest) }
             if ($active) { throw '发布目录正在运行，请先退出该目录的图形程序和核心。' }
             $backup = Join-Path $PSScriptRoot 'backups'

@@ -16,7 +16,7 @@ pub(super) const TIMER: usize = 1;
 impl Form {
     pub(super) unsafe fn about(&mut self, cfg: &Config) -> Result<()> {
         self.section(
-            concat!("XY QuickJump Rust    v", env!("CARGO_PKG_VERSION")),
+            concat!("XYJump · 快速跳转    v", env!("CARGO_PKG_VERSION")),
             12,
         )?;
         self.caption(

@@ -6,8 +6,8 @@
 /.dist-*/
 /.dist-*.zip
 /release/
-/xy-quickjump.exe
-/xy-quickjump-core.exe
+/XYJump.exe
+/XYJumpCore.exe
 /plugin/Everything64.dll
 /plugin/get_tabs.lua
 *.pdb

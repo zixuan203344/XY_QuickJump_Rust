@@ -20,7 +20,7 @@ const FOOT: u32 = rgb(0xf8fafc);
 const TEXT: u32 = rgb(0x1c304a);
 const MUTED: u32 = rgb(0x596b80);
 const LINE: u32 = rgb(0xdce4ee);
-const PALETTE_ID: *const u16 = w!("XYQuickJump.SettingsPalette");
+const PALETTE_ID: *const u16 = w!("XYJump.SettingsPalette");
 
 pub(super) unsafe fn select(hwnd: HWND, name: &str) {
     let index = palette::index(name);

@@ -2,7 +2,7 @@ use super::*;
 use std::cell::{Cell, RefCell};
 use windows_sys::Win32::Foundation::RECT;
 
-const PROP: *const u16 = w!("XY.QuickJump.Settings.Layout");
+const PROP: *const u16 = w!("XYJump.Settings.Layout");
 
 #[derive(Default)]
 pub(super) struct Layout {

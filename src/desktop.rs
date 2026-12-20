@@ -21,7 +21,7 @@ pub fn alert(text: &str) {
         MessageBoxW(
             null_mut(),
             wide(text).as_ptr(),
-            wide("XY 快速跳转").as_ptr(),
+            wide("XYJump · 快速跳转").as_ptr(),
             MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
         );
     }
@@ -39,7 +39,7 @@ pub fn open(path: &Path) -> Result<()> {
     shell("open", path)
 }
 pub(crate) fn open_settings() -> Result<()> {
-    let gui = crate::home().join("xy-quickjump.exe");
+    let gui = crate::home().join(crate::GUI_EXE);
     if gui.is_file() {
         std::process::Command::new(gui).arg("--settings").spawn()?;
         Ok(())
@@ -79,18 +79,84 @@ pub fn elevate(cfg: &Config, arg: Option<&str>) -> Result<bool> {
     }
     Ok(false)
 }
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP: &str = "XYJump";
+const OLD_STARTUP: &str = "XYQuickJumpRust";
+
+// A portable copy must not remove another installation's startup entry.
+fn owns_command(root: &Path, command: &str, files: &[&str]) -> bool {
+    let path = command.trim_matches('"');
+    files.iter().any(|file| {
+        root.join(file)
+            .as_os_str()
+            .eq_ignore_ascii_case(std::ffi::OsStr::new(path))
+    })
+}
+
+fn registered_here(name: &str, files: &[&str]) -> io::Result<bool> {
+    let mut size = 0;
+    let path = wide(RUN_KEY);
+    let name = wide(name);
+    let read = |data, size| unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            data,
+            size,
+        )
+    };
+    match read(null_mut(), &mut size) {
+        ERROR_FILE_NOT_FOUND => return Ok(false),
+        ERROR_SUCCESS => {}
+        e => return Err(io::Error::from_raw_os_error(e as i32)),
+    }
+    let mut buf = vec![0u16; size as usize / 2];
+    let result = read(buf.as_mut_ptr().cast(), &mut size);
+    if result != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    let cmd = String::from_utf16_lossy(&buf[..size as usize / 2]);
+    Ok(owns_command(
+        crate::home(),
+        cmd.trim_end_matches('\0'),
+        files,
+    ))
+}
+
+fn legacy_startup() -> io::Result<bool> {
+    registered_here(OLD_STARTUP, &["xy-quickjump.exe", "xy-quickjump-core.exe"])
+}
+
+pub fn migrate_startup(cfg: &Config) -> io::Result<()> {
+    if legacy_startup()? {
+        write_startup(cfg, true)?;
+    }
+    Ok(())
+}
+
 pub fn startup(cfg: &Config) -> io::Result<()> {
+    write_startup(cfg, legacy_startup()?)
+}
+
+fn write_startup(cfg: &Config, migrate: bool) -> io::Result<()> {
+    let enabled = cfg.on("开机自启", false);
+    let remove_current = !enabled && registered_here(STARTUP, &[crate::GUI_EXE, crate::CORE_EXE])?;
+    if !enabled && !remove_current && !migrate {
+        return Ok(());
+    }
+    let exe = crate::home().join(if cfg.on("只保留核心后台", false) {
+        crate::CORE_EXE
+    } else {
+        crate::GUI_EXE
+    });
     unsafe {
-        let enabled = cfg.on("开机自启", false);
-        let exe = if cfg.on("只保留核心后台", false) {
-            crate::home().join("xy-quickjump-core.exe")
-        } else {
-            env::current_exe()?
-        };
         let mut key = null_mut();
         let code = RegCreateKeyExW(
             HKEY_CURRENT_USER,
-            wide(r"Software\Microsoft\Windows\CurrentVersion\Run").as_ptr(),
+            wide(RUN_KEY).as_ptr(),
             0,
             null(),
             0,
@@ -102,8 +168,8 @@ pub fn startup(cfg: &Config) -> io::Result<()> {
         if code != ERROR_SUCCESS {
             return Err(io::Error::from_raw_os_error(code as i32));
         }
-        let name = wide("XYQuickJumpRust");
-        let code = if enabled {
+        let name = wide(STARTUP);
+        let mut code = if enabled {
             let cmd = wide(&format!("\"{}\"", exe.display()));
             RegSetValueExW(
                 key,
@@ -113,11 +179,16 @@ pub fn startup(cfg: &Config) -> io::Result<()> {
                 cmd.as_ptr().cast(),
                 (cmd.len() * 2) as u32,
             )
-        } else {
+        } else if remove_current {
             RegDeleteValueW(key, name.as_ptr())
+        } else {
+            ERROR_SUCCESS
         };
+        if migrate && code == ERROR_SUCCESS {
+            code = RegDeleteValueW(key, wide(OLD_STARTUP).as_ptr());
+        }
         RegCloseKey(key);
-        if code == ERROR_SUCCESS || (!enabled && code == ERROR_FILE_NOT_FOUND) {
+        if code == ERROR_SUCCESS || code == ERROR_FILE_NOT_FOUND {
             Ok(())
         } else {
             Err(io::Error::from_raw_os_error(code as i32))
@@ -232,7 +303,7 @@ impl Desktop {
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 class.as_ptr(),
-                wide("XY QuickJump Rust").as_ptr(),
+                wide("XYJump").as_ptr(),
                 WS_POPUP,
                 0,
                 0,
@@ -297,6 +368,28 @@ impl Desktop {
         }
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn migration_only_claims_the_current_installation() {
+        let dir = Path::new(r"D:\便携 软件");
+        let names = ["xy-quickjump.exe", "xy-quickjump-core.exe"];
+        assert!(owns_command(
+            dir,
+            r#""D:\便携 软件\xy-quickjump-core.exe""#,
+            &names
+        ));
+        assert!(owns_command(dir, r"d:\便携 软件\XY-QUICKJUMP.EXE", &names));
+        assert!(!owns_command(dir, r"D:\其他\xy-quickjump.exe", &names));
+        assert!(!owns_command(
+            dir,
+            r#""D:\便携 软件\xy-quickjump.exe" --settings"#,
+            &names
+        ));
+    }
+}
+
 impl Drop for Desktop {
     fn drop(&mut self) {
         self.tray(false);

@@ -670,8 +670,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "xy-quickjump"
-version = "0.2.11"
+name = "xyjump"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "chrono",

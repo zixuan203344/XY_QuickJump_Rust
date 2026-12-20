@@ -30,8 +30,8 @@ use windows_sys::Win32::{
 };
 
 const FILES: [&str; 4] = [
-    "xy-quickjump.exe",
-    "xy-quickjump-core.exe",
+    crate::GUI_EXE,
+    crate::CORE_EXE,
     "plugin/Everything64.dll",
     "plugin/get_tabs.lua",
 ];
@@ -54,7 +54,7 @@ impl Program {
         let name = path.file_name()?;
         [Self::Gui, Self::Core]
             .into_iter()
-            .find(|p| name == std::ffi::OsStr::new(p.file()))
+            .find(|p| name.eq_ignore_ascii_case(std::ffi::OsStr::new(p.file())))
     }
 }
 

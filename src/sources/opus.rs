@@ -136,7 +136,7 @@ fn export(win: &Window) -> Option<String> {
         return None;
     }
     let id = unsafe { CoCreateGuid().ok()? };
-    let output = Export(env::temp_dir().join(format!("xyquickjump-{id:?}.xml")));
+    let output = Export(env::temp_dir().join(format!("xyjump-{id:?}.xml")));
     let args = format!("/info \"{}\",paths", output.0.to_str()?);
     if unsafe { IsUserAnAdmin().as_bool() } && !elevated(win.pid) {
         launch_from_desktop(rt.to_str()?, &args).ok()?;

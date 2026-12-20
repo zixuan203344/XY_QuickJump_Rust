@@ -7,7 +7,7 @@ use windows_sys::Win32::{
     System::Ole::{OleInitialize, OleUninitialize},
     UI::HiDpi::*,
 };
-use xy_quickjump::{
+use xyjump::{
     config::{self, Config},
     desktop, home, icon,
     palette::{self, colorref},

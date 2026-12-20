@@ -11,8 +11,8 @@ fn main() {
         env!("CARGO_PKG_VERSION"),env!("CARGO_PKG_AUTHORS"),
     )).expect("生成 Windows 版本信息失败");
     for (resource, binary) in [
-        ("assets/icon.rc", "xy-quickjump"),
-        ("assets/core.rc", "xy-quickjump-core"),
+        ("assets/icon.rc", "XYJump"),
+        ("assets/core.rc", "XYJumpCore"),
     ] {
         embed_resource::compile_for(
             resource,

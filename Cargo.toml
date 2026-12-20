@@ -1,11 +1,20 @@
 [package]
-name = "xy-quickjump"
-version = "0.2.11"
+name = "xyjump"
+version = "0.2.12"
 repository = "https://github.com/zixuan203344/XY_QuickJump_Rust"
 authors = ["zixuan203344"]
 edition = "2021"
-default-run = "xy-quickjump"
+autobins = false
+default-run = "XYJump"
 description = "Windows 文件对话框快速跳转"
+
+[[bin]]
+name = "XYJump"
+path = "src/main.rs"
+
+[[bin]]
+name = "XYJumpCore"
+path = "src/core.rs"
 
 [dependencies]
 anyhow = "1"

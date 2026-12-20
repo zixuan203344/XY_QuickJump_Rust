@@ -15,9 +15,10 @@ BEGIN
         BEGIN
             VALUE "CompanyName", QJ_AUTHOR
             VALUE "FileDescription", QJ_DESCRIPTION
+            VALUE "InternalName", QJ_DESCRIPTION
             VALUE "FileVersion", QJ_VERSION
             VALUE "OriginalFilename", QJ_FILENAME
-            VALUE "ProductName", "XY QuickJump Rust"
+            VALUE "ProductName", "XYJump"
             VALUE "ProductVersion", QJ_VERSION
         END
     END

@@ -29,7 +29,7 @@ enum Notice<'a> {
 pub(super) fn fetch(install: bool, progress: &AtomicU8) -> Result<Release> {
     let session = unsafe {
         Handle::new(WinHttpOpen(
-            w!("XY-QuickJump"),
+            w!("XYJump"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),
@@ -57,7 +57,7 @@ pub(super) fn fetch(install: bool, progress: &AtomicU8) -> Result<Release> {
         )));
     }
     progress.store(1, Ordering::Relaxed);
-    let name = format!("XY_QuickJump_Rust-{tag}-windows-x64.zip");
+    let name = format!("XYJump-{tag}-x64.zip");
     let path = format!("{}/download/{tag}/{name}", github_path(RELEASES)?);
     let checksum = session.asset(&github, &format!("{path}.sha256"), 1024)?;
     let zip = session.asset(&github, &path, MAX_ZIP)?;

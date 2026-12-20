@@ -1,4 +1,4 @@
-# <img src="assets/quickjump.svg" width="40" alt=""> XY QuickJump Rust · 快速跳转
+# <img src="assets/quickjump.svg" width="40" alt=""> XYJump · 快速跳转
 
 **在「打开」「另存为」或「选择文件夹」时，直接跳到文件管理器里已经打开的目录。** 不用复制路径，也不用从盘符重新逐级展开。支持 Windows x64，无需安装 AutoHotkey、.NET 或 Rust。
 
@@ -15,8 +15,8 @@
 
 ## 快速开始
 
-1. 从最新正式版的 **Assets** 下载文件名以 `-windows-x64.zip` 结尾的压缩包，不要选 `Source code`。解压到有写权限的目录，保留 `plugin` 子目录。
-2. 运行 `xy-quickjump.exe`，它会启动同目录的后台核心。在资源管理器里打开一个目录，然后在应用中打开文件对话框。
+1. 从最新正式版的 **Assets** 下载 `XYJump-v版本号-x64.zip`，不要选 `Source code`。解压到有写权限的目录，保留 `plugin` 子目录。
+2. 运行 `XYJump.exe`，它会启动同目录的 `XYJumpCore.exe`。在资源管理器里打开一个目录，然后在应用中打开文件对话框。
 3. 按 **Ctrl+F** 跳到最近活动的文件管理器目录。想选其他位置时，在跟随窗口中搜索，鼠标移到目标行后按 **回车** 或 **中键**。例如，选中 A 后滑到 B 再按回车，就会进入 B。
 
 | 操作 | 适用场景 |
@@ -53,26 +53,30 @@
 - **核心独立更新**：再次运行核心打开「后台控制」菜单，选择「检查更新」或「立即更新」。不依赖图形程序；若图形程序正在运行，请关闭它或从「关于」更新。单文件部署只替换核心和已有的随附插件，不额外安装 GUI；完整部署会同步升级两个 EXE 和随附插件。
 - **保留数据**：只替换两个 EXE、`plugin/Everything64.dll` 和 `plugin/get_tabs.lua`，不覆盖个人配置、历史或其他插件。旧版文件保存在程序旁的 `backups/upgrade-时间戳-进程号/`。下载或校验失败不退出；替换或启动失败时尝试回滚并重启旧版。
 
-**从 v0.2.2 或更早版本升级**：首次需[手动下载](https://github.com/zixuan203344/XY_QuickJump_Rust/releases/latest)。退出托盘程序；如果只运行后台，执行 `.\xy-quickjump-core.exe --stop`。备份 `个人配置.ini` 和 `ICO\历史跳转.ini`，再将新版两个 EXE 和 `plugin` 一起解压覆盖到原目录。
+**从 v0.2.11 或更早版本迁移**：从 v0.2.12 起，程序和发布包都改用短名称。旧版更新器只识别原文件名，这次需[手动下载](https://github.com/zixuan203344/XY_QuickJump_Rust/releases/latest)。
+
+1. 从托盘退出旧版；如果只运行后台，在旧目录执行 `.\xy-quickjump-core.exe --stop`。
+2. 备份原目录，将旧的 `xy-quickjump.exe` 和 `xy-quickjump-core.exe` 移出该目录，保留 `个人配置.ini`、`ICO` 和自定义插件。
+3. 将新版解压到原目录，运行 `XYJump.exe`；单文件部署只需放入并运行 `XYJumpCore.exe`。首次启动会迁移指向本目录的旧自启动项，后续可继续使用「立即更新」。
 
 ## 选择运行方式
 
 | 入口 | 行为 |
 | --- | --- |
-| `xy-quickjump.exe` | 蓝色箭头文件夹。显示托盘，连接或启动同目录核心；提供菜单、跟随面板、搜索和设置。 |
-| `xy-quickjump.exe --settings` | 直接打开设置。图形程序已在运行时，再运行一次也能打开设置。 |
-| `xy-quickjump-core.exe` | 青色闪电文件夹。可单文件部署，无托盘。保留一键跳转、自动跳转、规则和历史；配置 `只保留核心后台=开启` 后，由核心按需显示跟随窗口和路径菜单。 |
-| `xy-quickjump-core.exe --menu` | 打开后台控制菜单。没有托盘时，也可以再次双击正在运行的核心 EXE。 |
-| `xy-quickjump-core.exe --pause` / `--resume` | 暂停或恢复核心的快捷键和自动动作。暂停收起跟随面板，恢复后重新关联仍有效的窗口。 |
-| `xy-quickjump-core.exe --reload` | 通知核心重读配置，同时刷新已打开的跟随面板。 |
-| `xy-quickjump-core.exe --check-update` | 检查最新正式版，不下载更新包。 |
-| `xy-quickjump-core.exe --update` | 委托同目录的核心下载、校验、安装并重启；若未运行则先启动核心。 |
-| `xy-quickjump-core.exe --stop` | 停止独立后台。完整模式请从托盘选择「退出」，同时退出两个进程。 |
+| `XYJump.exe` | 蓝色箭头文件夹。显示托盘，连接或启动同目录核心；提供菜单、跟随面板、搜索和设置。 |
+| `XYJump.exe --settings` | 直接打开设置。图形程序已在运行时，再运行一次也能打开设置。 |
+| `XYJumpCore.exe` | 青色闪电文件夹。可单文件部署，无托盘。保留一键跳转、自动跳转、规则和历史；配置 `只保留核心后台=开启` 后，由核心按需显示跟随窗口和路径菜单。 |
+| `XYJumpCore.exe --menu` | 打开后台控制菜单。没有托盘时，也可以再次双击正在运行的核心 EXE。 |
+| `XYJumpCore.exe --pause` / `--resume` | 暂停或恢复核心的快捷键和自动动作。暂停收起跟随面板，恢复后重新关联仍有效的窗口。 |
+| `XYJumpCore.exe --reload` | 通知核心重读配置，同时刷新已打开的跟随面板。 |
+| `XYJumpCore.exe --check-update` | 检查最新正式版，不下载更新包。 |
+| `XYJumpCore.exe --update` | 委托同目录的核心下载、校验、安装并重启；若未运行则先启动核心。 |
+| `XYJumpCore.exe --stop` | 停止独立后台。完整模式请从托盘选择「退出」，同时退出两个进程。 |
 
-**只保留核心后台**：在「设置 → 常规与快捷键」勾选后保存，图形进程退出。如果已启用开机自启，登录后也只启动核心。即使没有 `xy-quickjump.exe`，核心也能按需显示跟随窗口。
+**只保留核心后台**：在「设置 → 常规与快捷键」勾选后保存，图形进程退出。如果已启用开机自启，登录后也只启动核心。即使没有 `XYJump.exe`，核心也能按需显示跟随窗口。
 
 - 想在打开文件选择器时自动看到面板，请同时开启「自动与跳转 → 自动弹出跟随窗口」。窗口黑名单仍然有效。关闭自动弹出后，也能在受支持的对话框内按 `Ctrl+D` 呼出面板、按 `Ctrl+G` 打开菜单。
-- 需要修改设置时，运行 `xy-quickjump.exe`；取消勾选并保存即可恢复常驻图形界面。只部署核心时，可编辑 `个人配置.ini` 并运行 `xy-quickjump-core.exe --reload`。若不启用「只保留核心后台」而直接单独运行核心，则只执行后台操作。
+- 需要修改设置时，运行 `XYJump.exe`；取消勾选并保存即可恢复常驻图形界面。只部署核心时，可编辑 `个人配置.ini` 并运行 `XYJumpCore.exe --reload`。若不启用「只保留核心后台」而直接单独运行核心，则只执行后台操作。
 - 在跟随窗口的「更多 → 后台控制」中也可以暂停、重载和更新。暂停后再次运行核心即可选择「恢复快速跳转」。重新启动核心时，仍有效的跟随窗口会恢复，不重复自动跳转。
 - 复制路径、设置默认路径和运行错误均有短暂提示，不抢输入焦点。错误还会写入 `核心错误.log`。成功使用 `Ctrl+F` 一键跳转计入「关于」中的手动呼出次数。
 - 「隐藏托盘图标」只隐藏图标，不会退出图形进程。
@@ -83,14 +87,14 @@
 
 ```powershell
 .\package.ps1
-.\dist\xy-quickjump.exe --settings
+.\dist\XYJump.exe --settings
 ```
 
-`package.ps1` 每次只把两个 EXE 和 `plugin/` 下的 `Everything64.dll`、`get_tabs.lua` 放入新的 `dist/`。打包前请退出程序。原 `dist/` 整体保留在项目的 `backups/dist-时间戳/`，含个人配置、历史和自行添加的文件。请在其他可写位置运行自己的副本，**只分享刚构建、尚未运行的 `dist/`**。仅部署后台时可单独复制 `xy-quickjump-core.exe`。
+`package.ps1` 每次只把两个 EXE 和 `plugin/` 下的 `Everything64.dll`、`get_tabs.lua` 放入新的 `dist/`。打包前请退出程序。原 `dist/` 整体保留在项目的 `backups/dist-时间戳/`，含个人配置、历史和自行添加的文件。请在其他可写位置运行自己的副本，**只分享刚构建、尚未运行的 `dist/`**。仅部署后台时可单独复制 `XYJumpCore.exe`。
 
-脚本还会生成 `release/v版本号/XY_QuickJump_Rust-v版本号-windows-x64.zip` 和同名 `.zip.sha256`。发布正式版时，请用与两个 EXE 相同的 `v版本号` 标签，将这两个附件一起上传到 GitHub Release，供程序自动更新。
+脚本还会生成 `release/v版本号/XYJump-v版本号-x64.zip` 和同名 `.zip.sha256`。发布正式版时，请用与两个 EXE 相同的 `v版本号` 标签，将这两个附件一起上传到 GitHub Release，供程序自动更新。
 
-依赖已缓存时可运行 `.\package.ps1 -Offline`。只构建核心：`cargo build --release --locked --bin xy-quickjump-core`。运行 `cargo test --locked` 执行单元测试。
+依赖已缓存时可运行 `.\package.ps1 -Offline`。只构建核心：`cargo build --release --locked --bin XYJumpCore`。运行 `cargo test --locked` 执行单元测试。
 
 ## 跟随窗口与自动跳转
 

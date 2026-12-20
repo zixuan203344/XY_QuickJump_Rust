@@ -18,7 +18,7 @@ use windows_sys::{
     },
 };
 
-const CLASS: *const u16 = w!("XYQuickJump.Rust.Notice");
+const CLASS: *const u16 = w!("XYJump.Notice");
 const TEXT_FLAGS: u32 = DT_NOPREFIX | DT_WORDBREAK | DT_EDITCONTROL;
 const FADE_MS: u32 = 200;
 const ALPHA: u8 = 248;

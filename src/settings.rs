@@ -39,9 +39,9 @@ use windows_sys::{
         },
     },
 };
-use xy_quickjump::popup::{Preview, SettingsExit as Exit, SETTINGS_WIDTH as WIDTH};
+use xyjump::popup::{Preview, SettingsExit as Exit, SETTINGS_WIDTH as WIDTH};
 
-const TITLE: &str = "XiaoYao 快速跳转 · 设置";
+const TITLE: &str = "XYJump · 快速跳转设置";
 unsafe fn preview_inset(hwnd: HWND) -> i32 {
     Preview::inset(hwnd)
 }
@@ -1312,7 +1312,7 @@ fn validate_rules<'a>(section: &str, lines: impl Iterator<Item = &'a str>) -> Re
         "黑名单"
     };
     for (i, line) in lines.enumerate() {
-        xy_quickjump::target::validate_window_rule(line)
+        xyjump::target::validate_window_rule(line)
             .map_err(|e| anyhow::anyhow!("{group}第 {} 条规则：{e}\n{line}", i + 1))?;
     }
     Ok(())

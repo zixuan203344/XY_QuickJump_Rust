@@ -1,8 +1,8 @@
 use super::*;
 use position::{fit, outer_size, scale};
 
-const PROPERTY: *const u16 = w!("XYQuickJump.AppearancePreview");
-const INSET: *const u16 = w!("XYQuickJump.PreviewInset");
+const PROPERTY: *const u16 = w!("XYJump.AppearancePreview");
+const INSET: *const u16 = w!("XYJump.PreviewInset");
 pub(super) const DOCK: u32 = WM_APP + 50;
 
 pub(super) struct Dock {
