@@ -318,13 +318,15 @@ impl Panel {
             self.ui.hover_button.set(Hit::Empty);
             self.ui.pending_hover.set(None);
         }
+        let previous_group = self.ui.data.borrow().active;
         self.ui.data.borrow_mut().update(cfg, groups);
         self.ui.restyle(unsafe { GetDpiForWindow(self.ui.hwnd) });
         if reposition {
             self.ui.follow.set(Some(Follow::new(self.ui.target, cfg)));
             self.place();
         }
-        self.ui.refresh(false);
+        let group_changed = previous_group != self.ui.data.borrow().active;
+        self.ui.refresh(group_changed);
     }
 
     pub fn sample_drag(&self) -> bool {

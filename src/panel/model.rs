@@ -87,13 +87,12 @@ pub(super) struct Model {
 }
 
 impl Model {
-    pub fn new(cfg: &Config, groups: Groups) -> Self {
+    fn initial_group(cfg: &Config, groups: &Groups, overrides: &Overrides) -> usize {
         let start = cfg.get("初始文本框内容", "当前打开");
         let mut active = groups
             .iter()
             .position(|(name, _)| name.eq_ignore_ascii_case(start))
             .unwrap_or(0);
-        let overrides = Overrides::load(cfg, &groups, &[]);
         if active == 0
             && groups.len() > 1
             && groups[0].1.is_empty()
@@ -101,6 +100,12 @@ impl Model {
         {
             active = 1;
         }
+        active
+    }
+
+    pub fn new(cfg: &Config, groups: Groups) -> Self {
+        let overrides = Overrides::load(cfg, &groups, &[]);
+        let active = Self::initial_group(cfg, &groups, &overrides);
         let mut model = Self {
             overrides,
             cfg: cfg.clone(),
@@ -227,10 +232,19 @@ impl Model {
             self.deadline = Some(Instant::now());
         }
         self.overrides = Overrides::load(cfg, &groups, &self.external);
-        self.cfg = cfg.clone();
+        let initial_changed =
+            self.cfg.get("初始文本框内容", "当前打开") != cfg.get("初始文本框内容", "当前打开");
+        if initial_changed {
+            self.active = Self::initial_group(cfg, &groups, &self.overrides);
+        }
+        self.cfg.clone_from(cfg);
         self.buttons = buttons(cfg, &groups);
         self.groups = groups;
-        self.filter(keep.as_deref());
+        self.filter(if initial_changed && self.query.is_empty() {
+            None
+        } else {
+            keep.as_deref()
+        });
     }
 
     pub fn changed(&mut self, query: String) {
@@ -447,6 +461,32 @@ mod tests {
         assert_eq!(model.get(0).unwrap().path, r"D:\other");
         assert_eq!(model.get(1).unwrap().path, r"D:\favorite");
         assert_eq!(model.len(), 2);
+    }
+
+    #[test]
+    fn live_apply_switches_the_start_group_only_when_it_changes() {
+        let mut cfg = Config::from_text("[基础配置]\n初始文本框内容=当前打开");
+        let groups = vec![
+            ("当前打开".into(), vec![entry(r"D:\active", "")]),
+            ("常用路径".into(), vec![entry(r"D:\favorite", "")]),
+            ("历史打开".into(), vec![entry(r"D:\history", "")]),
+        ];
+        let mut model = Model::new(&cfg, groups.clone());
+        model.active = 2;
+        model.search();
+        cfg.set("界面风格", "经典");
+        model.update(&cfg, groups.clone());
+        assert_eq!(model.path(), Some(r"D:\history"));
+        cfg.set("初始文本框内容", "常用路径");
+        model.update(&cfg, groups.clone());
+        assert_eq!(model.path(), Some(r"D:\favorite"));
+        model.changed("history".into());
+        model.search();
+        cfg.set("初始文本框内容", "当前打开");
+        model.update(&cfg, groups);
+        assert_eq!(model.query, "history");
+        assert_eq!(model.path(), Some(r"D:\history"));
+        assert_eq!(model.active, 0);
     }
 
     #[test]

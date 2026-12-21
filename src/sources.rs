@@ -121,7 +121,7 @@ fn identify(hwnd: HWND, buffer: &mut [u16]) -> Option<Window> {
     })
 }
 
-fn windows(parent: HWND) -> Vec<HWND> {
+pub(crate) fn windows(parent: HWND) -> Vec<HWND> {
     unsafe extern "system" fn collect(hwnd: HWND, param: isize) -> i32 {
         if IsWindowVisible(hwnd) != 0 {
             (*(param as *mut Vec<HWND>)).push(hwnd);

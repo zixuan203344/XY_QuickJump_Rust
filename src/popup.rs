@@ -1,4 +1,5 @@
 //! One implementation of the path panel, menu and search for either host.
+mod editor;
 use crate::{
     availability, config, default_path, desktop, home, item_editor,
     items::{custom_slots, Change, Source},
@@ -8,6 +9,7 @@ use crate::{
     target::{directory, RuleAction, Target},
     window, CORE_CLASS, EVENT, FAILED, PAUSE, RELOAD,
 };
+pub use editor::{SettingsLink, SETTINGS_REQUEST};
 
 use anyhow::{ensure, Result};
 use config::{unique, Config, Entry};
@@ -49,8 +51,7 @@ pub enum SettingsEntry {
     Probe,
 }
 
-pub type ShowSettings =
-    fn(Config, SettingsEntry, &mut dyn FnMut() -> Result<()>) -> Result<SettingsExit>;
+pub type ShowSettings = fn(Config, SettingsEntry, &SettingsLink) -> Result<SettingsExit>;
 
 enum Host {
     Desktop(Box<Desktop>, ShowSettings),
@@ -157,6 +158,7 @@ fn connect() -> Result<()> {
 struct Session {
     target: Target,
     global: bool,
+    automatic: bool,
     view: Panel,
     pending: Option<Groups>,
 }
@@ -210,6 +212,7 @@ impl Search {
 }
 pub struct PopupHost {
     host: Host,
+    editor: Option<editor::Editor>,
     cfg: Config,
     modified: Option<SystemTime>,
     stored: bool,
@@ -247,8 +250,14 @@ impl PopupHost {
         self.waiting_menu = None;
         self.pending_action = None;
         let previous = self.panels.len();
-        self.panels
-            .retain(|p| p.target.valid() && !cfg.blocked(&p.target.exe));
+        self.panels.retain(|p| {
+            p.target.valid()
+                && !cfg.blocked(&p.target.exe)
+                && (!p.automatic
+                    || (cfg.on("自动弹出常驻窗口", true)
+                        && !p.target.auto_blocked(cfg)
+                        && p.target.supported(cfg)))
+        });
         self.refresh();
         if self.panels.len() != previous {
             self.remember()?;
@@ -271,6 +280,7 @@ impl PopupHost {
         let now = Instant::now();
         Self {
             host,
+            editor: None,
             cfg,
             modified: stamp(),
             stored: false,
@@ -325,25 +335,117 @@ impl PopupHost {
         }
     }
     fn reload(&mut self) -> Result<()> {
-        self.cfg = Config::load()?;
-        self.modified = stamp();
+        let cfg = Config::load()?;
+        let modified = stamp();
+        let was_background = self.cfg.on("只保留核心后台", false);
+        let background = cfg.on("只保留核心后台", false);
+        let sync = cfg.on("自动弹出常驻窗口", true)
+            && (!self.cfg.on("自动弹出常驻窗口", true)
+                || self.cfg.get("屏蔽xiaoyao程序列表", "") != cfg.get("屏蔽xiaoyao程序列表", "")
+                || ["窗口列表1", "窗口列表2", crate::target::JUMP_RULES]
+                    .iter()
+                    .any(|key| self.cfg.lines(key).ne(cfg.lines(key))));
         if let Host::Desktop(desk, _) = &mut self.host {
+            desk.tray(!background && !cfg.on("隐藏软件托盘图标", false));
+            if background {
+                // Keep the editor alive, not a second set of panels. The
+                // monitor can restore the saved owners immediately.
+                self.panels.clear();
+                self.folders = None;
+                self.pending_action = None;
+                self.waiting_menu = None;
+                self.quit = self.editor.is_none();
+            }
             connect()?;
-            self.quit = self.cfg.on("只保留核心后台", false);
-            desk.tray(!self.quit && !self.cfg.on("隐藏软件托盘图标", false));
+        }
+        if matches!(self.host, Host::Desktop(..)) && (background || was_background) {
+            self.cfg = cfg;
+            self.modified = modified;
+            if !background && !self.paused {
+                self.restore()?;
+            }
+        } else {
+            self.apply_config(&cfg, modified)?;
+        }
+        if matches!(self.host, Host::Desktop(..)) {
+            if sync {
+                self.sync_panels()?;
+            }
             desktop::startup(&self.cfg)?;
         }
-        if !self.quit {
-            self.refresh();
+        Ok(())
+    }
+
+    fn sync_panels(&mut self) -> Result<()> {
+        if self.cfg.on("只保留核心后台", false) {
+            control(crate::SYNC_PANELS, 0);
+            Ok(())
+        } else {
+            self.attach_visible()
+        }
+    }
+
+    // Settings can take foreground before the monitor sees an already-open
+    // picker. Attach without activating, jumping, showing a menu or counting.
+    pub fn attach_visible(&mut self) -> Result<()> {
+        if self.paused || !self.cfg.on("自动弹出常驻窗口", true) {
+            return Ok(());
+        }
+        let mut gui_pid = 0;
+        let gui = window(&crate::GUI_CLASS);
+        if !gui.is_null() {
+            unsafe {
+                GetWindowThreadProcessId(gui, &mut gui_pid);
+            }
+        }
+        for hwnd in sources::windows(null_mut()) {
+            if unsafe {
+                IsIconic(hwnd) != 0
+                    || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) == 0
+            } || self
+                .panels
+                .iter()
+                .any(|p| !p.global && p.target.hwnd == hwnd)
+            {
+                continue;
+            }
+            let Some(t) = Target::read(hwnd) else {
+                continue;
+            };
+            if t.pid != gui_pid && !t.auto_blocked(&self.cfg) && t.supported(&self.cfg) && t.valid()
+            {
+                self.panel(&t, false, false, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_editor(&mut self) -> Result<()> {
+        if !self.editor.as_ref().is_some_and(editor::Editor::finished) {
+            return Ok(());
+        }
+        let result = self.editor.take().unwrap().finish();
+        match result {
+            Ok(SettingsExit::Updating) => {
+                control(WM_CLOSE, 0);
+                self.quit = true;
+            }
+            Ok(SettingsExit::Saved) => self.reload()?,
+            Ok(SettingsExit::Cancelled) => (),
+            Err(e) => self.host.notify(&format!("设置窗口退出：{e:#}")),
+        }
+        if self.cfg.on("只保留核心后台", false) {
+            self.quit = true;
         }
         Ok(())
     }
     fn store(&mut self, change: impl FnOnce(&mut Config)) -> Result<()> {
-        let mut cfg = Config::existing()?;
-        change(&mut cfg);
-        cfg.save()?;
-        self.cfg = cfg;
-        self.modified = stamp();
+        (self.cfg, self.modified) = config::edit_settings(|| {
+            let mut cfg = Config::existing()?;
+            change(&mut cfg);
+            cfg.save()?;
+            Ok((cfg, stamp()))
+        })?;
         self.stored = matches!(self.host, Host::Background(_));
         Ok(())
     }
@@ -405,10 +507,11 @@ impl PopupHost {
     ) -> Result<()> {
         if let Some(p) = self
             .panels
-            .iter()
+            .iter_mut()
             .find(|p| p.target.hwnd == t.hwnd && p.global == global)
         {
             if focus {
+                p.automatic = false;
                 p.view.focus();
             }
             return Ok(());
@@ -423,6 +526,7 @@ impl PopupHost {
         self.panels.push(Session {
             target: t.clone(),
             global,
+            automatic: !focus && !global && self.cfg.on("自动弹出常驻窗口", true),
             view,
             pending,
         });
@@ -489,23 +593,25 @@ impl PopupHost {
                 let Host::Desktop(_, show) = self.host else {
                     return desktop::open_settings();
                 };
-                self.pending_action = None;
-                self.waiting_menu = None;
-                control(PAUSE, 1);
                 let entry = match cmd {
                     About => SettingsEntry::About,
                     Probe => SettingsEntry::Probe,
                     _ => SettingsEntry::General,
                 };
-                let result = show(self.cfg.clone(), entry, &mut || self.reload());
-                if matches!(result, Ok(SettingsExit::Updating)) {
-                    control(WM_CLOSE, 0);
-                    self.quit = true;
-                    return Ok(());
-                }
-                control(PAUSE, self.paused as usize);
-                if matches!(result?, SettingsExit::Saved) {
-                    self.reload()?;
+                self.finish_editor()?;
+                if let Some(editor) = &self.editor {
+                    editor.activate(entry);
+                } else if !self.quit {
+                    let sync = !matches!(entry, SettingsEntry::Probe);
+                    self.editor = Some(editor::Editor::start(
+                        self.host.hwnd(),
+                        show,
+                        self.cfg.clone(),
+                        entry,
+                    )?);
+                    if sync {
+                        self.sync_panels()?;
+                    }
                 }
             }
             Home => desktop::open(home())?,
@@ -709,8 +815,11 @@ impl PopupHost {
                         "本分组已包含该路径"
                     );
                 }
-                let mut cfg = Config::existing()?;
-                source.add(&mut cfg, &t.exe, &entry)?;
+                let cfg = config::edit_settings(|| {
+                    let mut cfg = Config::existing()?;
+                    source.add(&mut cfg, &t.exe, &entry)?;
+                    Ok(cfg)
+                })?;
                 self.items_changed(cfg, &format!("已增加到「{name}」"));
                 return Ok(());
             }
@@ -742,8 +851,11 @@ impl PopupHost {
                 } else {
                     None
                 };
-                let mut cfg = Config::existing()?;
-                item.commit(&mut cfg, &t.exe, change, edited.as_ref())?;
+                let cfg = config::edit_settings(|| {
+                    let mut cfg = Config::existing()?;
+                    item.commit(&mut cfg, &t.exe, change, edited.as_ref())?;
+                    Ok(cfg)
+                })?;
                 let feedback = match change {
                     Change::Copy(slot) => {
                         format!("已复制到「{}」", Source::Favorite(slot).name(&self.cfg))
@@ -866,6 +978,12 @@ impl PopupHost {
     }
 
     pub fn tick(&mut self) -> Result<()> {
+        if self.editor.is_some() {
+            self.finish_editor()?;
+        }
+        if self.quit {
+            return Ok(());
+        }
         if matches!(self.host, Host::Desktop(..))
             && self.poll.elapsed() >= Duration::from_millis(750)
         {
@@ -920,6 +1038,7 @@ impl PopupHost {
         if msg.hwnd == desk.hwnd {
             match msg.message {
                 WM_TIMER => return self.tick(),
+                editor::APPLIED => return self.reload(),
                 EVENT => return self.event(msg.wParam, msg.lParam as HWND),
                 FAILED => {
                     desk.notify(&fs::read_to_string(home().join("核心错误.log"))?);
@@ -961,20 +1080,19 @@ impl PopupHost {
     fn run(&mut self) -> Result<()> {
         connect()?;
         let only = self.cfg.on("只保留核心后台", false);
+        if !only {
+            let Host::Desktop(desk, _) = &mut self.host else {
+                unreachable!()
+            };
+            desk.tray(!self.cfg.on("隐藏软件托盘图标", false));
+            if let Err(e) = desktop::startup(&self.cfg) {
+                desk.notify(&e.to_string());
+            }
+            self.restore()?;
+        }
         if only || env::args().nth(1).as_deref() == Some("--settings") {
             self.handle(Command::Settings, None, true)?;
         }
-        if self.quit || self.cfg.on("只保留核心后台", false) {
-            return Ok(());
-        }
-        let Host::Desktop(desk, _) = &mut self.host else {
-            unreachable!()
-        };
-        desk.tray(!self.cfg.on("隐藏软件托盘图标", false));
-        if let Err(e) = desktop::startup(&self.cfg) {
-            desk.notify(&e.to_string());
-        }
-        self.restore()?;
         let mut msg = unsafe { zeroed() };
         while !self.quit && next_message(Some(self), &mut msg)? {
             if let Err(e) = self.message(&msg) {

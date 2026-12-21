@@ -47,7 +47,7 @@ pub const PAUSE: u32 = WM_APP + 11;
 pub const RELOAD: u32 = WM_APP + 12;
 pub const FAILED: u32 = WM_APP + 13;
 pub const REARM: u32 = WM_APP + 14;
-// Unlike PAUSE (the controller's temporary settings/menu lock), the user's
+// Unlike PAUSE (the desktop tray's suspension state), the user's
 // pause must survive opening and closing the settings window.
 pub const CORE_MENU: u32 = WM_APP + 15;
 pub const CORE_PAUSE: u32 = WM_APP + 16;
@@ -55,6 +55,7 @@ pub const CORE_RESUME: u32 = WM_APP + 17;
 pub const CHECK_UPDATE: u32 = WM_APP + 18;
 pub const INSTALL_UPDATE: u32 = WM_APP + 19;
 pub const MANUAL_CHOICE: u32 = WM_APP + 20;
+pub const SYNC_PANELS: u32 = WM_APP + 23;
 pub fn window(class: &str) -> HWND {
     unsafe { FindWindowW(wide(class).as_ptr(), std::ptr::null()) }
 }

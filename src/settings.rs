@@ -42,7 +42,10 @@ use windows_sys::{
         },
     },
 };
-use xyjump::popup::{Preview, SettingsEntry, SettingsExit as Exit, SETTINGS_WIDTH as WIDTH};
+use xyjump::popup::{
+    Preview, SettingsEntry, SettingsExit as Exit, SettingsLink, SETTINGS_REQUEST,
+    SETTINGS_WIDTH as WIDTH,
+};
 
 const TITLE: &str = "XYJump · 快速跳转设置";
 unsafe fn preview_inset(hwnd: HWND) -> i32 {
@@ -301,11 +304,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     1
 }
 
-pub fn show(
-    cfg: Config,
-    entry: SettingsEntry,
-    applied: &mut dyn FnMut() -> Result<()>,
-) -> Result<Exit> {
+pub fn show(cfg: Config, entry: SettingsEntry, link: &SettingsLink) -> Result<Exit> {
     unsafe {
         let _controls = widgets::Controls::load()?;
         let template = Template {
@@ -349,9 +348,10 @@ pub fn show(
         };
         SetWindowTextW(hwnd, wide(TITLE).as_ptr());
         ui.position()?;
+        link.opened(hwnd);
         if standalone {
             PostMessageW(hwnd, ACTION, PICK_DIAGNOSE as usize, 0);
-            return ui.run(cfg, applied, true);
+            return ui.run(cfg, link, true);
         }
         ui.layout.attach(hwnd);
         ui.frame()?;
@@ -360,7 +360,7 @@ pub fn show(
         SetForegroundWindow(hwnd);
         let tab = PAGES.iter().position(|(page, _)| *page == ui.page).unwrap();
         SetFocus(GetDlgItem(hwnd, NAV + tab as i32));
-        ui.run(cfg, applied, false)
+        ui.run(cfg, link, false)
     }
 }
 
@@ -908,7 +908,7 @@ impl Form {
     unsafe fn run(
         &mut self,
         mut saved: Config,
-        mut applied: impl FnMut() -> Result<()>,
+        link: &SettingsLink,
         standalone: bool,
     ) -> Result<Exit> {
         let mut draft = saved.clone();
@@ -933,6 +933,22 @@ impl Form {
                 continue;
             }
             if msg.hwnd == self.hwnd {
+                if msg.message == SETTINGS_REQUEST
+                    && !standalone
+                    && report.is_none()
+                    && picking.is_none()
+                {
+                    if msg.wParam == SettingsEntry::Probe as usize {
+                        PostMessageW(self.hwnd, ACTION, PICK_DIAGNOSE as usize, 0);
+                    } else if msg.wParam == SettingsEntry::About as usize
+                        && self.collect(&mut draft)
+                    {
+                        self.clear_search();
+                        self.page = Page::About;
+                        self.render(&draft)?;
+                    }
+                    continue;
+                }
                 if msg.message == WM_TIMER && msg.wParam == about::TIMER {
                     match self.update.poll(self.hwnd) {
                         Ok(Some(package)) => {
@@ -1140,7 +1156,7 @@ impl Form {
                             Ok(()) => {
                                 *original = page;
                                 self.edits.boundary();
-                                if let Err(e) = applied() {
+                                if let Err(e) = link.applied() {
                                     self.error(&format!("本页已写入，但刷新运行设置失败：{e:#}"));
                                 }
                             }

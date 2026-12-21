@@ -59,6 +59,10 @@ pub(super) fn reset(root: &Path, original: &Config) -> io::Result<(Config, PathB
 }
 
 pub(super) fn save(original: &Config, draft: &Config) -> Result<()> {
+    xyjump::config::edit_settings(|| save_locked(original, draft))
+}
+
+fn save_locked(original: &Config, draft: &Config) -> Result<()> {
     let disk = Config::existing().context("无法读取原文件，未写入或新建配置")?;
     let current = disk.text();
     let edited = draft.text();

@@ -183,8 +183,8 @@ impl Monitor {
                 self.user_paused = false;
             }
         } else if !was_background {
-            // Restore existing panels after the GUI exits. Keep `seen` so
-            // switching mode never repeats auto-navigation or an auto-menu.
+            // Settings may stay open in the GUI after Apply. Only the selected
+            // host owns panels; switching hosts must not repeat navigation.
             self.take_over = true;
         } else if let Some(popup) = &mut self.popup {
             popup.apply_config(&self.cfg, self.modified)?;
@@ -366,6 +366,22 @@ impl Monitor {
         }
         self.send(id, hwnd)
     }
+    fn restore_panels(&mut self) -> Result<()> {
+        if self.take_over {
+            self.take_over = false;
+            self.popup().restore()?;
+            let visit = self.recent.as_ref().and_then(sources::RecentManager::visit);
+            for (hwnd, pid) in self.popup.as_ref().unwrap().restored_targets() {
+                self.seen.entry(hwnd).or_insert(Picker {
+                    pid,
+                    visit,
+                    directory: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn tick(&mut self) -> Result<()> {
         if !self.gui.is_null() && unsafe { IsWindow(self.gui) } == 0 {
             self.gui = null_mut();
@@ -390,21 +406,7 @@ impl Monitor {
         if self.paused || self.user_paused {
             return Ok(());
         }
-        if self.take_over && self.gui.is_null() {
-            self.take_over = false;
-            let mut popup = PopupHost::background(self.hwnd, self.cfg.clone());
-            popup.restore()?;
-            // Restoring a picker is not a new open: don't navigate or count twice.
-            let visit = self.recent.as_ref().and_then(sources::RecentManager::visit);
-            for (hwnd, pid) in popup.restored_targets() {
-                self.seen.entry(hwnd).or_insert(Picker {
-                    pid,
-                    visit,
-                    directory: None,
-                });
-            }
-            self.popup = Some(popup);
-        }
+        self.restore_panels()?;
         if let Some(popup) = &mut self.popup {
             popup.tick()?;
         }
@@ -653,6 +655,9 @@ impl Monitor {
                         Ok(())
                     }
                     RELOAD => self.reload(),
+                    SYNC_PANELS if self.background() && !self.paused && !self.user_paused => self
+                        .restore_panels()
+                        .and_then(|_| self.popup().attach_visible()),
                     CORE_MENU => {
                         let paused = self.user_paused;
                         self.popup().control_menu(paused)

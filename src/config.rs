@@ -13,6 +13,42 @@ const DEFAULT: &str = include_str!("../assets/default.ini");
 const CONFIG: &str = "个人配置.ini";
 const HISTORY: &str = "ICO/历史跳转.ini";
 
+// A settings Apply and a panel counter/item edit can now run concurrently,
+// either in the GUI process or across the GUI/core boundary. Serialize the
+// entire read/merge/replace transaction, not just the final file rename.
+pub fn edit_settings<T>(edit: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0},
+        System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
+    };
+    struct Lock(OwnedHandle);
+    impl Drop for Lock {
+        fn drop(&mut self) {
+            unsafe {
+                ReleaseMutex(self.0.as_raw_handle());
+            }
+        }
+    }
+    let _guard = unsafe {
+        let name = wide(&format!("Local\\{}.Settings", *crate::CORE_CLASS));
+        let raw = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if raw.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let handle = OwnedHandle::from_raw_handle(raw);
+        anyhow::ensure!(
+            matches!(
+                WaitForSingleObject(raw, 1500),
+                WAIT_OBJECT_0 | WAIT_ABANDONED
+            ),
+            "配置正在写入，请稍后重试"
+        );
+        Lock(handle)
+    };
+    edit()
+}
+
 fn decode(bytes: &[u8]) -> io::Result<String> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "无效的配置文件编码");
     if let Some(data) = bytes.strip_prefix(&[0xff, 0xfe]) {
