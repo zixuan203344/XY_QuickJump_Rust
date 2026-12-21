@@ -22,6 +22,7 @@ use windows_sys::Win32::{
 mod automation;
 mod diagnostics;
 mod sort;
+mod swing;
 
 use crate::target::Target as Window;
 use automation::qt;
@@ -396,6 +397,10 @@ fn needs_restore(old: &str, submitted: &str, current: &str) -> Result<bool> {
 // None allows a user whitelist. Do not let a broad WPS whitelist match the
 // main editor, or treat a Qt rule alone as evidence of a file dialog.
 pub(crate) fn detect(window: &Window, cfg: &Config) -> Option<bool> {
+    if swing::candidate(window) {
+        let target = Target::new(window.hwnd).filter(|t| t.pid == window.pid)?;
+        return Some(swing::inspect(target, window).is_some());
+    }
     let qt = qt::window_class(&window.class);
     let native = window.class == "#32770";
     let explicit = !native && window.jump_mode(cfg) == 6;
@@ -829,7 +834,14 @@ fn describe(window: &Window, cfg: &Config) -> String {
     };
     let mode = window.jump_mode(cfg);
     let configured = crate::target::JUMP_MODES[mode as usize - 1];
-    let details = if qt::window_class(&window.class) || (mode == 6 && window.class != "#32770") {
+    let details = if swing::candidate(window) {
+        swing::inspect(target, window)
+            .map_or(
+                "识别类型：Java AWT 对话框\n可用方式：未识别到匹配的 Swing 文件选择器布局",
+                |s| s.description(),
+            )
+            .to_owned()
+    } else if qt::window_class(&window.class) || (mode == 6 && window.class != "#32770") {
         if automation::wps_exe(&window.exe) && automation::wps_dialog(target).is_some() {
             "识别类型：WPS 自绘文件对话框\n可用方式：WPS 专用导航（面包屑或完整地址验证）".into()
         } else if let Some(qt) = qt::inspect(target, mode == 6) {
@@ -908,6 +920,12 @@ fn execute(dialog: &Window, path: &str, cfg: &Config, method: &mut &'static str)
     let mode = dialog.jump_mode(cfg);
     let mut buffer = [0; 128];
     let class = class_name(hwnd, &mut buffer);
+    if class == "SunAwtDialog" || swing::candidate(dialog) {
+        ensure!(class == dialog.class, "Java 目标窗口已改变");
+        let chooser = swing::inspect(target, dialog)
+            .context("未识别到可操作的 Java Swing 文件选择器，未提交选择")?;
+        return chooser.jump(path, method);
+    }
     if qt::window_class(class) || (mode == 6 && class != "#32770") {
         if let Some(wps) = automation::wps_dialog(target) {
             *method = "WPS · 专用导航";
