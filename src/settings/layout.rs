@@ -93,9 +93,15 @@ impl Space {
             left += dx / 2 + i * available / count;
             width += (i + 1) * available / count - i * available / count;
             top += (y - 16) * dy.min(self.px(120)) / 370;
-        } else if id == RESULTS {
+        } else if matches!(id, RESULTS | jump::LIST) {
             width += dx;
             height += dy;
+        } else if (jump::ADD..=jump::PICK).contains(&id) {
+            let i = id - jump::ADD;
+            let count = jump::PICK - jump::ADD + 1;
+            left += dx * i / count;
+            width += dx * (i + 1) / count - dx * i / count;
+            top += dy;
         } else if (GROUP..GROUP + 6).contains(&id) {
             let i = id - GROUP;
             left += dx * i / 6;
@@ -120,7 +126,11 @@ impl Space {
                 Page::Search => &[270],
                 _ => &[],
             };
-            if !editors.is_empty() {
+            if self.page == Page::Jump {
+                if y > jump::LIST_TOP {
+                    top += dy;
+                }
+            } else if !editors.is_empty() {
                 stretch(&mut top, &mut height, y, h, dy, editors);
             } else {
                 // Caption controls start four units below the input on their row.
@@ -176,6 +186,12 @@ pub(super) unsafe fn resize(hwnd: HWND) {
     }
     if !batch.is_null() {
         EndDeferWindowPos(batch);
+        if page == Page::Jump {
+            let list = GetDlgItem(hwnd, jump::LIST);
+            if !list.is_null() {
+                jump::resize_columns(list, space.dpi);
+            }
+        }
         InvalidateRect(hwnd, null(), 1);
     }
 }

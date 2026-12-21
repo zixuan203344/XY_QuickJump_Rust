@@ -1,6 +1,8 @@
 //! One working copy shared by the structured pages and the complete INI editor.
 mod about;
 mod edits;
+mod jump;
+mod jump_editor;
 mod layout;
 mod pages;
 mod persistence;
@@ -221,6 +223,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             return 1;
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => return theme::colors(wp as _, lp as _),
+        WM_NOTIFY if wp == jump::LIST as usize => return jump::notify(hwnd, lp),
         WM_NOTIFY => return theme::button(hwnd, lp),
         WM_DRAWITEM if matches!(wp as i32, theme::BRAND | theme::SECTION) => {
             return theme::heading(hwnd, lp)
@@ -337,6 +340,7 @@ struct Field {
 enum Kind {
     Check { default: bool, numeric: bool },
     Value(&'static str, Rule),
+    JumpMode,
     Lines,
     Ini,
 }
@@ -620,6 +624,25 @@ impl Form {
             [x + 112, y, w - 112, 26],
         )
     }
+    unsafe fn combo(
+        &mut self,
+        items: &[&str],
+        style: u32,
+        id: i32,
+        [x, y, w]: [i32; 3],
+    ) -> Result<HWND> {
+        let hwnd = self.control(
+            w!("COMBOBOX"),
+            "",
+            style | WS_TABSTOP | WS_VSCROLL,
+            id,
+            [x, y, w, 210],
+        )?;
+        for item in items {
+            SendMessageW(hwnd, CB_ADDSTRING, 0, wide(item).as_ptr() as isize);
+        }
+        Ok(hwnd)
+    }
     unsafe fn choice(
         &mut self,
         cfg: &Config,
@@ -628,23 +651,19 @@ impl Form {
         items: &[&'static str],
         [x, y, w]: [i32; 3],
     ) -> Result<()> {
-        self.caption(label, x, y, 112)?;
+        let offset = if label.is_empty() {
+            0
+        } else {
+            self.caption(label, x, y, 112)?;
+            112
+        };
         let current = cfg.get(key, items[0]);
         let style = if key == "初始文本框内容" {
             CBS_DROPDOWN | CBS_AUTOHSCROLL
         } else {
             CBS_DROPDOWNLIST
         };
-        let hwnd = self.control(
-            w!("COMBOBOX"),
-            "",
-            style as u32 | WS_TABSTOP | WS_VSCROLL,
-            0,
-            [x + 112, y, w - 112, 210],
-        )?;
-        for item in items {
-            SendMessageW(hwnd, CB_ADDSTRING, 0, wide(item).as_ptr() as isize);
-        }
+        let hwnd = self.combo(items, style as u32, 0, [x + offset, y, w - offset])?;
         let pos = items.iter().position(|s| *s == current).unwrap_or_else(|| {
             SendMessageW(hwnd, CB_ADDSTRING, 0, wide(current).as_ptr() as isize) as usize
         });
@@ -792,7 +811,7 @@ impl Form {
                     Kind::Check { default, numeric } => {
                         draft.set(key, switch(defaults.on(key, default), numeric))
                     }
-                    Kind::Value(..) => draft.set(key, defaults.get(key, "")),
+                    Kind::Value(..) | Kind::JumpMode => draft.set(key, defaults.get(key, "")),
                     Kind::Ini => unreachable!(),
                 }
             }
@@ -852,7 +871,7 @@ impl Form {
         let mut draft = saved.clone();
         let original = &mut saved;
         let mut recording: Option<(HWND, HWND)> = None;
-        let mut picking: Option<HWND> = None;
+        let mut picking = None;
         let mut msg = MSG::default();
         while IsWindow(self.hwnd) != 0 {
             match GetMessageW(&mut msg, null_mut(), 0, 0) {
@@ -939,7 +958,7 @@ impl Form {
             }
             let keydown = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
             let key = msg.wParam as u16;
-            if let Some(target) = picking {
+            if let Some(picker) = picking {
                 let clicked = msg.message == WM_LBUTTONDOWN && msg.hwnd == self.hwnd;
                 if clicked
                     || GetCapture() != self.hwnd
@@ -952,10 +971,20 @@ impl Form {
                     }
                     SetWindowTextW(self.hwnd, wide(TITLE).as_ptr());
                     if clicked {
-                        match window_rule(msg.pt, self.hwnd) {
-                            Ok(rule) => {
-                                append_line(target, &rule);
-                                SetFocus(target);
+                        match window_target(msg.pt, self.hwnd) {
+                            Ok(target) if picker == jump::PICK => {
+                                if let Err(e) = self.jump_action(&mut draft, picker, Some(target)) {
+                                    self.error(&e.to_string());
+                                }
+                            }
+                            Ok(target) => {
+                                let edit = self.input(if picker == PICK_ALLOW {
+                                    "窗口列表1"
+                                } else {
+                                    "窗口列表2"
+                                });
+                                append_line(edit, &target.rule());
+                                SetFocus(edit);
                             }
                             Err(e) => self.error(&e.to_string()),
                         }
@@ -994,6 +1023,12 @@ impl Form {
             let id = if msg.hwnd == self.hwnd && msg.message == ACTION {
                 msg.wParam as i32
             } else if keydown
+                && key == VK_RETURN
+                && msg.hwnd == GetDlgItem(self.hwnd, jump::LIST)
+                && !msg.hwnd.is_null()
+            {
+                jump::EDIT
+            } else if keydown
                 && IsChild(self.hwnd, msg.hwnd) != 0
                 && GetKeyState(VK_CONTROL as i32) < 0
                 && (key == VK_S || (key == VK_Z && msg.hwnd != GetDlgItem(self.hwnd, SEARCH)))
@@ -1007,10 +1042,11 @@ impl Form {
                 if keydown
                     && key == VK_A
                     && GetKeyState(VK_CONTROL as i32) < 0
-                    && self
-                        .fields
-                        .iter()
-                        .any(|f| f.hwnd == msg.hwnd && !matches!(f.kind, Kind::Check { .. }))
+                    && self.fields.iter().any(|f| {
+                        f.hwnd == msg.hwnd
+                            && f.key != xyjump::target::JUMP_RULES
+                            && matches!(f.kind, Kind::Value(..) | Kind::Lines | Kind::Ini)
+                    })
                 {
                     SendMessageW(msg.hwnd, EM_SETSEL, 0, -1);
                     continue;
@@ -1062,7 +1098,7 @@ impl Form {
                 RESET | RESET_ALL => {
                     let before = draft.text();
                     if self.reset(&mut draft, original, id == RESET_ALL) {
-                        self.edits.reset(self.page, self.group, before, &draft);
+                        self.edits.checkpoint(self.page, self.group, before, &draft);
                         self.clear_search();
                         self.render(&draft)?;
                     }
@@ -1088,12 +1124,13 @@ impl Form {
                         self.error(&format!("无法选择路径：{e}"));
                     }
                 }
-                PICK_ALLOW | PICK_BLOCK => {
-                    picking = Some(self.input(if id == PICK_ALLOW {
-                        "窗口列表1"
-                    } else {
-                        "窗口列表2"
-                    }));
+                jump::ADD | jump::EDIT | jump::DELETE | jump::TOGGLE => {
+                    if let Err(e) = self.jump_action(&mut draft, id, None) {
+                        self.error(&e.to_string());
+                    }
+                }
+                PICK_ALLOW | PICK_BLOCK | jump::PICK => {
+                    picking = Some(id);
                     SetCapture(self.hwnd);
                     SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
                     SetWindowTextW(self.hwnd, w!("单击目标窗口以添加规则，按 Esc 取消"));
@@ -1151,6 +1188,12 @@ impl Field {
                 let checked = SendMessageW(self.hwnd, BM_GETCHECK, 0, 0) != 0;
                 if checked != cfg.on(key, default) {
                     cfg.set(key, switch(checked, numeric));
+                }
+            }
+            Kind::JumpMode => {
+                let mode = jump::selected_mode(self.hwnd)?;
+                if mode != xyjump::target::JumpRule::global_mode(cfg) {
+                    cfg.set(key, &mode.to_string());
                 }
             }
             Kind::Value(default, rule) => {
@@ -1211,7 +1254,11 @@ impl Field {
                 cfg.set(key, value);
             }
             Kind::Lines | Kind::Ini => {
-                if SendMessageW(self.hwnd, EM_GETMODIFY, 0, 0) == 0 {
+                // The native rule list projects the draft; accepted row operations
+                // already update the section and history together.
+                if key == xyjump::target::JUMP_RULES
+                    || SendMessageW(self.hwnd, EM_GETMODIFY, 0, 0) == 0
+                {
                     return Ok(());
                 }
                 let text = window_text(self.hwnd);
@@ -1224,6 +1271,7 @@ impl Field {
                     for section in ["窗口列表1", "窗口列表2"] {
                         validate_rules(section, edited.lines(section))?;
                     }
+                    jump::validate(&edited, &text)?;
                     *cfg = edited;
                 } else {
                     let mut lines = Vec::new();
@@ -1318,7 +1366,7 @@ fn validate_rules<'a>(section: &str, lines: impl Iterator<Item = &'a str>) -> Re
     Ok(())
 }
 
-unsafe fn window_rule(point: POINT, settings: HWND) -> Result<String> {
+unsafe fn window_target(point: POINT, settings: HWND) -> Result<crate::Target> {
     let hwnd = GetAncestor(WindowFromPoint(point), GA_ROOT);
     ensure!(
         !hwnd.is_null() && hwnd != settings,
@@ -1330,7 +1378,7 @@ unsafe fn window_rule(point: POINT, settings: HWND) -> Result<String> {
         !target.exe.is_empty() && !target.class.is_empty(),
         "无法读取窗口类名或进程名，请检查访问权限。"
     );
-    Ok(target.rule())
+    Ok(target)
 }
 
 unsafe fn record_key(key: u16) -> Option<String> {

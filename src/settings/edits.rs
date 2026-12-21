@@ -31,7 +31,7 @@ impl History {
         self.typing = None;
     }
 
-    pub(super) fn reset(&mut self, page: Page, group: usize, before: String, draft: &Config) {
+    pub(super) fn checkpoint(&mut self, page: Page, group: usize, before: String, draft: &Config) {
         if before != draft.text() {
             self.steps.push(Step {
                 page,

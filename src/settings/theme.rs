@@ -194,6 +194,11 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
                 | ADD
                 | PICK_ALLOW
                 | PICK_BLOCK
+                | jump::ADD
+                | jump::EDIT
+                | jump::DELETE
+                | jump::TOGGLE
+                | jump::PICK
                 | SDK_AUTO
                 | SDK_BROWSE
                 | about::GITHUB

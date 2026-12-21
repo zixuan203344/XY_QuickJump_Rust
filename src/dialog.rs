@@ -615,12 +615,51 @@ fn submit_filename(target: Target, edit: HWND, input: &str, path: &str) -> Resul
     result
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Address,
+    Tree { confirm: bool },
+    Field,
+    Blocked,
+}
+
+impl Controls {
+    // Choose the requested navigation method before applying restrictions on
+    // confirmation. Being a sender does not itself select address-bar mode.
+    fn route(&self, mode: u8, protected: bool) -> Route {
+        let tree = !self.tree.is_null();
+        let address = !self.breadcrumb.is_null();
+        let prefer_tree = match mode {
+            2 => self.browse || self.file.is_null(),
+            3 | 4 => true,
+            5 => false,
+            _ => !address && (self.browse || !self.standard()),
+        };
+        if prefer_tree && tree {
+            return Route::Tree {
+                confirm: !protected && (mode == 3 || (mode == 4 && self.standard())),
+            };
+        }
+        if address && (mode != 5 || protected || self.file.is_null()) {
+            return Route::Address;
+        }
+        if protected {
+            return if tree {
+                Route::Tree { confirm: false }
+            } else {
+                Route::Blocked
+            };
+        }
+        Route::Field
+    }
+}
+
 fn navigate(
     target: Target,
     controls: &Controls,
     path: &str,
-    mode: i32,
-    picker: bool,
+    mode: u8,
+    protected: bool,
 ) -> Result<()> {
     let standard = controls.standard();
     // SetForegroundWindow can return before the other thread restores focus.
@@ -635,43 +674,34 @@ fn navigate(
         target.active() && target.focused() == original_focus,
         "目标控件已失去焦点"
     );
-    // File/folder senders can interpret a directory in the filename field
-    // as an attachment. The safety rule takes precedence over legacy modes.
-    if picker {
+    if protected {
         ensure!(
             Path::new(path).is_absolute(),
             "发送窗口只能跳转到本地或网络目录"
         );
     }
-    if !controls.breadcrumb.is_null() && (picker || matches!(mode, 1 | 2)) {
+    let route = controls.route(mode, protected);
+    if route == Route::Blocked {
+        bail!("此窗口没有可导航的地址栏或目录树，未提交选择");
+    }
+    if protected && mode == 5 {
+        crate::notice::show("已防止提交文件名，改用地址栏或目录树导航。", false);
+    }
+    if route == Route::Address {
+        if matches!(mode, 3 | 4) {
+            crate::notice::show("此窗口没有可用的目录树，改用地址栏导航。", false);
+        }
         return navigate_address(target, controls, path);
     }
-    if picker {
-        ensure!(
-            !controls.tree.is_null(),
-            "此窗口没有可导航的地址栏或目录树，未提交选择"
-        );
-        automation::select_tree(target, controls.tree, path, false)?;
-        if standard && !controls.browse {
-            return target.wait_for(path, || Ok(Controls::inspect(target).at(target, path)));
-        }
-        return Ok(());
-    }
-    let tree_first = match mode {
-        2 => controls.browse || controls.file.is_null(),
-        3 | 4 => true,
-        5 => false,
-        _ => controls.browse || !standard,
-    };
-    if tree_first && !controls.tree.is_null() {
-        let confirm = mode == 3 || (mode == 4 && standard);
-        let result = automation::select_tree(target, controls.tree, path, confirm);
+    if let Route::Tree { confirm } = route {
+        let result = automation::select_tree(target, controls, path, confirm);
         if result.is_ok() && standard && !controls.browse {
             return target.wait_for(path, || Ok(Controls::inspect(target).at(target, path)));
         }
         // Some custom extraction windows expose a private tree without UIA
         // items. Only fall back to a field already displaying a destination.
         if result.is_ok()
+            || protected
             || standard
             || confirm
             || !target.active()
@@ -772,8 +802,9 @@ pub fn jump(dialog: &crate::target::Target, path: &str, cfg: &Config) -> Result<
     let folder = !controls.breadcrumb.is_null()
         && !controls.file.is_null()
         && unsafe { GetParent(controls.file) == hwnd && GetDlgCtrlID(controls.file) == 0x480 };
-    let picker = folder || send_picker(&dialog.exe, &dialog.title, accept.as_deref().unwrap_or(""));
-    navigate(target, &controls, path, cfg.num("跳转方式", 1), picker)?;
+    let protected = cfg.on("防止误发送文件夹", true)
+        && (folder || send_picker(&dialog.exe, &dialog.title, accept.as_deref().unwrap_or("")));
+    navigate(target, &controls, path, dialog.jump_mode(cfg), protected)?;
     if cfg.on("自动按修改时间排序", false) && !controls.shell.is_null() && target.active()
     {
         let direction = cfg.get("修改时间排序方向", "降序");
@@ -788,6 +819,66 @@ pub fn jump(dialog: &crate::target::Target, path: &str, cfg: &Config) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shell_controls() -> Controls {
+        let handle = std::ptr::dangling_mut();
+        Controls {
+            direct_ui: true,
+            toolbar: handle,
+            file: handle,
+            breadcrumb: handle,
+            tree: handle,
+            ..Controls::default()
+        }
+    }
+
+    #[test]
+    fn messengers_use_the_configured_tree_method_without_submitting() {
+        let controls = shell_controls();
+        let cfg = Config::from_text("[基础配置]\n跳转方式=3\n[独立跳转规则]\n开启 | 4 | 进程=WeChat.exe\n开启 | 1 | 进程=QQ.exe | 标题=另存为");
+        for exe in ["QQ.exe", "QQNT.exe", "WeChat.exe", "Weixin.exe", "TIM.exe"] {
+            let mut t = crate::target::Target {
+                hwnd: std::ptr::null_mut(),
+                pid: 1,
+                exe: exe.into(),
+                class: "#32770".into(),
+                title: "打开".into(),
+            };
+            assert!(send_picker(exe, &t.title, "打开"));
+            assert_eq!(
+                controls.route(t.jump_mode(&cfg), true),
+                Route::Tree { confirm: false }
+            );
+            if exe == "QQ.exe" {
+                t.title = "另存为".into();
+                assert_eq!(controls.route(t.jump_mode(&cfg), true), Route::Address);
+            }
+        }
+    }
+
+    #[test]
+    fn incompatible_controls_never_enable_protected_filename_submission() {
+        let mut c = shell_controls();
+        assert_eq!(c.route(3, false), Route::Tree { confirm: true });
+        assert_eq!(c.route(4, false), Route::Tree { confirm: true });
+        assert_eq!(c.route(5, false), Route::Field);
+        assert_eq!(c.route(5, true), Route::Address);
+        assert_eq!(c.route(1, true), Route::Address);
+        assert_eq!(c.route(2, true), Route::Address);
+        c.tree = std::ptr::null_mut();
+        assert_eq!(c.route(3, true), Route::Address);
+        assert_eq!(c.route(4, false), Route::Address);
+        c.breadcrumb = std::ptr::null_mut();
+        for mode in 1..=5 {
+            assert_eq!(c.route(mode, true), Route::Blocked);
+        }
+        c.tree = std::ptr::dangling_mut();
+        c.direct_ui = false;
+        assert_eq!(c.route(4, false), Route::Tree { confirm: false });
+        for mode in 1..=5 {
+            assert_eq!(c.route(mode, true), Route::Tree { confirm: false });
+        }
+    }
 
     #[test]
     fn picker_protection_covers_generic_titles_and_custom_action_labels() {

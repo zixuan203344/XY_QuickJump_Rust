@@ -1,3 +1,6 @@
+mod jump_rule;
+pub use jump_rule::{JumpRule, JUMP_MODES, JUMP_RULES};
+
 use crate::{config::Config, dialog};
 use anyhow::{ensure, Result};
 use std::{borrow::Cow, fs, path::Path};

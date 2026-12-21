@@ -1,4 +1,6 @@
-use super::{absolute_path, address_value, needs_restore, same_directory, send, Target};
+use super::{
+    absolute_path, address_value, class_name, needs_restore, same_directory, send, Controls, Target,
+};
 use crate::wide;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
@@ -32,7 +34,14 @@ use windows_sys::Win32::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     },
-    UI::WindowsAndMessaging::{GetParent, GetWindow, CB_GETCOUNT, CB_GETCURSEL, GW_OWNER},
+    UI::{
+        Controls::TVS_CHECKBOXES,
+        Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC, VK_SPACE},
+        WindowsAndMessaging::{
+            GetParent, GetWindow, GetWindowLongW, CB_GETCOUNT, CB_GETCURSEL, GWL_STYLE, GW_OWNER,
+            WM_KEYDOWN, WM_KEYUP,
+        },
+    },
 };
 
 type Element = IUIAutomationElement;
@@ -540,7 +549,13 @@ fn child(
     }
 }
 
-pub(super) fn select_tree(target: Target, hwnd: HWND, path: &str, confirm: bool) -> Result<()> {
+pub(super) fn select_tree(
+    target: Target,
+    controls: &Controls,
+    path: &str,
+    confirm: bool,
+) -> Result<()> {
+    let hwnd = controls.tree;
     ensure!(target.owns(hwnd), "目标目录树已关闭");
     let deadline = Instant::now() + Duration::from_secs(5);
     let ui = automation()?;
@@ -608,6 +623,27 @@ pub(super) fn select_tree(target: Target, hwnd: HWND, path: &str, confirm: bool)
                 entry.SetFocus()?;
                 ensure!(selection.CurrentIsSelected()?.as_bool(), "目录树选择已改变");
                 target.enter(hwnd)?;
+            } else if !controls.breadcrumb.is_null()
+                && !controls.browse
+                && class_name(hwnd, &mut [0; 128]) == "SysTreeView32"
+                && GetWindowLongW(hwnd, GWL_STYLE) as u32 & TVS_CHECKBOXES == 0
+                && !controls.at(target, path)
+            {
+                // In Explorer's navigation pane Select() can just highlight the
+                // node. Space opens that node without invoking the default button.
+                // Deliver it to the verified native tree, never the input queue.
+                target.focus(hwnd)?;
+                ensure!(
+                    selection.CurrentIsSelected()?.as_bool()
+                        && target.active()
+                        && target.focused() == Some(hwnd),
+                    "目录树选择或焦点已改变，已停止导航"
+                );
+                let flags = 1 | ((MapVirtualKeyW(VK_SPACE as u32, MAPVK_VK_TO_VSC) as isize) << 16);
+                send(hwnd, WM_KEYDOWN, VK_SPACE as usize, flags).context("目录树未响应")?;
+                if target.owns(hwnd) {
+                    send(hwnd, WM_KEYUP, VK_SPACE as usize, flags | 0xc0000000);
+                }
             }
             return Ok(());
         }
