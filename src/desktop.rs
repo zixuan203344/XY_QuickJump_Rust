@@ -9,6 +9,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
+    Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST},
     System::{DataExchange::*, LibraryLoader::*, Memory::*, Registry::*, Threading::*},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
@@ -248,12 +249,26 @@ fn taskbar_message() -> u32 {
     });
     *MSG
 }
+pub(crate) fn pointer_monitor() -> usize {
+    unsafe {
+        let mut point = POINT::default();
+        if GetCursorPos(&mut point) == 0 {
+            return 0;
+        }
+        MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) as usize
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // Shell callbacks are sent synchronously. Dispatch through the outer loop to avoid
     // borrowing the application recursively inside TrackPopupMenu and Ole calls.
     match msg {
         TRAY => {
-            PostMessageW(hwnd, UPDATE, w, l);
+            // Legacy NOTIFYICONDATA supplies the icon ID, not coordinates.
+            // Capture the display before the controller or settings thread queues work.
+            if matches!(l as u32, WM_LBUTTONDBLCLK | WM_RBUTTONUP) {
+                PostMessageW(hwnd, UPDATE, pointer_monitor(), l);
+            }
             0
         }
         m if m >= 0xc000 && m == taskbar_message() => {

@@ -53,7 +53,7 @@ fn trigger(hwnd: HWND, mods: u32, vk: u32) -> bool {
 }
 
 fn export(win: &Window, cfg: &Config) -> Option<String> {
-    let (mods, vk) = hotkey(cfg.get("给dc发送热键", "^+{F12}"))?;
+    let (mods, vk) = hotkey(cfg.value("给dc发送热键").unwrap_or("^+{F12}"))?;
     let file = PathBuf::from(env::var_os("TEMP")?).join("dc_tabs_output.txt");
     if let Err(err) = fs::remove_file(&file) {
         if err.kind() != ErrorKind::NotFound {

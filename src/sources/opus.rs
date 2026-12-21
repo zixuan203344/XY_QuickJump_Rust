@@ -108,13 +108,18 @@ fn parse(xml: &str, element: &str, all_tabs: bool, lister: Option<usize>) -> Vec
             _ => (),
         }
     }
-    if primary.is_empty() && secondary.is_empty() {
-        return others;
+    if !all_tabs {
+        // tab_state=2 is the destination pane; other listers may have their
+        // own source tab. Only expose the active lister's source in this mode.
+        return primary
+            .into_iter()
+            .chain(secondary)
+            .chain(others)
+            .take(1)
+            .collect();
     }
     primary.append(&mut secondary);
-    if all_tabs {
-        primary.append(&mut others);
-    }
+    primary.append(&mut others);
     primary
 }
 
@@ -218,7 +223,7 @@ mod tests {
             parse(xml, "path", true, None),
             [r"D:\A & B's", r"C:\", r"D:\old", r"D:\other"]
         );
-        assert_eq!(parse(xml, "path", false, None), [r"D:\A & B's", r"C:\"]);
+        assert_eq!(parse(xml, "path", false, None), [r"D:\A & B's"]);
     }
 
     #[test]
@@ -232,7 +237,7 @@ mod tests {
         </paths>"#;
         assert_eq!(parse(xml, "path", false, Some(0xa3)), [r"C:\source"]);
         assert!(parse(xml, "path", false, Some(0xa4)).is_empty());
-        assert_eq!(parse(xml, "path", false, None)[0], r"C:\later");
+        assert_eq!(parse(xml, "path", false, None), [r"C:\later"]);
     }
 
     #[test]

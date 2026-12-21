@@ -14,6 +14,7 @@ pub(super) const APPLIED: u32 = WM_APP + 21;
 pub const SETTINGS_REQUEST: u32 = WM_APP + 22;
 
 pub struct SettingsLink {
+    pub monitor: usize,
     controller: usize,
     window: Arc<AtomicUsize>,
 }
@@ -50,9 +51,11 @@ impl Editor {
         show: ShowSettings,
         cfg: Config,
         entry: SettingsEntry,
+        monitor: usize,
     ) -> Result<Self> {
         let window = Arc::new(AtomicUsize::new(0));
         let link = SettingsLink {
+            monitor,
             controller: owner as usize,
             window: window.clone(),
         };
@@ -71,7 +74,7 @@ impl Editor {
         Ok(Self { window, thread })
     }
 
-    pub fn activate(&self, entry: SettingsEntry) {
+    pub fn activate(&self, entry: SettingsEntry, monitor: usize) {
         let owner = self.window.load(Ordering::Acquire) as HWND;
         if !owner.is_null() {
             unsafe {
@@ -80,8 +83,8 @@ impl Editor {
                     ShowWindowAsync(active, SW_RESTORE);
                 }
                 SetForegroundWindow(active);
-                if active == owner && !matches!(entry, SettingsEntry::General) {
-                    PostMessageW(owner, SETTINGS_REQUEST, entry as usize, 0);
+                if active == owner {
+                    PostMessageW(owner, SETTINGS_REQUEST, entry as usize, monitor as isize);
                 }
             }
         }

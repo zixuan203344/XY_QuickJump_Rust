@@ -29,6 +29,15 @@ pub(super) fn buttons(cfg: &Config, groups: &Groups) -> Vec<Button> {
     .into_iter()
     .enumerate()
     {
+        // Custom groups follow 常用 in the strip, but have independent switches.
+        if i == 2 {
+            for (index, (name, _)) in groups.iter().enumerate().skip(5) {
+                buttons.push(Button {
+                    text: name.clone(),
+                    command: Command::Group(index),
+                });
+            }
+        }
         if !cfg.on(&format!("自定义_{key}"), true) || (i < 5 && i >= groups.len()) {
             continue;
         }
@@ -43,29 +52,22 @@ pub(super) fn buttons(cfg: &Config, groups: &Groups) -> Vec<Button> {
                 _ => Command::Group(i),
             },
         });
-        if i == 1 {
-            for (index, (name, _)) in groups.iter().enumerate().skip(5) {
-                buttons.push(Button {
-                    text: name.clone(),
-                    command: Command::Group(index),
-                });
-            }
-        }
     }
     buttons
 }
 
-pub(super) fn title(entry: &Entry) -> &str {
-    if !entry.alias.is_empty() {
-        return &entry.alias;
+pub(super) fn visible_group(buttons: &[Button], preferred: usize) -> usize {
+    let mut first = None;
+    for button in buttons {
+        if let Command::Group(g) = button.command {
+            if g == preferred {
+                return g;
+            }
+            first.get_or_insert(g);
+        }
     }
-    let trimmed = entry.path.trim_end_matches(['\\', '/']);
-    let name = trimmed.rsplit(['\\', '/']).next().unwrap_or_default();
-    if name.is_empty() || name.ends_with(':') {
-        &entry.path
-    } else {
-        name
-    }
+    // Hiding every tab must not disable the list or its cross-group search.
+    first.unwrap_or(preferred)
 }
 
 pub(super) struct Model {
@@ -105,11 +107,12 @@ impl Model {
 
     pub fn new(cfg: &Config, groups: Groups) -> Self {
         let overrides = Overrides::load(cfg, &groups, &[]);
-        let active = Self::initial_group(cfg, &groups, &overrides);
+        let buttons = buttons(cfg, &groups);
+        let active = visible_group(&buttons, Self::initial_group(cfg, &groups, &overrides));
         let mut model = Self {
             overrides,
             cfg: cfg.clone(),
-            buttons: buttons(cfg, &groups),
+            buttons,
             active,
             groups,
             selected: None,
@@ -178,12 +181,12 @@ impl Model {
 
     // The manager catalog already puts the active pane/tab first, independently
     // of the currently selected group, search result or highlighted row.
+    pub fn active_entry(&self) -> Option<&Entry> {
+        self.groups.first()?.1.first()
+    }
+
     pub fn active_path(&self) -> Option<&str> {
-        self.groups
-            .first()?
-            .1
-            .first()
-            .map(|entry| entry.path.as_str())
+        self.active_entry().map(|entry| entry.path.as_str())
     }
 
     pub fn path(&self) -> Option<&str> {
@@ -240,6 +243,7 @@ impl Model {
         self.cfg.clone_from(cfg);
         self.buttons = buttons(cfg, &groups);
         self.groups = groups;
+        self.active = visible_group(&self.buttons, self.active);
         self.filter(if initial_changed && self.query.is_empty() {
             None
         } else {
@@ -257,7 +261,7 @@ impl Model {
         let delay = if self.query.is_empty() {
             0
         } else {
-            self.cfg.num("搜索延迟", 50).max(0) as u64
+            self.cfg.num("搜索延迟", 200).max(0) as u64
         };
         self.deadline = Some(Instant::now() + Duration::from_millis(delay));
     }
@@ -379,6 +383,39 @@ mod tests {
             path: path.into(),
             alias: alias.into(),
         }
+    }
+
+    #[test]
+    fn hiding_common_preserves_custom_groups_and_search_without_tabs() {
+        let mut cfg = Config::from_text(
+            "[基础配置]\n初始文本框内容=常用路径\n常用路径开关1=开启\n启用ev进行搜索=关闭",
+        );
+        let mut groups = vec![(String::new(), Vec::new()); 6];
+        groups[1] = ("常用路径".into(), vec![entry(r"D:\work", "")]);
+        groups[5] = ("项目".into(), vec![entry(r"C:\project", "")]);
+        let mut model = Model::new(&cfg, groups.clone());
+        assert_eq!(model.path(), Some(r"D:\work"));
+
+        cfg.set("自定义_当前打开", "关闭");
+        cfg.set("自定义_常用路径", "关闭");
+        model.update(&cfg, groups.clone());
+        assert!(model.buttons.iter().any(|b| b.command == Command::Group(5)));
+        assert_eq!(model.path(), Some(r"C:\project"));
+        assert_eq!(Model::new(&cfg, groups.clone()).active, 5);
+
+        groups.pop();
+        cfg.set("常用路径开关1", "关闭");
+        for key in ["自定义_历史打开", "自定义_全部路径"] {
+            cfg.set(key, "关闭");
+        }
+        model.update(&cfg, groups);
+        assert!(!model
+            .buttons
+            .iter()
+            .any(|b| matches!(b.command, Command::Group(_))));
+        model.changed("work".into());
+        model.search();
+        assert_eq!(model.path(), Some(r"D:\work"));
     }
 
     #[test]

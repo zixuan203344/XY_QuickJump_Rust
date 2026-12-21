@@ -60,6 +60,7 @@ pub(super) struct Widgets {
     fonts: OnceCell<Vec<String>>,
     opacity: [std::ops::Range<usize>; palette::STYLES.len()],
     marquee: std::ops::Range<usize>,
+    positions: [std::ops::Range<usize>; 2],
     preset: [String; 6],
     wheel_target: HWND,
     remainder: i32,
@@ -262,6 +263,80 @@ impl Form {
         SetWindowTextW(GetDlgItem(self.hwnd, SDK_INFO), status);
     }
 
+    pub(super) unsafe fn sync_path_labels(&self) {
+        let only = SendMessageW(self.input("只显示文件夹名"), BM_GETCHECK, 0, 0) != 0;
+        EnableWindow(self.input("文件夹名显示在前"), (!only) as i32);
+    }
+
+    pub(super) unsafe fn position_fields(&mut self, cfg: &Config) -> Result<()> {
+        let first = self.children.len();
+        self.label(
+            "默认贴在选择器右侧，空间不足时改到左侧。列表宽高决定面板的初始大小。",
+            [176, 74, 551, 24],
+        )?;
+        self.field(
+            cfg,
+            "窗口初始坐标x",
+            "初始坐标 X",
+            "父窗口X + 父窗口W",
+            Rule::Text,
+            [176, 99, 551],
+        )?;
+        self.field(
+            cfg,
+            "窗口初始坐标y",
+            "初始坐标 Y",
+            "父窗口Y + 20",
+            Rule::Text,
+            [176, 132, 551],
+        )?;
+        self.label(
+            "坐标变量：父窗口X、父窗口Y、父窗口W、父窗口H、鼠标位置X、鼠标位置Y",
+            [176, 198, 551, 24],
+        )?;
+        let middle = self.children.len();
+        self.label(
+            "工具栏与选择器等宽，优先停靠下方。列表宽度与最高高度沿用两侧设置。",
+            [176, 74, 551, 24],
+        )?;
+        self.field(
+            cfg,
+            "工具栏水平偏移",
+            "工具栏偏移 X",
+            "0",
+            Rule::Number(-16384, 16384),
+            [176, 99, 551],
+        )?;
+        self.field(
+            cfg,
+            "工具栏垂直偏移",
+            "工具栏偏移 Y",
+            "0",
+            Rule::Number(-16384, 16384),
+            [176, 132, 551],
+        )?;
+        self.label(
+            "正值向右、向下，负值向左、向上。工具栏不显示标题，展开后单击路径即可跳转。",
+            [176, 198, 551, 24],
+        )?;
+        self.widgets.positions = [first..middle, middle..self.children.len()];
+        Ok(())
+    }
+
+    pub(super) unsafe fn sync_panel_fields(&self) {
+        let toolbar = window_text(self.input("窗口位置")) == "上下";
+        for (i, range) in self.widgets.positions.iter().enumerate() {
+            let active = i == usize::from(toolbar);
+            for &hwnd in &self.children[range.clone()] {
+                EnableWindow(hwnd, active as i32);
+                ShowWindow(hwnd, if active { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+        for key in ["隐藏标题栏", "单击运行跳转"] {
+            EnableWindow(self.input(key), (!toolbar) as i32);
+        }
+    }
+
     pub(super) unsafe fn opacity_fields(&mut self, cfg: &Config) -> Result<()> {
         for (i, (key, default, min)) in [
             ("现代UI透明度", "255", 200),
@@ -455,7 +530,12 @@ pub(super) fn accept_number(
         return Ok(true);
     }
     ensure!(
-        !enabled && (opacity || matches!(key, "彩虹外框速度" | "彩虹外框粗细")),
+        !enabled
+            && (opacity
+                || matches!(
+                    key,
+                    "彩虹外框速度" | "彩虹外框粗细" | "工具栏水平偏移" | "工具栏垂直偏移"
+                )),
         "「{key}」应为 {min} 到 {max} 之间的整数。"
     );
     Ok(false)

@@ -179,15 +179,16 @@ impl Config {
             .map(|s| s.trim())
             .filter(|s| content(s))
     }
+    // Some shortcuts distinguish an absent key (use the original binding)
+    // from an explicitly cleared binding (do not send a key).
+    pub fn value(&self, key: &str) -> Option<&str> {
+        self.raw[self.base.clone()].iter().find_map(|s| {
+            let (k, v) = s.split_once('=')?;
+            k.trim().eq_ignore_ascii_case(key).then(|| v.trim())
+        })
+    }
     pub fn get<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
-        self.raw[self.base.clone()]
-            .iter()
-            .find_map(|s| {
-                let (k, v) = s.split_once('=')?;
-                k.trim().eq_ignore_ascii_case(key).then(|| v.trim())
-            })
-            .filter(|v| !v.is_empty())
-            .unwrap_or(default)
+        self.value(key).filter(|v| !v.is_empty()).unwrap_or(default)
     }
     pub fn on(&self, key: &str, default: bool) -> bool {
         match self.get(key, "") {
@@ -373,23 +374,48 @@ impl Entry {
             alias: String::new(),
         }
     }
-    pub fn label(&self, cfg: &Config) -> String {
-        let name = if !self.alias.is_empty() {
-            &self.alias
-        } else {
-            self.path
-                .trim_end_matches(['\\', '/'])
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or(&self.path)
-        };
-        if cfg.on("只显示文件夹名", false) {
-            name.to_owned()
-        } else if !self.alias.is_empty() || cfg.on("文件夹名显示在前", false) {
-            format!("{name}  ·  {}", self.path)
-        } else {
-            self.path.clone()
+    pub fn title(&self) -> &str {
+        if !self.alias.is_empty() {
+            return &self.alias;
         }
+        let trimmed = self.path.trim_end_matches(['\\', '/']);
+        let name = trimmed.rsplit(['\\', '/']).next().unwrap_or_default();
+        if name.is_empty() || name.ends_with(':') {
+            &self.path
+        } else {
+            name
+        }
+    }
+
+    pub fn heading(&self) -> Option<&str> {
+        let name = self.title();
+        (name != self.path).then_some(name)
+    }
+
+    // Inline labels for menus, the active-path button and single-line lists.
+    // Only duplicate short names and combined labels need their own storage.
+    pub fn label<'a>(
+        &'a self,
+        only: bool,
+        first: bool,
+        names: &mut std::collections::HashMap<&'a str, usize>,
+    ) -> std::borrow::Cow<'a, str> {
+        if only {
+            let name = self.title();
+            let count = names.entry(name).or_default();
+            *count += 1;
+            return if *count == 1 {
+                name.into()
+            } else {
+                format!("{name} ({count})").into()
+            };
+        }
+        if first || !self.alias.is_empty() {
+            if let Some(name) = self.heading() {
+                return format!("{name}  ·  {}", self.path).into();
+            }
+        }
+        self.path.as_str().into()
     }
 }
 fn entry_parts<'a>(line: &'a str, exe: &str) -> Option<(&'a str, &'a str, &'a str)> {
@@ -459,6 +485,18 @@ pub fn history() -> io::Result<Vec<Entry>> {
         Err(e) => Err(e),
     }
 }
+// Applying a smaller limit updates open panels without deleting the old
+// history file while the user may still undo the setting.
+pub(crate) fn visible_history(cfg: &Config) -> Vec<Entry> {
+    let limit = cfg.num("历史跳转保留数", 5).max(0) as usize;
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut rows = history().unwrap_or_default();
+    rows.truncate(limit);
+    rows
+}
+
 fn recent(path: &str, old: Vec<Entry>, limit: usize) -> Vec<Entry> {
     let mut list = unique(std::iter::once(Entry::plain(path.to_owned())).chain(old));
     list.truncate(limit);

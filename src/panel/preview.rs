@@ -74,9 +74,22 @@ fn layout(
 }
 
 // Unlike a live toolbar, the preview must never be clamped over its owner.
-fn toolbar_layout(work: RECT, owner: RECT, height: i32, gap: i32) -> Option<RECT> {
-    position::toolbar_rect(work, owner, height, gap)
-        .filter(|r| r.bottom <= owner.top || r.top >= owner.bottom)
+// If the offset enters the form, use the nearest edge with enough room.
+fn toolbar_layout(work: RECT, owner: RECT, height: i32, dpi: u32, offset: POINT) -> Option<RECT> {
+    let mut r = position::toolbar_rect(work, owner, height, dpi, offset)?;
+    if r.bottom > owner.top && r.top < owner.bottom {
+        let above = owner.top - work.top >= height;
+        let below = work.bottom - owner.bottom >= height;
+        r.top = if below && (!above || owner.bottom - r.top <= r.bottom - owner.top) {
+            owner.bottom
+        } else if above {
+            owner.top - height
+        } else {
+            return None;
+        };
+        r.bottom = r.top + height;
+    }
+    Some(r)
 }
 
 impl Dock {
@@ -129,7 +142,8 @@ impl Dock {
         }
         let placement = if ui.view.borrow().is_toolbar() {
             let height = ui.view.borrow().minimum().1;
-            toolbar_layout(work, owner, height, scale(4, 96, dpi)).map(|r| (r, 0))
+            let offset = position::toolbar_offset(&ui.data.borrow().cfg);
+            toolbar_layout(work, owner, height, dpi, offset).map(|r| (r, 0))
         } else {
             self.side_layout(ui, work, owner, dpi)
         };
@@ -173,26 +187,20 @@ impl Preview {
             r"E:\资料\参考文档",
             r"D:\归档\2026",
         ];
-        let mut groups: Groups = ["当前打开", "常用路径", "历史打开", "全部路径", "do收藏夹"]
-            .into_iter()
-            .map(|name| (name.to_owned(), Vec::new()))
-            .collect();
-        for i in 1..=5 {
-            if cfg.on(&format!("常用路径开关{i}"), false) {
-                groups.push((
-                    cfg.get(&format!("常用路径名称{i}"), &format!("常用{i}"))
-                        .to_owned(),
-                    Vec::new(),
-                ));
-            }
-        }
-        let active = initial_group(cfg, &groups);
-        groups[active].1 = rows.into_iter().map(|p| Entry::plain(p.into())).collect();
-        if groups[4].1.is_empty() {
-            groups[4].1.push(Entry::plain(r"D:\收藏夹".into()));
-        }
+        let rows = rows.into_iter().map(|p| Entry::plain(p.into())).collect();
+        let (groups, source) = sample_groups(cfg, rows);
         let panel = Panel::create(owner, false, cfg, groups, true)?;
-        panel.ui.data.borrow_mut().selected = Some(1);
+        let mut data = panel.ui.data.borrow_mut();
+        let switched = data.active != source;
+        if switched {
+            move_samples(&mut data, source);
+            data.search();
+        }
+        data.selected = Some(1);
+        drop(data);
+        if switched {
+            panel.ui.refresh(true);
+        }
         unsafe {
             ensure!(
                 SetPropW(owner, PROPERTY, panel.hwnd()) != 0,
@@ -224,22 +232,12 @@ impl Preview {
         let button = key
             .strip_prefix("自定义_")
             .map(|name| name.trim_end_matches("_文本"));
-        if button.is_some() {
-            data.buttons = model::buttons(&data.cfg, &data.groups);
-        }
-        if key == "初始文本框内容" {
-            let next = initial_group(&data.cfg, &data.groups);
-            let old = data.active;
-            if next != old {
-                // Move the sample rows to the new group without loading real paths.
-                data.groups[next].1 = std::mem::take(&mut data.groups[old].1);
-                if old == 4 {
-                    data.groups[old].1.push(Entry::plain(r"D:\收藏夹".into()));
-                }
-                data.active = next;
-                data.search();
-                data.selected = Some(1);
-            }
+        let groups_changed = key == "初始文本框内容"
+            || key.starts_with("常用路径名称")
+            || key.starts_with("常用路径开关");
+        let buttons_changed = button.is_some() || groups_changed || key == "DO的收藏夹";
+        if buttons_changed {
+            refresh_samples(&mut data, groups_changed);
         }
         if matches!(key, "窗口初始宽度" | "窗口初始高度") {
             let follow = Follow::new(self.owner, &data.cfg);
@@ -251,7 +249,7 @@ impl Preview {
             }
         }
         drop(data);
-        if button.is_some() || matches!(key, "分组按钮布局" | "初始文本框内容") {
+        if buttons_changed || key == "分组按钮布局" {
             ui.refresh(button.is_none());
             // The preview cannot be scrolled by hand. Reveal the button being edited.
             if let Some(name) = button {
@@ -274,12 +272,60 @@ impl Preview {
     }
 }
 
-fn initial_group(cfg: &Config, groups: &Groups) -> usize {
+fn sample_groups(cfg: &Config, rows: Vec<Entry>) -> (Groups, usize) {
+    let mut groups: Groups = ["当前打开", "常用路径", "历史打开", "全部路径", "do收藏夹"]
+        .into_iter()
+        .map(|name| (name.to_owned(), Vec::new()))
+        .collect();
+    for i in custom_slots(cfg) {
+        let name = cfg
+            .get(&format!("常用路径名称{i}"), &format!("常用{i}"))
+            .to_owned();
+        groups.push((name, Vec::new()));
+    }
     let initial = cfg.get("初始文本框内容", "当前打开");
-    groups
+    let active = groups
         .iter()
         .position(|(name, _)| name.eq_ignore_ascii_case(initial))
-        .unwrap_or(0)
+        .unwrap_or(0);
+    // The toolbar reads the active manager path from 当前打开 regardless of
+    // which group supplies the preview rows. DO also needs a row for its tab.
+    if active != 0 {
+        groups[0].1.push(rows[0].clone());
+    }
+    if active != 4 {
+        groups[4].1.push(Entry::plain(r"D:\收藏夹".into()));
+    }
+    groups[active].1 = rows;
+    (groups, active)
+}
+
+fn move_samples(data: &mut Model, source: usize) {
+    let rows = std::mem::take(&mut data.groups[source].1);
+    if matches!(source, 0 | 4) {
+        data.groups[source].1.push(rows[0].clone());
+    }
+    data.groups[data.active].1 = rows;
+}
+
+fn refresh_samples(data: &mut Model, groups_changed: bool) {
+    let source = if groups_changed {
+        let rows = std::mem::take(&mut data.groups[data.active].1);
+        let (groups, source) = sample_groups(&data.cfg, rows);
+        data.groups = groups;
+        source
+    } else {
+        data.active
+    };
+    data.buttons = model::buttons(&data.cfg, &data.groups);
+    data.active = model::visible_group(&data.buttons, source);
+    if source != data.active {
+        move_samples(data, source);
+    }
+    if groups_changed || source != data.active {
+        data.search();
+        data.selected = Some(1);
+    }
 }
 
 impl Drop for Preview {
@@ -296,6 +342,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn switching_sample_groups_keeps_the_manager_path_and_selected_row() {
+        let cfg = Config::from_text(
+            "[基础配置]\n初始文本框内容=历史打开\n常用路径开关3=1\n常用路径名称3=项目",
+        );
+        let rows = vec![
+            Entry::plain(r"C:\current".into()),
+            Entry::plain(r"D:\work".into()),
+        ];
+        let (groups, _) = sample_groups(&cfg, rows);
+        let mut data = Model::new(&cfg, groups);
+        assert_eq!(data.active_path(), Some(r"C:\current"));
+        for name in ["do收藏夹", "当前打开", "项目", "常用路径", "当前打开"] {
+            data.cfg.set("初始文本框内容", name);
+            refresh_samples(&mut data, true);
+            assert_eq!(data.groups[data.active].0, name);
+            assert_eq!(data.active_path(), Some(r"C:\current"));
+            assert_eq!(data.path(), Some(r"D:\work"));
+            assert_eq!(data.len(), 2);
+        }
+        for name in ["当前打开", "常用路径", "历史打开", "全部路径", "do收藏夹"]
+        {
+            data.cfg.set(&format!("自定义_{name}"), "关闭");
+            refresh_samples(&mut data, false);
+            assert_eq!(data.active_path(), Some(r"C:\current"));
+            assert_eq!(data.path(), Some(r"D:\work"));
+            assert_ne!(data.groups[data.active].0, name);
+        }
+        // The custom tab is still enabled independently of the main 常用 button.
+        assert_eq!(data.groups[data.active].0, "项目");
+    }
+
+    #[test]
+    fn toolbar_preview_shows_offsets_but_keeps_the_settings_form_clear() {
+        let work = RECT {
+            left: -1600,
+            top: -960,
+            right: 0,
+            bottom: -40,
+        };
+        let owner = RECT {
+            left: -1400,
+            top: -800,
+            right: -400,
+            bottom: -180,
+        };
+        let place = |y| toolbar_layout(work, owner, 48, 144, POINT { x: -9, y }).unwrap();
+        let r = place(10);
+        assert_eq!((r.left, r.top, r.right), (-1414, -159, -414));
+        assert_eq!(place(-10).top, owner.bottom);
+        assert_eq!(place(60).bottom, owner.top);
+        let short = RECT { top: -820, ..work };
+        let r = toolbar_layout(short, owner, 48, 144, POINT { x: 0, y: 60 }).unwrap();
+        assert_eq!(r.top, owner.bottom);
+    }
+
+    #[test]
     fn toolbar_preview_hides_rather_than_covering_settings_when_neither_edge_fits() {
         let work = RECT {
             left: -1280,
@@ -309,12 +411,12 @@ mod tests {
             right: -300,
             bottom: -50,
         };
-        let r = toolbar_layout(work, owner, 48, 4).unwrap();
+        let r = toolbar_layout(work, owner, 48, 96, POINT::default()).unwrap();
         assert_eq!((r.left, r.right), (owner.left, owner.right));
         assert!(r.bottom <= owner.top);
         owner.top = -780;
-        assert!(toolbar_layout(work, owner, 48, 4).is_none());
-        assert!(toolbar_layout(work, work, 48, 4).is_none());
+        assert!(toolbar_layout(work, owner, 48, 96, POINT::default()).is_none());
+        assert!(toolbar_layout(work, work, 48, 96, POINT::default()).is_none());
     }
 
     #[test]

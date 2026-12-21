@@ -5,7 +5,7 @@ mod marquee;
 
 use super::*;
 use crate::palette::{self, mix, Interface};
-use model::title;
+use std::{borrow::Cow, collections::HashMap};
 
 fn color(text: &str, fallback: u32) -> u32 {
     palette::colorref(text).unwrap_or(fallback)
@@ -32,8 +32,11 @@ pub(super) struct Style {
     face: String,
     points: i32,
     line: i32,
+    icons: bool,
+    only: bool,
     names: bool,
     max_name: i32,
+    preferred: (i32, i32),
 }
 
 impl Style {
@@ -67,6 +70,7 @@ impl Style {
         } else {
             cfg.num("窗口透明度", 245).clamp(0, 255) as u8
         };
+        let only = cfg.on("只显示文件夹名", false);
         Self {
             interface,
             marquee: cfg.on("彩虹外框", false),
@@ -91,8 +95,25 @@ impl Style {
             face: cfg.get("窗口字体名称", scheme.font).to_owned(),
             points: cfg.num("窗口字体大小", scheme.points).clamp(6, 36),
             line: cfg.num("窗口文本行距", 20).clamp(1, 200),
-            names: cfg.on("文件夹名显示在前", false),
+            icons: cfg.on("是否加载图标", true),
+            only,
+            names: !only && cfg.on("文件夹名显示在前", false),
             max_name: cfg.num("名称列最大宽度", 200).clamp(1, 4096),
+            preferred: position::preferred_size(cfg),
+        }
+    }
+
+    // The folder starts at the ordinary text inset. With no icon, its entire
+    // column (including the gap before the label) disappears.
+    fn icon_space(&self) -> i32 {
+        if self.icons {
+            self.px(match self.interface {
+                Interface::Classic => 20,
+                Interface::Modern => 23,
+                Interface::Fluent => 26,
+            })
+        } else {
+            0
         }
     }
 
@@ -524,6 +545,32 @@ enum Mode {
     Dropdown,
 }
 
+// Cache only labels that cannot borrow their text from the model. The toolbar
+// has one independent row (the manager's active entry), not the selected row.
+#[derive(Default)]
+struct Labels {
+    inline: HashMap<usize, String>,
+}
+
+impl Labels {
+    fn remember(&mut self, row: usize, text: Cow<'_, str>) {
+        if let Cow::Owned(label) = text {
+            self.inline.insert(row, label);
+        }
+    }
+
+    // Path ellipsis preserves the last component, but can hide a leading alias.
+    fn get<'a>(&'a self, row: usize, entry: &'a Entry, s: &Style) -> (&'a str, u32) {
+        if let Some(label) = self.inline.get(&row) {
+            (label, DT_END_ELLIPSIS)
+        } else if s.only {
+            (entry.title(), DT_END_ELLIPSIS)
+        } else {
+            (&entry.path, DT_END_ELLIPSIS | DT_PATH_ELLIPSIS)
+        }
+    }
+}
+
 pub(super) struct View {
     pub style: Style,
     mode: Mode,
@@ -531,6 +578,7 @@ pub(super) struct View {
     marquee: Option<marquee::Marquee>,
     pub expanded: bool,
     has_active_path: bool,
+    labels: Labels,
     search_status: bool,
     canvas: Canvas,
     ink: ink::Probe,
@@ -585,6 +633,7 @@ impl View {
             marquee: None,
             expanded: false,
             has_active_path: false,
+            labels: Labels::default(),
             search_status: false,
             mark: (mode == Mode::Panel && style.custom_frame() && style.caption)
                 .then(|| crate::icon::Icon::load(style.px(24))),
@@ -657,21 +706,10 @@ impl View {
             3
         };
         let height = (self.line * lines + s.px(92)).max(s.px(160));
-        (s.px(220), height.max(self.wrapped_minimum()))
-    }
-
-    fn wrapped_minimum(&self) -> i32 {
+        // Large line spacing and wrapped buttons both need room for a full row.
         let l = &self.layout;
-        if l.tabs.h <= self.line + self.style.px(9) {
-            return 0;
-        }
-        // Keep at least one selectable path below the search box.
-        let bar = if self.style.rounded() {
-            0
-        } else {
-            self.style.px(13)
-        };
-        l.list.y + l.row + l.foot.h + bar
+        let bar = if s.rounded() { 0 } else { self.bar_width() };
+        (s.px(220), height.max(l.list.y + l.row + l.foot.h + bar))
     }
 
     fn row_height(&self) -> i32 {
@@ -682,10 +720,13 @@ impl View {
             } else {
                 self.line
             };
-            let spacing = (6 + (s.line - 20) / 2).clamp(3, 16);
-            content.max(s.px(12)) + s.px(if s.fluent() { spacing + 11 } else { spacing })
+            let spacing = (6 + s.line - 20).max(3);
+            content.max(if s.icons { s.px(12) } else { 0 })
+                + s.px(if s.fluent() { spacing + 11 } else { spacing })
         } else {
-            s.px(s.line).max(self.line + 2)
+            s.px(s.line)
+                .max(self.line + 2)
+                .max(if s.icons { s.px(14) } else { 0 })
         }
     }
 
@@ -705,12 +746,12 @@ impl View {
         let s = &self.style;
         let row = self.row_height();
         let inset = 2 * s.px(5);
-        let max = s.px(360);
+        let cx = s.px(s.preferred.0);
+        let max = s.px(s.preferred.1);
         let mut fixed = inset + self.footer_height() + callout::arrow_height(s);
-        let vertical = self.count > (max - fixed) / row;
-        let needed = self.extent + inset + if vertical { self.bar_width() } else { 0 };
-        let cx = needed.max(self.line * 22).clamp(s.px(365), s.px(480));
-        if needed > cx {
+        let vertical = self.count > ((max - fixed) / row).max(1);
+        let available = cx - inset - if vertical { self.bar_width() } else { 0 };
+        if self.extent > available {
             fixed += self.bar_width();
         }
         let rows = self.count.min((max - fixed) / row).max(1);
@@ -743,17 +784,36 @@ impl View {
         }
         self.column = 0;
         self.extent = 0;
-        if !toolbar && !s.rounded() {
-            for i in 0..data.len() {
-                if let Some(entry) = data.get(i) {
-                    if s.names {
-                        self.column = self.column.max(self.canvas.width(title(entry)) + s.px(12));
-                    }
-                    self.extent = self.extent.max(self.canvas.width(&entry.path) + s.px(12));
-                }
+        self.labels.inline.clear();
+        let mut names = HashMap::new();
+        if toolbar {
+            if let Some(entry) = data.active_entry().filter(|_| !s.only) {
+                self.labels
+                    .remember(0, entry.label(false, s.names, &mut names));
             }
-            self.column = self.column.min(s.px(s.max_name));
-            self.extent += self.column;
+        } else if !s.rounded() || !s.names {
+            let max = s.px(s.max_name);
+            for i in 0..data.len() {
+                let Some(entry) = data.get(i) else { continue };
+                let text = if s.names {
+                    if self.column < max {
+                        if let Some(name) = entry.heading() {
+                            self.column =
+                                self.column.max(self.canvas.width(name) + s.px(12)).min(max);
+                        }
+                    }
+                    Cow::Borrowed(entry.path.as_str())
+                } else {
+                    entry.label(s.only, false, &mut names)
+                };
+                if !s.rounded() {
+                    self.extent = self.extent.max(self.canvas.width(&text) + s.px(12));
+                }
+                self.labels.remember(i, text);
+            }
+            if self.extent > 0 {
+                self.extent += self.column + s.icon_space();
+            }
         }
         self.resize(self.layout.screen.w, self.layout.screen.h);
         if reset && self.mode == Mode::Panel {
@@ -1152,20 +1212,13 @@ impl View {
         }
         let highlight = self.mode == Mode::Panel || (self.expanded && data.query.is_empty());
         if self.mode == Mode::Toolbar {
-            self.paint_button(
-                0,
-                l.active_path,
-                Hit::ActivePath,
-                data.active_path().unwrap_or("无激活目录"),
-                false,
-                radius,
-            );
+            self.paint_button(0, l.active_path, Hit::ActivePath, data, false, radius);
             if self.layout.overflow.w > 0 {
                 let active = highlight
                     && data.buttons[self.layout.visible..]
                         .iter()
                         .any(|b| b.command == Command::Group(data.active));
-                self.paint_button(1, self.layout.overflow, Hit::Overflow, "⋯", active, radius);
+                self.paint_button(1, self.layout.overflow, Hit::Overflow, data, active, radius);
             }
         }
         self.canvas.clip(self.layout.tabs);
@@ -1176,7 +1229,7 @@ impl View {
                 continue;
             }
             let active = highlight && button.command == Command::Group(data.active);
-            self.paint_button(4 + i, r, Hit::Button(i), &button.text, active, radius);
+            self.paint_button(4 + i, r, Hit::Button(i), data, active, radius);
         }
         self.canvas.restore();
     }
@@ -1186,12 +1239,22 @@ impl View {
         slot: usize,
         r: Area,
         hit: Hit,
-        text: &str,
+        data: &Model,
         active: bool,
         radius: i32,
     ) {
         let s = &self.style;
         let c = &mut self.canvas;
+        let (text, flags) = match hit {
+            Hit::ActivePath => data
+                .active_entry()
+                .map_or(("无激活目录", DT_END_ELLIPSIS), |e| {
+                    self.labels.get(0, e, s)
+                }),
+            Hit::Button(i) => (data.buttons[i].text.as_str(), DT_END_ELLIPSIS),
+            Hit::Overflow => ("⋯", DT_END_ELLIPSIS),
+            _ => unreachable!(),
+        };
         let disabled = hit == Hit::ActivePath && !self.has_active_path;
         let path = hit == Hit::ActivePath && !disabled;
         let hot = self.hover == hit && !disabled;
@@ -1230,20 +1293,17 @@ impl View {
             area.w -= 1;
             area.h -= 1;
         }
-        let mut flags = DT_CENTER | DT_END_ELLIPSIS;
-        if hit == Hit::ActivePath {
-            flags |= DT_PATH_ELLIPSIS;
-            if path && area.w >= s.px(110) {
-                c.folder(
-                    s,
-                    area.x + s.px(6),
-                    area,
-                    if s.fluent() { s.accent } else { ink },
-                    bg,
-                );
-                area.x += s.px(25);
-                area.w -= s.px(25);
-            }
+        let flags = DT_CENTER | flags;
+        if path && s.icons && area.w >= s.px(64) {
+            c.folder(
+                s,
+                area.x + s.px(6),
+                area,
+                if s.fluent() { s.accent } else { ink },
+                bg,
+            );
+            area.x += s.px(25);
+            area.w -= s.px(25);
         }
         let glyphs = self.ink.measure(slot, area, self.body.0, text, flags);
         c.label(glyphs.center(area, true), text, ink, flags);
@@ -1298,24 +1358,20 @@ impl View {
                 Interface::Modern if selected => s.accent,
                 _ => s.fg,
             };
+            let (text, flags) = self.labels.get(i as usize, entry, s);
+            let heading = if s.names { entry.heading() } else { None };
             if s.rounded() {
-                let a = if s.fluent() {
-                    Area {
-                        x: r.x + px(39),
-                        w: r.w - px(64),
-                        ..r
-                    }
-                } else {
-                    c.folder(s, r.x + px(10), r, ink, bg);
-                    Area {
-                        x: r.x + px(33),
-                        w: r.w - px(40),
-                        ..r
-                    }
+                let start = px(if s.fluent() { 13 } else { 10 });
+                if s.icons && !s.fluent() {
+                    c.folder(s, r.x + start, r, ink, bg);
+                }
+                let left = start + s.icon_space();
+                let a = Area {
+                    x: r.x + left,
+                    w: r.w - left - px(if s.fluent() { 25 } else { 7 }),
+                    ..r
                 };
-                let name = title(entry);
-                let flags = DT_PATH_ELLIPSIS | DT_END_ELLIPSIS;
-                if s.names && name != entry.path {
+                if let Some(name) = heading {
                     let (mut heading, mut path) = a.stacked(self.bold_line, self.line, px(1));
                     let first = self
                         .ink
@@ -1337,34 +1393,34 @@ impl View {
                     }
                     c.label(path, &entry.path, s.subtle, flags);
                 } else {
-                    let glyphs = self.ink.measure(slot, a, self.body.0, &entry.path, flags);
-                    c.label(glyphs.center(a, false), &entry.path, ink, flags);
+                    let glyphs = self.ink.measure(slot, a, self.body.0, text, flags);
+                    c.label(glyphs.center(a, false), text, ink, flags);
                 }
             } else {
-                let x = r.x - self.left + px(5);
-                if s.names {
+                let start = r.x - self.left + px(5);
+                if s.icons {
+                    c.folder(s, start, r, ink, bg);
+                }
+                let mut inset = s.icon_space();
+                if let Some(text) = heading {
                     let name = Area {
-                        x,
+                        x: start + inset,
                         w: self.column - px(6),
                         ..r
                     };
-                    let glyphs =
-                        self.ink
-                            .measure(slot, name, self.body.0, title(entry), DT_END_ELLIPSIS);
-                    c.label(
-                        glyphs.center(name, false),
-                        title(entry),
-                        ink,
-                        DT_END_ELLIPSIS,
-                    );
+                    let glyphs = self
+                        .ink
+                        .measure(slot, name, self.body.0, text, DT_END_ELLIPSIS);
+                    c.label(glyphs.center(name, false), text, ink, DT_END_ELLIPSIS);
+                    inset += self.column;
                 }
                 let path = Area {
-                    x: x + self.column,
-                    w: self.extent - self.column,
+                    x: start + inset,
+                    w: self.extent - inset,
                     ..r
                 };
-                let glyphs = self.ink.measure(slot + 1, r, self.body.0, &entry.path, 0);
-                c.label(glyphs.center(path, false), &entry.path, ink, 0);
+                let glyphs = self.ink.measure(slot + 1, r, self.body.0, text, 0);
+                c.label(glyphs.center(path, false), text, ink, 0);
             }
         }
         c.restore();
@@ -1556,6 +1612,122 @@ mod tests {
                 y
             }) == Hit::Button(2)
         );
+    }
+
+    #[test]
+    fn short_labels_disambiguate_aliases_without_changing_navigation_or_search() {
+        let mut cfg = Config::from_text(
+            "[基础配置]\n只显示文件夹名=开启\n文件夹名显示在前=开启\n启用ev进行搜索=关闭",
+        );
+        let rows = vec![
+            Entry {
+                path: r"C:\work\one".into(),
+                alias: "项目".into(),
+            },
+            Entry::plain("D:/team/项目/".into()),
+            Entry::plain(r"E:\".into()),
+        ];
+        let mut data = Model::new(&cfg, vec![("当前打开".into(), rows)]);
+        for mode in palette::STYLES {
+            cfg.set("界面风格", mode);
+            for mut v in [
+                View::new(Style::read(&cfg, 96)),
+                View::dropdown(Style::read(&cfg, 96)),
+            ] {
+                v.measure(&data, true);
+                assert_eq!(v.column, 0);
+                assert!(!v.style.names);
+                for (i, expected) in ["项目", "项目 (2)", r"E:\"].into_iter().enumerate() {
+                    assert_eq!(v.labels.get(i, data.get(i).unwrap(), &v.style).0, expected);
+                }
+            }
+        }
+        data.selected = Some(1);
+        assert_eq!(data.path(), Some("D:/team/项目/"));
+        data.changed("work".into());
+        data.search();
+        assert_eq!(data.path(), Some(r"C:\work\one"));
+        assert_eq!(data.active_path(), Some(r"C:\work\one"));
+    }
+
+    #[test]
+    fn toolbar_preserves_the_active_alias_and_does_not_repeat_roots() {
+        let mut cfg = Config::from_text("[基础配置]\n文件夹名显示在前=开启");
+        let rows = vec![
+            Entry {
+                path: r"D:\one".into(),
+                alias: "项目".into(),
+            },
+            Entry::plain(r"E:\".into()),
+        ];
+        let mut data = Model::new(&cfg, vec![("当前打开".into(), rows)]);
+        data.selected = Some(1);
+        for (only, expected) in [("关闭", r"项目  ·  D:\one"), ("开启", "项目")] {
+            cfg.set("只显示文件夹名", only);
+            let mut v = View::toolbar(Style::read(&cfg, 96));
+            v.measure(&data, true);
+            assert_eq!(
+                v.labels.get(0, data.active_entry().unwrap(), &v.style).0,
+                expected
+            );
+        }
+        let root = data.get(1).unwrap();
+        assert_eq!(root.label(false, true, &mut HashMap::new()), r"E:\");
+    }
+
+    #[test]
+    fn classic_extent_tracks_icon_and_capped_heading_at_high_dpi() {
+        let mut cfg = Config::from_text(
+            "[基础配置]\n界面风格=经典\n文件夹名显示在前=开启\n名称列最大宽度=40",
+        );
+        let data = Model::new(
+            &cfg,
+            vec![(
+                "当前打开".into(),
+                vec![Entry::plain(r"D:\Long folder name".into())],
+            )],
+        );
+        let mut with = View::dropdown(Style::read(&cfg, 144));
+        with.measure(&data, true);
+        cfg.set("是否加载图标", "关闭");
+        let mut without = View::dropdown(Style::read(&cfg, 144));
+        without.measure(&data, true);
+        assert_eq!(with.column, 60);
+        assert_eq!(with.column, without.column);
+        assert!(with.extent > without.extent);
+        assert_eq!(with.extent - without.extent, with.style.icon_space());
+    }
+
+    #[test]
+    fn dropdown_uses_scaled_preferences_and_reserves_both_scrollbars_for_one_tall_row() {
+        let mut cfg = Config::from_text("[基础配置]\n界面风格=经典\n窗口初始宽度=220\n窗口初始高度=160\n窗口文本行距=200\n启用ev进行搜索=关闭");
+        let rows = (0..4)
+            .map(|i| Entry::plain(format!(r"D:\{}\{i}", "project".repeat(12))))
+            .collect();
+        let mut data = Model::new(&cfg, vec![("当前打开".into(), rows)]);
+        data.changed("project".into());
+        data.search();
+        let mut v = View::dropdown(Style::read(&cfg, 144));
+        v.measure(&data, true);
+        let size = v.dropdown_size();
+        assert_eq!(size.cx, 330);
+        let r = Area::new(0, 0, size.cx, size.cy);
+        let region = v.callout_region(r.rect(), 150, true).unwrap();
+        unsafe {
+            DeleteObject(region);
+        }
+        assert_eq!(v.page(), 1);
+        assert_eq!(v.layout.list.h, 300);
+        assert!(v.layout.bars.iter().all(Option::is_some));
+        assert!(v.layout.foot.h > 0);
+
+        cfg.set("窗口初始宽度", "900");
+        cfg.set("窗口初始高度", "750");
+        let mut wide = View::dropdown(Style::read(&cfg, 144));
+        wide.measure(&data, true);
+        let size = wide.dropdown_size();
+        assert_eq!(size.cx, 1350);
+        assert!(size.cy <= 1125 && size.cy > 900);
     }
 
     #[test]

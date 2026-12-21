@@ -238,7 +238,10 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     let id = match msg {
         WM_GETMINMAXINFO => return minimum_size(hwnd, lp, WIDTH, HEIGHT),
         WM_DPICHANGED => {
-            refit(hwnd, *(lp as *const RECT), wp as u16 as u32);
+            // During initial placement the destination DPI was already used.
+            if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0 {
+                refit(hwnd, *(lp as *const RECT), wp as u16 as u32);
+            }
             return 1;
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_EXITSIZEMOVE if IsIconic(hwnd) == 0 => {
@@ -347,7 +350,7 @@ pub fn show(cfg: Config, entry: SettingsEntry, link: &SettingsLink) -> Result<Ex
             layout: Rc::new(layout::Layout::default()),
         };
         SetWindowTextW(hwnd, wide(TITLE).as_ptr());
-        ui.position()?;
+        ui.position(link.monitor as HMONITOR, false)?;
         link.opened(hwnd);
         if standalone {
             PostMessageW(hwnd, ACTION, PICK_DIAGNOSE as usize, 0);
@@ -427,25 +430,53 @@ impl Form {
         (value * self.scale + 48) / 96
     }
 
-    unsafe fn position(&mut self) -> Result<()> {
-        let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+    unsafe fn position(&mut self, monitor: HMONITOR, existing: bool) -> Result<()> {
+        let current = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+        if existing && (monitor.is_null() || current == monitor) {
+            return Ok(());
+        }
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if GetMonitorInfoW(monitor, &mut mi) == 0 {
+        // Displays can disappear between a shell callback and this UI message.
+        let monitor = if !monitor.is_null() && GetMonitorInfoW(monitor, &mut mi) != 0 {
+            monitor
+        } else if existing {
+            return Ok(());
+        } else if GetMonitorInfoW(current, &mut mi) != 0 {
+            current
+        } else {
             return Err(io::Error::last_os_error().into());
-        }
+        };
         let work = mi.rcWork;
         let (w, h) = (work.right - work.left, work.bottom - work.top);
-        let dpi = GetDpiForWindow(self.hwnd);
+        let maximized = existing && IsZoomed(self.hwnd) != 0;
+        if maximized {
+            ShowWindow(self.hwnd, SW_RESTORE);
+        }
+        let old_dpi = GetDpiForWindow(self.hwnd);
+        let (mut dpi, mut y_dpi) = (0, 0);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y_dpi) != 0 {
+            dpi = old_dpi;
+        }
         let mut border = Default::default();
         if AdjustWindowRectExForDpi(&mut border, STYLE, 0, WS_EX_DLGMODALFRAME, dpi) == 0 {
             return Err(io::Error::last_os_error().into());
         }
         let (dx, dy) = (border.right - border.left, border.bottom - border.top);
         self.scale = form_scale(dpi, w - dx, h - dy);
-        let (width, height) = (self.px(WIDTH) + dx, self.px(HEIGHT) + dy);
+        let (mut width, mut height) = (self.px(WIDTH) + dx, self.px(HEIGHT) + dy);
+        if existing {
+            let mut client = RECT::default();
+            if GetClientRect(self.hwnd, &mut client) != 0 {
+                let scale = |n: i32| (n * dpi as i32 + old_dpi as i32 / 2) / old_dpi as i32;
+                width = width.max(scale(client.right) + dx);
+                height = height.max(scale(client.bottom) + dy);
+            }
+        }
+        width = width.min(w);
+        height = height.min(h);
         SetWindowPos(
             self.hwnd,
             null_mut(),
@@ -455,6 +486,9 @@ impl Form {
             height,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
+        if maximized {
+            ShowWindow(self.hwnd, SW_MAXIMIZE);
+        }
         SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.scale as isize);
         self.update_fonts()
     }
@@ -726,13 +760,13 @@ impl Form {
     }
     unsafe fn shortcut(&mut self, cfg: &Config, index: usize, label: &str, y: i32) -> Result<()> {
         let default = if index == 5 { "^+{F12}" } else { "" };
-        self.field(
-            cfg,
-            SHORTCUTS[index],
-            label,
-            default,
-            Rule::Hotkey,
-            [176, y, 453],
+        let key = SHORTCUTS[index];
+        self.caption(label, 176, y, 112)?;
+        self.edit(
+            key,
+            cfg.value(key).unwrap_or(default),
+            Kind::Value(default, Rule::Hotkey),
+            [288, y, 341, 26],
         )?;
         self.button("录制", RECORD + index as i32, [639, y, 88, 26])
     }
@@ -765,10 +799,19 @@ impl Form {
             SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
         }
         result?;
-        if matches!(self.page, Page::Appearance | Page::Buttons | Page::Panel)
-            && !self.search.active()
-        {
-            self.preview = Some(Preview::new(self.hwnd, cfg)?);
+        if !self.search.active() {
+            match self.page {
+                Page::Menu => {
+                    // A collapsed toolbar would hide the rows whose labels are being edited.
+                    let mut sample = cfg.clone();
+                    sample.set("窗口位置", "两侧");
+                    self.preview = Some(Preview::new(self.hwnd, &sample)?);
+                }
+                Page::Appearance | Page::Buttons | Page::Panel => {
+                    self.preview = Some(Preview::new(self.hwnd, cfg)?);
+                }
+                _ => {}
+            }
         }
         layout::resize(self.hwnd);
         if visible {
@@ -938,6 +981,7 @@ impl Form {
                     && report.is_none()
                     && picking.is_none()
                 {
+                    self.position(msg.lParam as HMONITOR, true)?;
                     if msg.wParam == SettingsEntry::Probe as usize {
                         PostMessageW(self.hwnd, ACTION, PICK_DIAGNOSE as usize, 0);
                     } else if msg.wParam == SettingsEntry::About as usize
@@ -984,10 +1028,12 @@ impl Form {
                         self.record_field(&mut draft, i, msg.wParam);
                     }
                     if let Some(preview) = &self.preview {
-                        if key == "界面风格" {
-                            self.sync_opacity();
-                        } else if key == "彩虹外框" {
-                            self.sync_marquee();
+                        match key {
+                            "界面风格" => self.sync_opacity(),
+                            "彩虹外框" => self.sync_marquee(),
+                            "窗口位置" => self.sync_panel_fields(),
+                            "只显示文件夹名" => self.sync_path_labels(),
+                            _ => {}
                         }
                         if key == palette::KEY {
                             theme::select(self.hwnd, &window_text(msg.lParam as HWND));
@@ -1050,7 +1096,10 @@ impl Form {
                         if standalone {
                             ShowWindow(self.hwnd, SW_HIDE);
                             // Centre the report instead of using the prompt's top edge.
-                            self.position()?;
+                            self.position(
+                                MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST),
+                                false,
+                            )?;
                         }
                         match selected {
                             Ok(target) if picker == PICK_DIAGNOSE => {
@@ -1337,7 +1386,12 @@ impl Field {
                 } else {
                     value
                 };
-                if value == cfg.get(key, default) {
+                let current = if matches!(rule, Rule::Hotkey) {
+                    cfg.value(key).unwrap_or(default)
+                } else {
+                    cfg.get(key, default)
+                };
+                if value == current {
                     return Ok(());
                 }
                 match rule {

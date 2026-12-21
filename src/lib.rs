@@ -83,7 +83,7 @@ pub fn jump(t: &target::Target, folder: &target::Directory, cfg: &Config) -> Res
 }
 pub fn default_path(cfg: &Config) -> Option<String> {
     if cfg.on("历史路径设为默认路径", false) {
-        if let Some(e) = config::history().ok().and_then(|v| v.into_iter().next()) {
+        if let Some(e) = config::visible_history(cfg).into_iter().next() {
             return Some(e.path);
         }
     }

@@ -119,8 +119,10 @@ impl Canvas {
                 px(2),
             );
         }
-        let tint = mix(bg, s.accent, if selected { 5 } else { 2 });
-        self.folder(s, row.x + px(13), row, s.accent, tint);
+        if s.icons {
+            let tint = mix(bg, s.accent, if selected { 5 } else { 2 });
+            self.folder(s, row.x + px(13), row, s.accent, tint);
+        }
         let x = row.x + row.w - px(16);
         let y = row.y + row.h / 2;
         self.stroke(

@@ -194,7 +194,7 @@ impl Ui {
                 r.top,
                 r.right - r.left,
                 r.bottom - r.top,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_NOSENDCHANGING,
             );
             list.bind_escape(self.hwnd, GetForegroundWindow() == self.target);
         }

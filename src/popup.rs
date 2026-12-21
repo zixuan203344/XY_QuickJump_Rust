@@ -81,7 +81,7 @@ fn catalog(cfg: &Config, exe: &str, opened: Vec<String>) -> Groups {
             unique(opened.into_iter().map(Entry::plain)),
         ),
         ("常用路径".into(), cfg.common("常用路径", exe)),
-        ("历史打开".into(), config::history().unwrap_or_default()),
+        ("历史打开".into(), config::visible_history(cfg)),
         ("全部路径".into(), Vec::new()),
         (
             "do收藏夹".into(),
@@ -532,6 +532,29 @@ impl PopupHost {
         });
         self.remember()
     }
+    fn settings(&mut self, entry: SettingsEntry, monitor: usize) -> Result<()> {
+        let Host::Desktop(_, show) = self.host else {
+            return desktop::open_settings();
+        };
+        self.finish_editor()?;
+        if let Some(editor) = &self.editor {
+            editor.activate(entry, monitor);
+        } else if !self.quit {
+            let sync = !matches!(entry, SettingsEntry::Probe);
+            self.editor = Some(editor::Editor::start(
+                self.host.hwnd(),
+                show,
+                self.cfg.clone(),
+                entry,
+                monitor,
+            )?);
+            if sync {
+                self.sync_panels()?;
+            }
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, cmd: Command, target: Option<&Target>, global: bool) -> Result<()> {
         use Command::*;
         let target = || target.ok_or_else(|| anyhow::anyhow!("没有可用的目标窗口"));
@@ -584,29 +607,12 @@ impl PopupHost {
                 self.refresh();
             }
             Settings | About | Probe => {
-                let Host::Desktop(_, show) = self.host else {
-                    return desktop::open_settings();
-                };
                 let entry = match cmd {
                     About => SettingsEntry::About,
                     Probe => SettingsEntry::Probe,
                     _ => SettingsEntry::General,
                 };
-                self.finish_editor()?;
-                if let Some(editor) = &self.editor {
-                    editor.activate(entry);
-                } else if !self.quit {
-                    let sync = !matches!(entry, SettingsEntry::Probe);
-                    self.editor = Some(editor::Editor::start(
-                        self.host.hwnd(),
-                        show,
-                        self.cfg.clone(),
-                        entry,
-                    )?);
-                    if sync {
-                        self.sync_panels()?;
-                    }
-                }
+                self.settings(entry, desktop::pointer_monitor())?;
             }
             Home => desktop::open(home())?,
             Background(message) => control(message, 0),
@@ -1042,9 +1048,14 @@ impl PopupHost {
                 desktop::UPDATE => match msg.lParam as u32 {
                     WM_RBUTTONUP => {
                         let command = menu::tray(desk.hwnd, self.paused);
-                        return self.handle(command, None, true);
+                        return match command {
+                            Command::Settings => self.settings(SettingsEntry::General, msg.wParam),
+                            Command::About => self.settings(SettingsEntry::About, msg.wParam),
+                            Command::Probe => self.settings(SettingsEntry::Probe, msg.wParam),
+                            _ => self.handle(command, None, true),
+                        };
                     }
-                    WM_LBUTTONDBLCLK => return self.handle(Command::Settings, None, true),
+                    WM_LBUTTONDBLCLK => return self.settings(SettingsEntry::General, msg.wParam),
                     _ => return Ok(()),
                 },
                 m if m == desk.taskbar => {

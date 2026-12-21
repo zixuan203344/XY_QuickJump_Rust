@@ -77,7 +77,7 @@ fn read(
                     let tabs = opus::tabs(&win, cfg.on("DirectoryOpus全标签路径", true));
                     if tabs.is_empty() {
                         old.map_or_else(
-                            || Arc::new(control_paths(win.hwnd, buffer)),
+                            || Arc::new(fallback_paths(&win, cfg, buffer)),
                             |s| s.paths.clone(),
                         )
                     } else {

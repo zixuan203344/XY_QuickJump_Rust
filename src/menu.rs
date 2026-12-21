@@ -68,29 +68,31 @@ impl Menu {
             AppendMenuW(self.root, MF_SEPARATOR, 0, null());
         }
     }
-    fn rows(
+    fn rows<'a>(
         &mut self,
         parent: HMENU,
-        rows: &[Entry],
+        rows: &'a [Entry],
         cfg: &Config,
         keys: &mut impl Iterator<Item = char>,
+        names: &mut std::collections::HashMap<&'a str, usize>,
     ) {
-        let mut names = std::collections::HashMap::<String, usize>::new();
+        let only = cfg.on("只显示文件夹名", false);
+        let first = cfg.on("文件夹名显示在前", false);
+        let icons = cfg.on("是否加载图标", true);
         for row in rows {
-            let name = row.label(cfg).replace('&', "&&");
-            let count = names.entry(name.clone()).or_default();
-            *count += 1;
-            let label = if *count > 1 {
-                format!("{name} ({count})")
+            let label = row.label(only, first, names);
+            let label = if label.contains('&') {
+                std::borrow::Cow::Owned(label.replace('&', "&&"))
             } else {
-                name
+                label
             };
-            let label = match keys.next() {
-                Some(c) => format!("(&{c}) {label}"),
-                None => label,
-            };
-            self.add(parent, &label, Choose(row.path.clone()));
-            if cfg.on("是否加载图标", true) {
+            let command = Choose(row.path.clone());
+            if let Some(c) = keys.next() {
+                self.add(parent, &format!("(&{c}) {label}"), command);
+            } else {
+                self.add(parent, &label, command);
+            }
+            if icons {
                 self.icon(parent);
             }
         }
@@ -167,6 +169,7 @@ impl Menu {
                 rows,
                 cfg,
                 &mut "1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars(),
+                &mut Default::default(),
             );
         }
     }
@@ -350,14 +353,15 @@ pub fn paths(owner: HWND, cfg: &Config, target: &Target, global: bool, groups: &
         );
     }
     let mut keys = "1234567890IJKLNQRUVWXYZ".chars();
-    if let Some((active, rest)) = groups[0].1.split_first() {
+    let mut names = std::collections::HashMap::new();
+    if let Some(active) = groups[0].1.first() {
         m.rows(
             m.root,
-            std::slice::from_ref(active),
+            &groups[0].1,
             cfg,
-            &mut std::iter::once('A'),
+            &mut std::iter::once('A').chain(&mut keys),
+            &mut names,
         );
-        m.rows(m.root, rest, cfg, &mut keys);
         m.add(m.root, "(&T) 将当前路径加入常用", Add(active.path.clone()));
     } else if !global {
         if let Some(path) = crate::dialog::current(target.hwnd) {
@@ -369,7 +373,7 @@ pub fn paths(owner: HWND, cfg: &Config, target: &Target, global: bool, groups: &
     let count = common
         .len()
         .min(cfg.num("常用路径最多显示数量", 9).max(0) as usize);
-    m.rows(m.root, &common[..count], cfg, &mut keys);
+    m.rows(m.root, &common[..count], cfg, &mut keys, &mut names);
     m.group("(&M) 更多常用", &common[count..], cfg);
     for ((name, rows), c) in groups.iter().skip(5).zip("BDEFG".chars()) {
         m.group(&format!("(&{c}) {}", name.replace('&', "&&")), rows, cfg);
@@ -390,7 +394,7 @@ pub fn paths(owner: HWND, cfg: &Config, target: &Target, global: bool, groups: &
             GetWindowRect(target.hwnd, &mut rect);
         }
         let at = |key: &str, base: i32, mouse: i32| {
-            let v = cfg.get(key, "鼠标位置");
+            let v = cfg.get(key, "100");
             if v.contains("鼠标位置") {
                 mouse
             } else {
@@ -421,4 +425,49 @@ pub fn paths(owner: HWND, cfg: &Config, target: &Target, global: bool, groups: &
         }
     }
     m.run(owner, p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_submenu_can_hide_icons_and_shorten_duplicate_names_without_changing_targets() {
+        let rows = [
+            Entry::plain(r"C:\one\A&B".into()),
+            Entry::plain(r"D:\two\A&B".into()),
+        ];
+        for compact in [false, true] {
+            let mut cfg = Config::from_text("[基础配置]\n文件夹名显示在前=开启");
+            cfg.set("只显示文件夹名", if compact { "开启" } else { "关闭" });
+            cfg.set("是否加载图标", if compact { "关闭" } else { "开启" });
+            let mut menu = Menu::new();
+            menu.group("常用", &rows, &cfg);
+            let submenu = unsafe { GetSubMenu(menu.root, 0) };
+            for (index, entry) in rows.iter().enumerate() {
+                let mut text = [0u16; 128];
+                let mut info = MENUITEMINFOW {
+                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_STRING | MIIM_BITMAP | MIIM_ID,
+                    dwTypeData: text.as_mut_ptr(),
+                    cch: text.len() as u32,
+                    ..Default::default()
+                };
+                assert_ne!(
+                    unsafe { GetMenuItemInfoW(submenu, index as u32, 1, &mut info) },
+                    0
+                );
+                let label = String::from_utf16_lossy(&text[..info.cch as usize]);
+                assert!(label.contains("A&&B"));
+                assert_eq!(label.contains('\\'), !compact);
+                assert_eq!(info.hbmpItem.is_null(), compact);
+                if compact && index == 1 {
+                    assert!(label.contains("(2)"));
+                }
+                assert!(
+                    matches!(&menu.items[info.wID as usize - 1], Choose(path) if path == &entry.path)
+                );
+            }
+        }
+    }
 }

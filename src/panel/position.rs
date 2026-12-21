@@ -238,6 +238,25 @@ pub fn coordinate(expr: &str, target: HWND) -> Option<i32> {
     Coordinates::read(target).evaluate(expr)
 }
 
+// The numeric settings are shared by the side panel and the toolbar list.
+// Side panels also accept legacy expressions evaluated against the picker.
+fn read_size(cfg: &Config, parse: impl Fn(&str) -> Option<i32>) -> (i32, i32) {
+    let width = parse(cfg.get("窗口初始宽度", "")).unwrap_or(300);
+    let height = parse(cfg.get("窗口初始高度", "")).unwrap_or(360);
+    (width.clamp(220, 16384), height.clamp(160, 16384))
+}
+
+pub(super) fn preferred_size(cfg: &Config) -> (i32, i32) {
+    read_size(cfg, |value| value.parse().ok())
+}
+
+pub(super) fn toolbar_offset(cfg: &Config) -> POINT {
+    POINT {
+        x: cfg.num("工具栏水平偏移", 0).clamp(-16384, 16384),
+        y: cfg.num("工具栏垂直偏移", 0).clamp(-16384, 16384),
+    }
+}
+
 fn bounds(target: HWND) -> RECT {
     let mut r = RECT::default();
     unsafe {
@@ -270,7 +289,9 @@ pub(super) fn work_area(monitor: HMONITOR) -> RECT {
 // Scale lengths, never virtual-desktop coordinates. Keep the source measurement
 // rather than rescaling an already rounded or work-area-limited window.
 pub(super) fn scale(n: i32, from: u32, to: u32) -> i32 {
-    ((i64::from(n) * i64::from(to) + i64::from(from) / 2) / i64::from(from)) as i32
+    let half = i64::from(from) / 2;
+    let scaled = i64::from(n) * i64::from(to);
+    ((scaled + if n < 0 { -half } else { half }) / i64::from(from)) as i32
 }
 
 pub(super) fn outer_size(client: SIZE, flags: u32, dpi: u32) -> SIZE {
@@ -307,17 +328,30 @@ pub(super) fn fit(work: RECT, at: POINT, size: SIZE) -> Option<RECT> {
     })
 }
 
-pub(super) fn toolbar_rect(work: RECT, frame: RECT, height: i32, gap: i32) -> Option<RECT> {
-    let below = work.bottom - frame.bottom;
-    let above = frame.top - work.top;
-    let y = if below < height + gap && above > below {
-        frame.top - gap - height
+pub(super) fn toolbar_rect(
+    work: RECT,
+    frame: RECT,
+    height: i32,
+    dpi: u32,
+    offset: POINT,
+) -> Option<RECT> {
+    let gap = scale(4, 96, dpi);
+    let x = frame.left + scale(offset.x, 96, dpi);
+    let dy = scale(offset.y, 96, dpi);
+    // Positive Y always moves down, including when docked above. Compare
+    // the space at the shifted anchors, not the unshifted picker edges.
+    let lower = frame.bottom + gap + dy;
+    let upper = frame.top - gap + dy;
+    let below = work.bottom - lower;
+    let above = upper - work.top;
+    let y = if below < height && above > below {
+        upper - height
     } else {
-        frame.bottom + gap
+        lower
     };
     fit(
         work,
-        POINT { x: frame.left, y },
+        POINT { x, y },
         SIZE {
             cx: frame.right - frame.left,
             cy: height,
@@ -330,11 +364,11 @@ pub(super) fn dropdown_rect(mut work: RECT, bar: RECT, left: i32, size: SIZE) ->
     let below = work.bottom - bar.bottom;
     let above = bar.top - work.top;
     let y = if below < size.cy && above > below {
-        work.bottom = bar.top;
-        bar.top - size.cy
+        work.bottom = work.bottom.min(bar.top);
+        work.bottom - size.cy
     } else {
-        work.top = bar.bottom;
-        bar.bottom
+        work.top = work.top.max(bar.bottom);
+        work.top
     };
     fit(work, POINT { x: left, y }, size)
 }
@@ -366,6 +400,7 @@ pub(super) struct Follow {
     dock: bool,
     parent_screen: bool,
     offset: POINT,
+    toolbar_offset: POINT,
     last: RECT,
     placement: Option<Placement>,
     moved_since_tick: bool,
@@ -429,6 +464,7 @@ impl Follow {
                 y: r.top,
             };
         }
+        let (width, height) = read_size(cfg, |expr| c.evaluate(expr));
         Self {
             target,
             thread: if target.is_null() {
@@ -439,18 +475,13 @@ impl Follow {
             dock,
             parent_screen,
             offset,
+            toolbar_offset: toolbar_offset(cfg),
             last: RECT::default(),
             placement: None,
             moved_since_tick: false,
             origin,
-            width: c
-                .evaluate(cfg.get("窗口初始宽度", "300"))
-                .unwrap_or(300)
-                .clamp(220, 16384),
-            height: c
-                .evaluate(cfg.get("窗口初始高度", "360"))
-                .unwrap_or(360)
-                .clamp(160, 16384),
+            width,
+            height,
             width_dpi: 96,
             height_dpi: 96,
         }
@@ -477,7 +508,9 @@ impl Follow {
             frame.left
         };
         if let Some(now) = drag {
-            if now.left != self.last.left {
+            // Resizing the right edge can change the automatic dock point
+            // even when the user kept the left edge stationary.
+            if now.left != self.last.left || now.right != self.last.right {
                 self.offset.x = now.left - edge;
             }
             if now.top != self.last.top {
@@ -570,7 +603,7 @@ impl Follow {
 
     fn place(&mut self, p: Placement, toolbar: bool, drag: Option<RECT>) -> Option<RECT> {
         let r = if toolbar {
-            toolbar_rect(p.work, p.frame, p.size.cy, scale(4, 96, p.dpi))?
+            toolbar_rect(p.work, p.frame, p.size.cy, p.dpi, self.toolbar_offset)?
         } else {
             self.layout(p.work, p.frame, p.size, drag)?
         };
@@ -797,7 +830,7 @@ mod tests {
     fn toolbar_fits_secondary_work_area_and_flips_only_when_needed() {
         let work = rect(-1600, -960, 0, -40);
         let place = |frame| {
-            let r = toolbar_rect(work, frame, 48, 6).unwrap();
+            let r = toolbar_rect(work, frame, 48, 144, POINT::default()).unwrap();
             (r.left, r.top, r.right, r.bottom)
         };
         assert_eq!(place(rect(-900, -700, -50, -94)), (-900, -88, -50, -40));
@@ -807,17 +840,59 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_offsets_scale_symmetrically_and_change_the_flip_boundary() {
+        let work = rect(-1600, -960, 0, -40);
+        let offset = POINT { x: -11, y: 5 };
+        let place = |bottom| {
+            let frame = rect(-900, -700, -50, bottom);
+            let r = toolbar_rect(work, frame, 48, 144, offset).unwrap();
+            (r.left, r.top, r.right, r.bottom)
+        };
+        assert_eq!(place(-102), (-917, -88, -67, -40));
+        assert_eq!(place(-101), (-917, -746, -67, -698));
+        let frame = rect(-900, -700, -50, -86);
+        let r = toolbar_rect(work, frame, 48, 144, POINT { x: 80, y: -5 }).unwrap();
+        assert_eq!((r.left, r.top, r.right, r.bottom), (-850, -88, 0, -40));
+    }
+
+    #[test]
+    fn toolbar_offsets_stay_in_dips_across_cached_moves_and_monitor_changes() {
+        let cfg = Config::from_text("[基础配置]\n工具栏水平偏移=12\n工具栏垂直偏移=-3");
+        let mut follow = Follow::new(null_mut(), &cfg);
+        let mut p = Placement {
+            outer: rect(-401, -600, -1, -300),
+            frame: rect(-401, -600, -1, -300),
+            work: rect(-1200, -900, 0, 0),
+            monitor: null_mut(),
+            dpi: 96,
+            size: SIZE { cx: 400, cy: 48 },
+        };
+        let r = follow.place(p, true, None).unwrap();
+        assert_eq!((r.left, r.top, r.right), (-400, -299, 0));
+        let outer = rect(-801, -700, -401, -400);
+        p.frame = p.translated(outer).unwrap();
+        p.outer = outer;
+        let r = follow.place(p, true, None).unwrap();
+        assert_eq!((r.left, r.top, r.right), (-789, -399, -389));
+        p.dpi = 192;
+        let r = follow.place(p, true, None).unwrap();
+        assert_eq!((r.left, r.top, r.right), (-777, -398, -377));
+    }
+
+    #[test]
     fn dropdown_can_open_over_dialog_in_either_direction() {
         let work = rect(1920, 40, 3200, 1040);
         let size = SIZE { cx: 300, cy: 360 };
-        let below = toolbar_rect(work, rect(2000, 100, 3100, 800), 40, 4).unwrap();
+        let below =
+            toolbar_rect(work, rect(2000, 100, 3100, 800), 40, 96, POINT::default()).unwrap();
         let up = dropdown_rect(work, below, 3090, size).unwrap();
         assert_eq!(
             (up.left, up.top, up.right, up.bottom),
             (2900, 444, 3200, 804)
         );
 
-        let above = toolbar_rect(work, rect(2000, 640, 3100, 1020), 40, 4).unwrap();
+        let above =
+            toolbar_rect(work, rect(2000, 640, 3100, 1020), 40, 96, POINT::default()).unwrap();
         let down = dropdown_rect(work, above, 2010, size).unwrap();
         assert_eq!((down.left, down.top, down.bottom), (2010, 636, 996));
     }
@@ -834,6 +909,15 @@ mod tests {
         let up = dropdown_rect(work, rect(-400, -280, -20, -240), -450, size).unwrap();
         assert_eq!((up.top, up.bottom), (-600, -280));
         assert!(dropdown_rect(work, work, -450, size).is_none());
+        // During a display change the toolbar may not yet have caught up.
+        let tall = SIZE {
+            cx: 16384,
+            cy: 16384,
+        };
+        for bar in [rect(-450, -700, -10, -660), rect(-450, 0, -10, 40)] {
+            let r = dropdown_rect(work, bar, -8000, tall).unwrap();
+            assert_eq!((r.left, r.top, r.right, r.bottom), (-500, -600, 0, -40));
+        }
     }
 
     #[test]
@@ -857,6 +941,7 @@ mod tests {
             dock: true,
             parent_screen: true,
             offset: POINT { x: 0, y: 20 },
+            toolbar_offset: POINT::default(),
             last: RECT::default(),
             placement: None,
             moved_since_tick: false,
@@ -917,6 +1002,25 @@ mod tests {
             place(&mut panel, large, frame, 144, None),
             (942, 108, 1399, 650)
         );
+    }
+
+    #[test]
+    fn resizing_right_edge_of_left_docked_panel_preserves_its_left_edge() {
+        let cfg = Config::from_text("[基础配置]");
+        let mut panel = Follow::new(null_mut(), &cfg);
+        panel.dock = true;
+        panel.offset = POINT { x: 0, y: 20 };
+        let work = rect(-1400, 0, 0, 1000);
+        let frame = rect(-1000, 100, -100, 650);
+        panel.last = rect(-1300, 120, -1000, 480);
+        let resized = rect(-1300, 120, -1050, 480);
+        let size = SIZE { cx: 250, cy: 360 };
+        let r = panel.layout(work, frame, size, Some(resized)).unwrap();
+        assert_eq!((r.left, r.right), (-1300, -1050));
+        let r = panel
+            .layout(work, rect(-900, 100, -50, 650), size, None)
+            .unwrap();
+        assert_eq!((r.left, r.right), (-1200, -950));
     }
 
     #[test]

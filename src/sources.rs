@@ -153,10 +153,18 @@ fn other_paths(win: &Window, cfg: &Config, buffer: &mut [u16]) -> Vec<String> {
         Manager::Explorer => unreachable!(),
     };
     if paths.is_empty() {
-        control_paths(win.hwnd, buffer)
+        fallback_paths(win, cfg, buffer)
     } else {
         paths
     }
+}
+
+fn fallback_paths(win: &Window, cfg: &Config, buffer: &mut [u16]) -> Vec<String> {
+    let mut paths = control_paths(win.hwnd, buffer);
+    if win.manager == Manager::Opus && !cfg.on("DirectoryOpus全标签路径", true) {
+        paths.truncate(1);
+    }
+    paths
 }
 
 fn shell_windows() -> windows::core::Result<IShellWindows> {
