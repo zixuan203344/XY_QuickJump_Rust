@@ -1,0 +1,144 @@
+//! Fluent details share the panel's back buffer, hit rectangles and DPI scale.
+use super::*;
+
+impl Canvas {
+    pub(super) fn fluent_header(&self, s: &Style, l: &Layout) {
+        let bottom = l.search.y.min(l.screen.h - s.px(8));
+        let top = s.px(8);
+        if bottom <= top {
+            return;
+        }
+        let tint = mix(s.bg, s.accent, if s.dark { 2 } else { 1 });
+        let vertex = |x, y, color: u32| TRIVERTEX {
+            x,
+            y,
+            Red: (color << 8) as u16,
+            Green: (color & 0xff00) as u16,
+            Blue: ((color >> 8) & 0xff00) as u16,
+            Alpha: 0,
+        };
+        let vertices = [vertex(1, top, tint), vertex(l.screen.w - 2, bottom, s.bg)];
+        let mesh = GRADIENT_RECT {
+            UpperLeft: 0,
+            LowerRight: 1,
+        };
+        self.fill(Area::new(1, 1, l.screen.w - 2, top * 2), tint, s.px(6));
+        unsafe {
+            GdiGradientFill(
+                self.dc,
+                vertices.as_ptr(),
+                2,
+                (&mesh as *const GRADIENT_RECT).cast(),
+                1,
+                GRADIENT_FILL_RECT_V,
+            );
+        }
+    }
+
+    pub(super) fn fluent_search(&self, s: &Style, r: Area, focus: bool) {
+        let px = |n| s.px(n);
+        self.fill(r, s.border, px(5));
+        self.fill(r.inset(1, 1), s.surface, px(4));
+        let h = if focus { px(2) } else { 1 };
+        self.fill(
+            Area::new(r.x + px(4), r.y + r.h - h - 1, r.w - px(8), h),
+            if focus {
+                s.accent
+            } else {
+                mix(s.surface, s.fg, 7)
+            },
+            0,
+        );
+
+        // Vector magnifier: no dependency on a particular symbol font.
+        let x = r.x + px(9);
+        let y = r.centered(px(14)).y;
+        let ink = if focus { s.accent } else { s.subtle };
+        let ring = Area::new(x, y, px(11) + 1, px(11) + 1);
+        self.fill(ring, ink, px(6));
+        self.fill(ring.inset(px(1), px(1)), s.surface, px(5));
+        self.stroke(
+            ink,
+            &[
+                POINT {
+                    x: x + px(9),
+                    y: y + px(9),
+                },
+                POINT {
+                    x: x + px(14),
+                    y: y + px(14),
+                },
+            ],
+        );
+    }
+
+    pub(super) fn fluent_button(
+        &self,
+        s: &Style,
+        r: Area,
+        active: bool,
+        hot: bool,
+        path: bool,
+    ) -> u32 {
+        let bg = if hot { s.hover } else { s.surface };
+        if path {
+            self.fill(r, s.border, s.px(5));
+            self.fill(r.inset(1, 1), bg, s.px(4));
+        } else if active || hot {
+            self.fill(r, bg, s.px(5));
+        }
+        if active {
+            let w = s.px(18).min(r.w);
+            self.fill(
+                Area::new(r.x + (r.w - w) / 2, r.y + r.h - s.px(3), w, s.px(3) + 1),
+                s.accent,
+                s.px(2),
+            );
+        }
+        bg
+    }
+
+    pub(super) fn fluent_card(&self, s: &Style, row: Area, bg: u32, selected: bool, hot: bool) {
+        let px = |n| s.px(n);
+        let card = row.inset(0, px(2));
+        let edge = if selected || hot {
+            mix(s.border, s.accent, 4)
+        } else {
+            s.border
+        };
+        self.fill(card, edge, px(6));
+        self.fill(card.inset(1, 1), bg, px(5));
+        if selected {
+            let marker = row.centered(px(17).min(card.h - px(4)));
+            self.fill(
+                Area {
+                    w: px(3) + 1,
+                    ..marker
+                },
+                s.accent,
+                px(2),
+            );
+        }
+        let tint = mix(bg, s.accent, if selected { 5 } else { 2 });
+        self.folder(s, row.x + px(13), row, s.accent, tint);
+        let x = row.x + row.w - px(16);
+        let y = row.y + row.h / 2;
+        self.stroke(
+            if hot || selected { s.accent } else { s.subtle },
+            &[
+                POINT { x, y: y - px(4) },
+                POINT { x: x + px(4), y },
+                POINT { x, y: y + px(4) },
+            ],
+        );
+    }
+
+    fn stroke(&self, ink: u32, points: &[POINT]) {
+        unsafe {
+            let old = SelectObject(self.dc, GetStockObject(DC_PEN));
+            SetDCPenColor(self.dc, ink);
+            Polyline(self.dc, points.as_ptr(), points.len() as i32);
+            SelectObject(self.dc, old);
+        }
+    }
+}

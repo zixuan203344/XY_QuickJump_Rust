@@ -43,6 +43,7 @@ use windows_sys::{
             },
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
             Input::KeyboardAndMouse::*,
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
     },
@@ -614,7 +615,7 @@ impl Ui {
     }
 
     fn apply_style(&self) {
-        let (flags, alpha, dark, font, modern) = {
+        let (flags, alpha, dark, font, rounded, cue) = {
             let v = self.view.borrow();
             (
                 if v.is_toolbar() {
@@ -625,7 +626,8 @@ impl Ui {
                 v.style.alpha,
                 v.style.dark as i32,
                 v.font(),
-                v.style.modern,
+                v.style.rounded(),
+                v.style.cue_color(),
             )
         };
         unsafe {
@@ -654,7 +656,7 @@ impl Ui {
                 (&dark as *const i32).cast(),
                 4,
             );
-            if !modern {
+            if !rounded {
                 SetWindowRgn(self.hwnd, null_mut(), 0);
             }
             SetWindowTheme(
@@ -666,6 +668,11 @@ impl Ui {
                 },
                 null(),
             );
+            if let Some(color) = cue {
+                SetWindowSubclass(self.edit, Some(search_cue), 1, color as usize);
+            } else {
+                RemoveWindowSubclass(self.edit, Some(search_cue), 1);
+            }
             SendMessageW(self.edit, WM_SETFONT, font as usize, 1);
             SetWindowPos(
                 self.hwnd,
@@ -712,7 +719,7 @@ impl Ui {
         let radius = {
             let mut v = self.view.borrow_mut();
             v.resize(r.right, r.bottom);
-            if v.style.modern {
+            if v.style.rounded() {
                 v.style.px(15)
             } else {
                 0
@@ -772,6 +779,9 @@ impl Ui {
             let n = GetWindowTextW(self.edit, buf.as_mut_ptr(), length);
             String::from_utf16_lossy(&buf[..n as usize])
         };
+        if text.is_empty() && self.view.borrow().style.cue_color().is_some() {
+            unsafe { InvalidateRect(self.edit, null(), 0) };
+        }
         let text = text.trim();
         if self.data.borrow().query == text {
             return;
@@ -1352,6 +1362,50 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         return 0;
     }
     ui.callback(|| panel_message(&ui, hwnd, msg, w, l))
+}
+
+// Native cue banners use COLOR_GRAYTEXT, which can disappear on dark cards.
+// Keep the edit's accessibility hint and delegate all actual input to Windows.
+unsafe extern "system" fn search_cue(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    color: usize,
+) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        RemoveWindowSubclass(hwnd, Some(search_cue), 1);
+    }
+    if !matches!(msg, WM_PAINT | WM_PRINTCLIENT) || GetWindowTextLengthW(hwnd) != 0 {
+        return DefSubclassProc(hwnd, msg, w, l);
+    }
+    let mut ps = PAINTSTRUCT::default();
+    let dc = if w == 0 {
+        BeginPaint(hwnd, &mut ps)
+    } else {
+        w as HDC
+    };
+    let saved = SaveDC(dc);
+    let mut rect = RECT::default();
+    GetClientRect(hwnd, &mut rect);
+    let brush = SendMessageW(GetParent(hwnd), WM_CTLCOLOREDIT, dc as usize, hwnd as isize);
+    FillRect(dc, &rect, brush as HBRUSH);
+    SelectObject(dc, SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT);
+    SetTextColor(dc, color as u32);
+    SetBkMode(dc, TRANSPARENT as i32);
+    DrawTextW(
+        dc,
+        w!("搜索路径…"),
+        -1,
+        &mut rect,
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+    );
+    RestoreDC(dc, saved);
+    if w == 0 {
+        EndPaint(hwnd, &ps);
+    }
+    0
 }
 
 unsafe fn panel_message(ui: &Ui, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {

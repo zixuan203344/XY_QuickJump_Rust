@@ -433,7 +433,7 @@ impl Form {
                     cfg,
                     "界面风格",
                     "界面风格",
-                    &["现代", "经典"],
+                    &crate::palette::STYLES,
                     [176, 41, 266],
                 )?;
                 self.choice(
@@ -454,7 +454,7 @@ impl Form {
                 }
                 self.section("颜色与字体", 115)?;
                 self.color_field(cfg, "菜单背景颜色", "菜单背景色", 0, [176, 144, 266])?;
-                self.color_field(cfg, "现代UI强调色", "现代强调色", 1, [460, 144, 267])?;
+                self.color_field(cfg, "现代UI强调色", "界面强调色", 1, [460, 144, 267])?;
                 self.color_field(cfg, "窗口背景颜色", "窗口背景色", 2, [176, 177, 266])?;
                 self.color_field(cfg, "窗口字体颜色", "文字颜色", 3, [460, 177, 267])?;
                 self.font_field(cfg, [176, 210, 266])?;
@@ -474,7 +474,7 @@ impl Form {
                 self.opacity_fields(cfg)?;
                 self.fill_palette(None);
                 self.label(
-                    "255 表示完全不透明。滚轮每格调整 1，按住 Ctrl 每格调整 5。",
+                    "现代和 WPF UI：200–255，经典：0–255。滚轮调整 1，Ctrl + 滚轮调整 5。",
                     [176, 342, 551, 23],
                 )?;
                 self.marquee_fields(cfg)?;

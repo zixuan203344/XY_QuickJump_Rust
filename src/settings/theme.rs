@@ -31,6 +31,17 @@ pub(super) unsafe fn select(hwnd: HWND, name: &str) {
     }
 }
 
+// Swatches belong to the appearance page, not the light settings shell.
+// The control owns this small value for the lifetime of the page.
+pub(super) unsafe fn swatches(hwnd: HWND, dark: bool, style: palette::Interface) {
+    for id in SWATCHES {
+        let button = GetDlgItem(hwnd, id);
+        let mode = (dark as isize) | (((style == palette::Interface::Fluent) as isize) << 1);
+        SetWindowLongPtrW(button, GWLP_USERDATA, mode);
+        InvalidateRect(button, null(), 0);
+    }
+}
+
 unsafe fn active(hwnd: HWND) -> usize {
     GetPropW(hwnd, PALETTE_ID) as usize
 }
@@ -230,9 +241,20 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
         (base, LINE, rgb(0x96a2b1))
     } else if swatch {
         let n = (id - SWATCH + 1) as usize;
-        let colors = PALETTES[n].light;
+        let mode = GetWindowLongPtrW(child, GWLP_USERDATA);
+        let dark = mode & 1 != 0;
+        let style = if mode & 2 != 0 {
+            palette::Interface::Fluent
+        } else {
+            palette::Interface::Modern
+        };
+        let colors = PALETTES[n].colors(dark, style);
         if n == index || pressed || hot {
-            (colors.accent, colors.accent, WHITE)
+            (
+                colors.accent,
+                colors.accent,
+                if dark { TEXT } else { WHITE },
+            )
         } else {
             (colors.background, colors.background, colors.accent)
         }

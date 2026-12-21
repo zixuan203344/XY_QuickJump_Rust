@@ -578,14 +578,8 @@ impl PopupHost {
             }
             Style => {
                 self.store(|c| {
-                    c.set(
-                        "界面风格",
-                        if c.get("界面风格", "现代") == "现代" {
-                            "经典"
-                        } else {
-                            "现代"
-                        },
-                    )
+                    let style = crate::palette::Interface::from_name(c.get("界面风格", "现代"));
+                    c.set("界面风格", style.next())
                 })?;
                 self.refresh();
             }

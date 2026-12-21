@@ -27,6 +27,29 @@ use windows_sys::{
 pub const KEY: &str = "配色主题";
 pub const DEFAULT: &str = "默认";
 
+pub const STYLES: [&str; 3] = ["现代", "经典", "WPF UI"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interface {
+    Modern,
+    Classic,
+    Fluent,
+}
+
+impl Interface {
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "经典" => Self::Classic,
+            "WPF UI" => Self::Fluent,
+            _ => Self::Modern,
+        }
+    }
+
+    pub fn next(self) -> &'static str {
+        STYLES[(self as usize + 1) % STYLES.len()]
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Colors {
     pub background: u32,
@@ -143,9 +166,32 @@ pub fn selected(cfg: &Config) -> &'static Palette {
 }
 
 impl Palette {
-    pub fn colors(&self, dark: bool, modern: bool) -> Colors {
+    pub fn colors(&self, dark: bool, style: Interface) -> Colors {
         let mut colors = if dark { self.dark } else { self.light };
-        if !modern && self.name == DEFAULT {
+        if style == Interface::Fluent {
+            // Neutral shell, raised cards, and a Windows 11 accent. Named
+            // palettes tint both layers without losing their distinct ink.
+            let base = if dark {
+                Colors {
+                    background: 0x202020,
+                    surface: 0x2c2c2c,
+                    text: 0xffffff,
+                    accent: bgr(0x60cdff),
+                }
+            } else {
+                Colors {
+                    background: 0xf3f3f3,
+                    surface: 0xffffff,
+                    text: 0x1a1a1a,
+                    accent: bgr(0x0067c0),
+                }
+            };
+            if self.name == DEFAULT {
+                return base;
+            }
+            colors.background = mix(base.background, colors.background, 10);
+            colors.surface = mix(base.surface, colors.surface, 7);
+        } else if style == Interface::Classic && self.name == DEFAULT {
             colors.background = if dark {
                 0x202020
             } else {
@@ -195,6 +241,19 @@ mod tests {
             }
         };
         0.2126 * linear(c) + 0.7152 * linear(c >> 8) + 0.0722 * linear(c >> 16)
+    }
+
+    #[test]
+    fn fluent_presets_keep_text_readable_on_cards_and_selection() {
+        for p in PALETTES {
+            for dark in [false, true] {
+                let c = p.colors(dark, Interface::Fluent);
+                for paper in [c.background, c.surface, mix(c.surface, c.accent, 2)] {
+                    let (a, b) = (luminance(c.text), luminance(paper));
+                    assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5, "{}", p.name);
+                }
+            }
+        }
     }
 
     #[test]

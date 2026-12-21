@@ -58,7 +58,7 @@ pub(super) const THEMED_FIELDS: [&str; 6] = [
 pub(super) struct Widgets {
     custom: [u32; 16],
     fonts: OnceCell<Vec<String>>,
-    opacity: [std::ops::Range<usize>; 2],
+    opacity: [std::ops::Range<usize>; palette::STYLES.len()],
     marquee: std::ops::Range<usize>,
     preset: [String; 6],
     wheel_target: HWND,
@@ -81,7 +81,9 @@ impl Form {
         let name = window_text(self.input(palette::KEY));
         let theme = &PALETTES[palette::index(&name)];
         let dark = palette::dark(&window_text(self.input("深浅主题切换")));
-        let colors = theme.colors(dark, window_text(self.input("界面风格")) != "经典");
+        let style = palette::Interface::from_name(&window_text(self.input("界面风格")));
+        let colors = theme.colors(dark, style);
+        theme::swatches(self.hwnd, dark, style);
         let hex = |c: u32| format!("{:06X}", c.swap_bytes() >> 8);
         let values = [
             hex(theme.menu()),
@@ -261,22 +263,24 @@ impl Form {
     }
 
     pub(super) unsafe fn opacity_fields(&mut self, cfg: &Config) -> Result<()> {
-        for (i, (key, label, default, min, rect)) in [
-            (
-                "现代UI透明度",
-                "现代（200–255）",
-                "255",
-                200,
-                [176, 307, 266],
-            ),
-            ("窗口透明度", "经典（0–255）", "245", 0, [460, 307, 267]),
+        for (i, (key, default, min)) in [
+            ("现代UI透明度", "255", 200),
+            ("窗口透明度", "245", 0),
+            ("WPF UI透明度", "255", 200),
         ]
         .into_iter()
         .enumerate()
         {
             // Keep caption, edit and native up/down buddy in the same state.
             let first = self.children.len();
-            self.field(cfg, key, label, default, Rule::Number(min, 255), rect)?;
+            let x = 176 + i as i32 * 188;
+            self.caption(palette::STYLES[i], x, 307, 92)?;
+            self.edit(
+                key,
+                cfg.get(key, default),
+                Kind::Value(default, Rule::Number(min, 255)),
+                [x + 92, 307, 83, 26],
+            )?;
             self.widgets.opacity[i] = first..self.children.len();
         }
         self.sync_opacity();
@@ -284,9 +288,9 @@ impl Form {
     }
 
     pub(super) unsafe fn sync_opacity(&self) {
-        let classic = window_text(self.input("界面风格")) == "经典";
+        let style = palette::Interface::from_name(&window_text(self.input("界面风格")));
         for (i, range) in self.widgets.opacity.iter().enumerate() {
-            let enabled = i == usize::from(classic);
+            let enabled = i == style as usize;
             for &hwnd in &self.children[range.clone()] {
                 EnableWindow(hwnd, enabled as i32);
             }
@@ -444,7 +448,7 @@ pub(super) fn accept_number(
     max: i32,
     enabled: bool,
 ) -> Result<bool> {
-    let opacity = matches!(key, "现代UI透明度" | "窗口透明度");
+    let opacity = matches!(key, "现代UI透明度" | "窗口透明度" | "WPF UI透明度");
     if (value.is_empty() && !opacity)
         || value.parse::<i32>().is_ok_and(|n| (min..=max).contains(&n))
     {
@@ -520,8 +524,11 @@ mod tests {
 
     #[test]
     fn switching_styles_keeps_valid_opacity_and_only_skips_invalid_inactive_edits() {
-        for (key, min, invalid) in [("现代UI透明度", 200, "199"), ("窗口透明度", 0, "256")]
-        {
+        for (key, min, invalid) in [
+            ("现代UI透明度", 200, "199"),
+            ("窗口透明度", 0, "256"),
+            ("WPF UI透明度", 200, "199"),
+        ] {
             for value in [invalid, "", "x"] {
                 assert!(!accept_number(key, value, min, 255, false).unwrap());
                 assert!(accept_number(key, value, min, 255, true).is_err());

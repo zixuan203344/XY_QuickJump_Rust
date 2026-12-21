@@ -115,6 +115,7 @@ impl Space {
                 (Page::Search, 108..=112) => &[500],
                 (Page::General, 41 | 74 | 78) => &[287, 435, 600],
                 (Page::Jump, 42..=46) => &[320, 520, 680],
+                (Page::Appearance, 307 | 311) => &[312, 500, 688],
                 _ => &[370, 615],
             };
             stretch(&mut left, &mut width, x, w, dx, columns);

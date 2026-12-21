@@ -41,7 +41,7 @@ impl Marquee {
         let region = |inset: i32| unsafe {
             if let Some(c) = callout {
                 c.region(inset)
-            } else if s.modern {
+            } else if s.rounded() {
                 let diameter = s.px(15) - 2 * inset;
                 CreateRoundRectRgn(
                     inset,
@@ -80,7 +80,7 @@ impl Marquee {
         let colors = ramp.map(|rgb| mix(rgb.swap_bytes() >> 8, s.accent, 2));
         let band = if callout.is_some() {
             s.px(18)
-        } else if s.modern {
+        } else if s.rounded() {
             s.px(8)
         } else {
             width
