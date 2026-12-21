@@ -26,7 +26,13 @@ use windows_sys::Win32::{
             PROCESS_QUERY_LIMITED_INFORMATION,
         },
     },
-    UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, GA_ROOT},
+    UI::{
+        Input::KeyboardAndMouse::IsWindowEnabled,
+        WindowsAndMessaging::{
+            FindWindowExW, GetAncestor, GetClassNameW, GetDlgCtrlID, GetWindowLongW,
+            IsWindowVisible, ES_PASSWORD, ES_READONLY, GA_ROOT, GWL_STYLE,
+        },
+    },
 };
 
 // Never share the error string. Even a single relative component (e.g. a
@@ -397,6 +403,79 @@ fn yes_no(value: Option<bool>) -> &'static str {
     }
 }
 
+// UIA providers sometimes flatten native edit/combo hierarchies or expose
+// only the window itself. Include control IDs and nesting, never WM_GETTEXT.
+fn native_controls(window: super::Target, out: &mut String) {
+    use windows_sys::Win32::Foundation::HWND;
+    fn children(
+        window: super::Target,
+        parent: HWND,
+        depth: usize,
+        left: &mut usize,
+        out: &mut String,
+    ) {
+        let mut child = std::ptr::null_mut();
+        while *left > 0 && window.owns(parent) {
+            child = unsafe { FindWindowExW(parent, child, null(), null()) };
+            if child.is_null() {
+                break;
+            }
+            *left -= 1;
+            if !window.owns(child) {
+                continue;
+            }
+            let mut buf = [0; 128];
+            let class = super::class_name(child, &mut buf);
+            let id = unsafe { GetDlgCtrlID(child) };
+            let known = safe_class(class)
+                || matches!(
+                    class,
+                    "Address Band Root"
+                        | "Breadcrumb Parent"
+                        | "SHBrowseForFolder ShellNameSpace Control"
+                );
+            let _ = write!(
+                out,
+                "{:indent$}{}",
+                "",
+                if known { class } else { "?" },
+                indent = depth * 2
+            );
+            if (1..=65535).contains(&id) {
+                let _ = write!(out, " ID={id}");
+            }
+            if unsafe { IsWindowVisible(child) } == 0 {
+                out.push_str(" 隐藏");
+            }
+            if unsafe { IsWindowEnabled(child) } == 0 {
+                out.push_str(" 禁用");
+            }
+            if matches!(class, "Edit" | "TEdit" | "TMaskEdit" | "TDirectoryEdit") {
+                let style = unsafe { GetWindowLongW(child, GWL_STYLE) };
+                out.push_str(if style & ES_PASSWORD != 0 {
+                    " 受保护"
+                } else if style & ES_READONLY != 0 {
+                    " 只读"
+                } else {
+                    " 可编辑"
+                });
+            }
+            out.push_str("\r\n");
+            if depth < MAX_DEPTH && !private_contents(UIA_CustomControlTypeId, class) {
+                children(window, child, depth + 1, left, out);
+            }
+        }
+    }
+    out.push_str("\r\nWin32 子控件（层级、类名、控件 ID）\r\n");
+    let mut left = MAX_NODES;
+    children(window, window.hwnd, 0, &mut left, out);
+    if left == MAX_NODES {
+        out.push_str("未发现可读取的原生子控件。\r\n");
+    } else if left == 0 {
+        out.push_str("[已达到节点上限，结构已截断]\r\n");
+    }
+}
+
 struct Tree<'a> {
     window: super::Target,
     walker: IUIAutomationTreeWalker,
@@ -614,12 +693,14 @@ pub fn diagnose(target: &Target, cfg: &Config) -> String {
                 out,
                 "COM 初始化失败，无法进行窗口识别和 UIA 诊断（0x{hr:08X}）\r\n"
             );
+            native_controls(window, &mut out);
             return out;
         }
     };
     for line in super::describe(target, cfg).lines() {
         let _ = write!(out, "{line}\r\n");
     }
+    native_controls(window, &mut out);
     out.push_str("\r\nUIA 结构（? 表示未知；省略列表、目录树和输入内容）\r\n");
     if !window.owns(window.hwnd) {
         out.push_str("目标窗口已关闭或被替换。\r\n");

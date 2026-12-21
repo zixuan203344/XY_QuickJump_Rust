@@ -48,49 +48,49 @@ impl Form {
         match self.page {
             Page::General => {
                 self.section("启动与后台", 12)?;
+                self.check(cfg, "开机自启", "开机自启", false, [176, 41, 104])?;
                 self.check(
                     cfg,
                     "只保留核心后台",
                     "只保留核心后台",
                     false,
-                    [176, 41, 174],
+                    [288, 41, 141],
                 )?;
-                self.label(
-                    "不常驻托盘，打开文件对话框时仍可显示跳转窗口。",
-                    [360, 45, 367, 22],
-                )?;
-                self.check(cfg, "开机自启", "开机自启", false, [176, 74, 138])?;
-                self.check(cfg, "管理员启动", "以管理员身份启动", false, [330, 74, 180])?;
+                self.check(cfg, "管理员启动", "以管理员身份启动", false, [440, 41, 155])?;
                 self.check(
                     cfg,
                     "隐藏软件托盘图标",
                     "隐藏托盘图标",
                     false,
-                    [530, 74, 197],
+                    [606, 41, 121],
                 )?;
+                self.page_tips([(
+                    self.input("只保留核心后台"),
+                    super::w!("不常驻托盘，打开文件对话框时仍可显示跳转窗口。"),
+                )])?;
 
-                self.check(cfg, "列表自动刷新", "列表自动刷新", true, [176, 105, 138])?;
-                self.check(cfg, "自动跳转目录", "自动跳转目录", true, [330, 105, 132])?;
-                self.label("切回选择器时跟随新的活动目录。", [470, 109, 257, 22])?;
+                self.check(cfg, "列表自动刷新", "列表自动刷新", true, [176, 74, 110])?;
+                self.check(cfg, "自动跳转目录", "自动跳转目录", true, [288, 74, 141])?;
+                self.label("切回选择器时跟随新的活动目录。", [440, 78, 287, 22])?;
 
-                self.section("文件对话框快捷键", 137)?;
-                self.shortcut(cfg, 0, "呼出菜单", 164)?;
-                self.shortcut(cfg, 1, "一键跳转", 195)?;
-                self.shortcut(cfg, 2, "呼出跟随窗口", 226)?;
+                self.section("文件对话框快捷键", 112)?;
+                self.shortcut(cfg, 0, "呼出菜单", 141)?;
+                self.shortcut(cfg, 1, "一键跳转", 174)?;
+                self.shortcut(cfg, 2, "呼出跟随窗口", 207)?;
 
-                self.section("全局快捷键", 259)?;
-                self.shortcut(cfg, 3, "呼出菜单", 286)?;
-                self.shortcut(cfg, 4, "呼出跟随窗口", 317)?;
+                self.section("全局快捷键", 246)?;
+                self.shortcut(cfg, 3, "呼出菜单", 275)?;
+                self.shortcut(cfg, 4, "呼出跟随窗口", 308)?;
                 self.choice(
                     cfg,
                     "全局性菜单项功能",
                     "选择路径后",
                     &["复制到剪切板", "直接打开"],
-                    [176, 348, 551],
+                    [176, 341, 551],
                 )?;
                 self.label(
                     "点击「录制」后按组合键，Esc 取消，清空停用。也可输入 ^g（Ctrl+G）。",
-                    [176, 382, 551, 24],
+                    [176, 378, 551, 24],
                 )?;
             }
             Page::Jump => {
@@ -152,8 +152,13 @@ impl Form {
                     "历史保留条数",
                     "5",
                     Number(0, i32::MAX),
-                    [460, 162, 267],
+                    [460, 162, 192],
                 )?;
+                self.button("探测", PICK_DIAGNOSE, [660, 162, 67, 26])?;
+                self.page_tips([(
+                    super::GetDlgItem(self.hwnd, PICK_DIAGNOSE),
+                    super::w!("单击要探测的文件或文件夹选择窗口，生成可复制的诊断报告。按 Esc 或右键取消。"),
+                )])?;
                 self.jump_rules(cfg)?;
             }
             Page::Favorites => {

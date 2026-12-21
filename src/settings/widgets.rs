@@ -143,6 +143,16 @@ impl Form {
         Ok(tips)
     }
 
+    pub(super) unsafe fn page_tips(
+        &mut self,
+        tools: impl IntoIterator<Item = (HWND, *const u16)>,
+    ) -> Result<()> {
+        // Page controls are destroyed on tab changes, search and undo.
+        let tips = self.tooltips(tools)?;
+        self.children.push(tips);
+        Ok(())
+    }
+
     pub(super) unsafe fn footer_tips(&self) -> Result<()> {
         let tools = [
             (
@@ -179,7 +189,7 @@ impl Form {
         }
         self.widgets.marquee = first..self.children.len();
         self.sync_marquee();
-        let tips = self.tooltips([
+        self.page_tips([
             (
                 self.input("彩虹外框"),
                 w!("让彩虹沿窗口外框流动，颜色随主题和背景明暗调整。"),
@@ -192,10 +202,7 @@ impl Form {
                 self.input("彩虹外框粗细"),
                 w!("1–5 像素，默认 2 像素。随显示器缩放比例调整。"),
             ),
-        ])?;
-        // Page controls are rebuilt on tab changes and undo.
-        self.children.push(tips);
-        Ok(())
+        ])
     }
 
     pub(super) unsafe fn sync_marquee(&self) {

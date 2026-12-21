@@ -4,6 +4,60 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 const BODY: i32 = 210;
 const TIMER: usize = 1;
 
+// The tray command needs a foreground window for cross-process mouse capture,
+// but must not cover the picker with the settings form.
+pub(super) unsafe fn prompt(instance: windows_sys::Win32::Foundation::HINSTANCE) -> HWND {
+    use windows_sys::Win32::System::SystemServices::{SS_CENTER, SS_CENTERIMAGE};
+    let mut point = POINT::default();
+    GetCursorPos(&mut point);
+    CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        w!("STATIC"),
+        null(),
+        WS_POPUP | WS_BORDER | SS_CENTER | SS_CENTERIMAGE,
+        point.x,
+        point.y,
+        1,
+        1,
+        null_mut(),
+        null_mut(),
+        instance,
+        null(),
+    )
+}
+
+pub(super) unsafe fn show_prompt(form: &Form) -> Result<()> {
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    ensure!(
+        GetMonitorInfoW(
+            MonitorFromWindow(form.hwnd, MONITOR_DEFAULTTONEAREST),
+            &mut mi
+        ) != 0,
+        "无法定位探测提示"
+    );
+    let area = mi.rcWork;
+    let width = form.px(450).min(area.right - area.left);
+    SendMessageW(form.hwnd, WM_SETFONT, form.font as usize, 0);
+    ensure!(
+        SetWindowPos(
+            form.hwnd,
+            HWND_TOPMOST,
+            area.left + (area.right - area.left - width) / 2,
+            area.top + form.px(12),
+            width,
+            form.px(38),
+            SWP_SHOWWINDOW
+        ) != 0,
+        "无法显示探测提示"
+    );
+    SetForegroundWindow(form.hwnd);
+    SetFocus(form.hwnd);
+    Ok(())
+}
+
 // Keep the receiver with the dialog, never a pointer to it in the worker. A slow
 // UIA provider must not delay closing, and its reply cannot reach a later pick.
 pub(super) struct Report {
@@ -139,12 +193,7 @@ impl Report {
         SetWindowTextW(hwnd, w!("窗口诊断"));
         theme::select(hwnd, cfg.get(palette::KEY, palette::DEFAULT));
         let control = |id, class, text: &str, style| child(hwnd, class, text, style, id, [0; 4]);
-        control(
-            theme::SECTION,
-            w!("STATIC"),
-            "诊断报告 · 当前设置草稿",
-            SS_OWNERDRAW,
-        )?;
+        control(theme::SECTION, w!("STATIC"), "窗口探测报告", SS_OWNERDRAW)?;
         let body = control(
             BODY,
             w!("RICHEDIT50W"),
@@ -157,7 +206,12 @@ impl Report {
         SendMessageW(body, WM_USER + 89, 1, 0); // EM_SETTEXTMODE / TM_PLAINTEXT
         SendMessageW(body, EM_LIMITTEXT, 0, 0);
         SetWindowTextW(body, w!("正在读取目标窗口的控件结构…"));
-        control(theme::NOTE, w!("STATIC"), "只读诊断，不执行跳转。", 0)?;
+        control(
+            theme::NOTE,
+            w!("STATIC"),
+            "只读探测，可复制报告反馈适配问题。",
+            0,
+        )?;
         control(PICK_DIAGNOSE, w!("BUTTON"), "重新点选…", WS_TABSTOP)?;
         control(
             IDOK,
@@ -277,8 +331,10 @@ pub(super) unsafe fn dispatch(active: &mut Option<Report>, msg: &MSG) -> bool {
             ACTION if matches!(msg.wParam as i32, IDCANCEL | PICK_DIAGNOSE) => {
                 let owner = GetWindow(hwnd, GW_OWNER);
                 *active = None;
-                SetForegroundWindow(owner);
-                SetFocus(GetDlgItem(owner, PICK_DIAGNOSE));
+                if IsWindowVisible(owner) != 0 {
+                    SetForegroundWindow(owner);
+                    SetFocus(GetDlgItem(owner, PICK_DIAGNOSE));
+                }
                 if msg.wParam as i32 == PICK_DIAGNOSE {
                     PostMessageW(owner, ACTION, PICK_DIAGNOSE as usize, 0);
                 }

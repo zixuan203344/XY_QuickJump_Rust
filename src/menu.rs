@@ -17,6 +17,7 @@ pub enum Command {
     Open(String),
     Add(String),
     Settings,
+    Probe,
     Style,
     About,
     Home,
@@ -254,6 +255,7 @@ pub fn tray(owner: HWND, suspended: bool) -> Command {
     let mut m = Menu::new();
     for (label, cmd) in [
         ("设置(&D)", Settings),
+        ("探测(&P)", Probe),
         ("切换界面风格(&U)", Style),
         ("关于(&G)", About),
         ("程序目录(&F)", Home),

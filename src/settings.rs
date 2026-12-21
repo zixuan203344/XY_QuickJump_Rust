@@ -42,7 +42,7 @@ use windows_sys::{
         },
     },
 };
-use xyjump::popup::{Preview, SettingsExit as Exit, SETTINGS_WIDTH as WIDTH};
+use xyjump::popup::{Preview, SettingsEntry, SettingsExit as Exit, SETTINGS_WIDTH as WIDTH};
 
 const TITLE: &str = "XYJump · 快速跳转设置";
 unsafe fn preview_inset(hwnd: HWND) -> i32 {
@@ -301,7 +301,11 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     1
 }
 
-pub fn show(cfg: Config, about: bool, applied: &mut dyn FnMut() -> Result<()>) -> Result<Exit> {
+pub fn show(
+    cfg: Config,
+    entry: SettingsEntry,
+    applied: &mut dyn FnMut() -> Result<()>,
+) -> Result<Exit> {
     unsafe {
         let _controls = widgets::Controls::load()?;
         let template = Template {
@@ -312,8 +316,12 @@ pub fn show(cfg: Config, about: bool, applied: &mut dyn FnMut() -> Result<()>) -
             strings: [0; 3],
         };
         let instance = GetModuleHandleW(null());
-        let hwnd =
-            CreateDialogIndirectParamW(instance, &template.header, null_mut(), Some(dialog), 0);
+        let standalone = matches!(entry, SettingsEntry::Probe);
+        let hwnd = if standalone {
+            diagnostics::prompt(instance)
+        } else {
+            CreateDialogIndirectParamW(instance, &template.header, null_mut(), Some(dialog), 0)
+        };
         if hwnd.is_null() {
             return Err(io::Error::last_os_error().into());
         }
@@ -323,7 +331,11 @@ pub fn show(cfg: Config, about: bool, applied: &mut dyn FnMut() -> Result<()>) -
             font: null_mut(),
             heading_font: null_mut(),
             scale: 96,
-            page: if about { Page::About } else { Page::General },
+            page: if matches!(entry, SettingsEntry::About) {
+                Page::About
+            } else {
+                Page::General
+            },
             group: 0,
             fields: Vec::new(),
             children: Vec::new(),
@@ -337,6 +349,10 @@ pub fn show(cfg: Config, about: bool, applied: &mut dyn FnMut() -> Result<()>) -
         };
         SetWindowTextW(hwnd, wide(TITLE).as_ptr());
         ui.position()?;
+        if standalone {
+            PostMessageW(hwnd, ACTION, PICK_DIAGNOSE as usize, 0);
+            return ui.run(cfg, applied, true);
+        }
         ui.layout.attach(hwnd);
         ui.frame()?;
         ui.render(&cfg)?;
@@ -344,7 +360,7 @@ pub fn show(cfg: Config, about: bool, applied: &mut dyn FnMut() -> Result<()>) -
         SetForegroundWindow(hwnd);
         let tab = PAGES.iter().position(|(page, _)| *page == ui.page).unwrap();
         SetFocus(GetDlgItem(hwnd, NAV + tab as i32));
-        ui.run(cfg, applied)
+        ui.run(cfg, applied, false)
     }
 }
 
@@ -893,6 +909,7 @@ impl Form {
         &mut self,
         mut saved: Config,
         mut applied: impl FnMut() -> Result<()>,
+        standalone: bool,
     ) -> Result<Exit> {
         let mut draft = saved.clone();
         let original = &mut saved;
@@ -910,6 +927,9 @@ impl Form {
                 _ => {}
             }
             if diagnostics::dispatch(&mut report, &msg) {
+                if standalone && report.is_none() && msg.wParam as i32 == IDCANCEL {
+                    return Ok(Exit::Cancelled);
+                }
                 continue;
             }
             if msg.hwnd == self.hwnd {
@@ -1004,9 +1024,19 @@ impl Form {
                     if GetCapture() == self.hwnd {
                         ReleaseCapture();
                     }
-                    SetWindowTextW(self.hwnd, wide(TITLE).as_ptr());
+                    if !standalone {
+                        SetWindowTextW(self.hwnd, wide(TITLE).as_ptr());
+                    } else if !clicked {
+                        return Ok(Exit::Cancelled);
+                    }
                     if clicked {
-                        match window_target(msg.pt, self.hwnd, picker) {
+                        let selected = window_target(msg.pt, self.hwnd, picker);
+                        if standalone {
+                            ShowWindow(self.hwnd, SW_HIDE);
+                            // Centre the report instead of using the prompt's top edge.
+                            self.position()?;
+                        }
+                        match selected {
                             Ok(target) if picker == PICK_DIAGNOSE => {
                                 match diagnostics::Report::open(self, target, &draft) {
                                     Ok(dialog) => report = Some(dialog),
@@ -1028,6 +1058,9 @@ impl Form {
                                 SetFocus(edit);
                             }
                             Err(e) => self.error(&e.to_string()),
+                        }
+                        if standalone && report.is_none() {
+                            return Ok(Exit::Cancelled);
                         }
                         continue;
                     }
@@ -1172,17 +1205,28 @@ impl Form {
                 }
                 PICK_ALLOW | PICK_BLOCK | jump::PICK | PICK_DIAGNOSE => {
                     let hint = if id == PICK_DIAGNOSE {
-                        if !self.collect(&mut draft) {
+                        if !standalone && !self.collect(&mut draft) {
                             continue;
                         }
-                        w!("窗口诊断 · 单击目标窗口，按 Esc 或右键取消")
+                        w!("窗口探测 · 单击文件或文件夹选择窗口，按 Esc 或右键取消")
                     } else {
                         w!("单击目标窗口以添加规则，按 Esc 或右键取消")
                     };
-                    picking = Some(id);
-                    SetCapture(self.hwnd);
-                    SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
                     SetWindowTextW(self.hwnd, hint);
+                    if standalone {
+                        diagnostics::show_prompt(self)?;
+                    }
+                    SetCapture(self.hwnd);
+                    if GetCapture() != self.hwnd {
+                        if standalone {
+                            bail!("无法开始点选，请重试。");
+                        }
+                        SetWindowTextW(self.hwnd, wide(TITLE).as_ptr());
+                        self.error("无法开始点选，请重试。");
+                        continue;
+                    }
+                    picking = Some(id);
+                    SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
                 }
                 _ if (RECORD..RECORD + SHORTCUTS.len() as i32).contains(&id) => {
                     let button = GetDlgItem(self.hwnd, id);

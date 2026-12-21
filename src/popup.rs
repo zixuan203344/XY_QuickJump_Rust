@@ -43,7 +43,14 @@ pub enum SettingsExit {
     Updating,
 }
 
-pub type ShowSettings = fn(Config, bool, &mut dyn FnMut() -> Result<()>) -> Result<SettingsExit>;
+pub enum SettingsEntry {
+    General,
+    About,
+    Probe,
+}
+
+pub type ShowSettings =
+    fn(Config, SettingsEntry, &mut dyn FnMut() -> Result<()>) -> Result<SettingsExit>;
 
 enum Host {
     Desktop(Box<Desktop>, ShowSettings),
@@ -478,16 +485,19 @@ impl PopupHost {
                 })?;
                 self.refresh();
             }
-            Settings | About => {
+            Settings | About | Probe => {
                 let Host::Desktop(_, show) = self.host else {
                     return desktop::open_settings();
                 };
                 self.pending_action = None;
                 self.waiting_menu = None;
                 control(PAUSE, 1);
-                let result = show(self.cfg.clone(), matches!(cmd, About), &mut || {
-                    self.reload()
-                });
+                let entry = match cmd {
+                    About => SettingsEntry::About,
+                    Probe => SettingsEntry::Probe,
+                    _ => SettingsEntry::General,
+                };
+                let result = show(self.cfg.clone(), entry, &mut || self.reload());
                 if matches!(result, Ok(SettingsExit::Updating)) {
                     control(WM_CLOSE, 0);
                     self.quit = true;
