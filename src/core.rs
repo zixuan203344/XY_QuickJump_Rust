@@ -75,23 +75,6 @@ impl Picker {
     }
 }
 
-fn ready_to_follow(hwnd: HWND) -> bool {
-    let mut info = GUITHREADINFO {
-        cbSize: size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    // Foreground can change before focus has returned. Sending the address
-    // mnemonic while a system menu owns keyboard input loses the navigation.
-    unsafe {
-        GetGUIThreadInfo(0, &mut info) != 0
-            && info.hwndActive == hwnd
-            && !info.hwndFocus.is_null()
-            && info.flags
-                & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE)
-                == 0
-    }
-}
-
 struct Monitor {
     hwnd: HWND,
     gui: HWND,
@@ -516,7 +499,7 @@ impl Monitor {
             return Ok(());
         }
         let path = if let Some(recent) = &mut self.recent {
-            if t.class == "#32770" && !ready_to_follow(hwnd) {
+            if t.class == "#32770" && !dialog::ready_to_follow(hwnd) {
                 return Ok(());
             }
             match recent.automatic(&self.cfg) {

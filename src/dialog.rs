@@ -97,6 +97,11 @@ impl Target {
         self.owns(hwnd).then_some(hwnd)
     }
 
+    fn navigation_focus(&self) -> Option<HWND> {
+        let info = self.gui()?;
+        (input_ready(self.hwnd, &info) && self.owns(info.hwndFocus)).then_some(info.hwndFocus)
+    }
+
     fn focus(&self, hwnd: HWND) -> Result<()> {
         ensure!(
             self.active()
@@ -160,6 +165,23 @@ impl Target {
             sleep(Duration::from_millis(50));
         }
     }
+}
+
+// Foreground activation precedes keyboard handoff. In particular, the picker
+// can already be in front while a popup menu still owns its input queue.
+fn input_ready(hwnd: HWND, info: &GUITHREADINFO) -> bool {
+    info.hwndActive == hwnd
+        && !info.hwndFocus.is_null()
+        && info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE)
+            == 0
+}
+
+pub fn ready_to_follow(hwnd: HWND) -> bool {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(0, &mut info) != 0 && input_ready(hwnd, &info) }
 }
 
 fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> Option<usize> {
@@ -465,10 +487,12 @@ fn send_picker(exe: &str, title: &str, accept: &str) -> bool {
 struct AddressBand {
     target: Target,
     hwnd: HWND,
+    breadcrumb: HWND,
+    paused: bool,
 }
 
 impl AddressBand {
-    fn pause(target: Target, controls: &Controls) -> Result<Self> {
+    fn inspect(target: Target, controls: &Controls) -> Result<Self> {
         let hwnd = controls.address_band;
         ensure!(
             target.active()
@@ -477,9 +501,18 @@ impl AddressBand {
                 && unsafe { IsWindowVisible(hwnd) != 0 && IsChild(hwnd, controls.breadcrumb) != 0 },
             "地址栏不可用，未提交选择"
         );
-        let guard = Self { target, hwnd };
-        send(hwnd, WM_SETREDRAW, 0, 0).context("地址栏未响应")?;
-        Ok(guard)
+        Ok(Self {
+            target,
+            hwnd,
+            breadcrumb: controls.breadcrumb,
+            paused: false,
+        })
+    }
+
+    fn pause(&mut self) -> Result<()> {
+        self.paused = true;
+        send(self.hwnd, WM_SETREDRAW, 0, 0).context("地址栏未响应")?;
+        Ok(())
     }
 
     // WM_SETREDRAW clears WS_VISIBLE on the band itself. Check each child
@@ -504,34 +537,83 @@ impl AddressBand {
 
     fn ready(&self, edit: HWND) -> bool {
         self.target.active()
-            && self.target.focused() == Some(edit)
+            && self.target.navigation_focus() == Some(edit)
             && self.showing(edit)
             && unsafe { IsWindowEnabled(edit) != 0 }
     }
 
-    fn editor(&self, controls: &Controls) -> Result<HWND> {
-        if self.ready(controls.address) {
-            return Ok(controls.address);
+    fn wait_focus(target: Target, deadline: Instant) -> Result<HWND> {
+        while Instant::now() < deadline {
+            ensure!(target.active(), "目标对话框已关闭或失去焦点，未提交选择");
+            if let Some(focus) = target.navigation_focus() {
+                return Ok(focus);
+            }
+            sleep(Duration::from_millis(5));
+        }
+        bail!("未能聚焦地址栏，未提交选择")
+    }
+
+    fn request_editor(&self, address: HWND) -> Result<()> {
+        if self.ready(address) {
+            return Ok(());
+        }
+        if !self.paused && self.showing(address) {
+            // The editor opened, but focus went back to the previous control.
+            return self.target.focus(address);
         }
         // Alt+D selects the location without opening the F4 history list.
-        // Deliver the mnemonic only to the verified shell toolbar.
         let scan = unsafe { MapVirtualKeyW(VK_D as u32, MAPVK_VK_TO_VSC) };
         let flags = 1 | ((scan as isize) << 16) | (1 << 29);
         ensure!(
             self.target.active()
-                && unsafe {
-                    PostMessageW(controls.breadcrumb, WM_SYSCHAR, b'd' as usize, flags) != 0
-                },
+                && self.target.owns(self.breadcrumb)
+                && unsafe { PostMessageW(self.breadcrumb, WM_SYSCHAR, b'd' as usize, flags) != 0 },
             "未能定位地址栏，未提交选择"
         );
+        Ok(())
+    }
+
+    // Only acquire focus here. No path or Return is sent until this succeeds.
+    fn acquire(target: Target) -> Result<(Self, HWND, HWND)> {
         let deadline = Instant::now() + Duration::from_millis(750);
-        while self.target.active() && Instant::now() < deadline {
-            if let Some(edit) = self.target.focused() {
-                if self.ready(edit) && Controls::inspect(self.target).address == edit {
-                    return Ok(edit);
-                }
+        let original = Self::wait_focus(target, deadline)?;
+        for recovery in [false, true] {
+            // Re-read the band after menu teardown and on recovery. The shell
+            // can replace its controls while finishing the previous navigation.
+            let controls = Controls::inspect(target);
+            let mut band = Self::inspect(target, &controls)?;
+            if recovery {
+                let focus = Self::wait_focus(target, deadline)?;
+                ensure!(
+                    focus == original || band.showing(focus),
+                    "目标控件已失去焦点，未提交选择"
+                );
+            } else {
+                band.pause()?;
             }
-            sleep(Duration::from_millis(5));
+            band.request_editor(controls.address)?;
+            let until = if recovery {
+                deadline
+            } else {
+                deadline.min(Instant::now() + Duration::from_millis(150))
+            };
+            while Instant::now() < until {
+                ensure!(target.active(), "目标对话框已关闭或失去焦点，未提交选择");
+                if let Some(edit) = target.navigation_focus() {
+                    let inside = band.showing(edit);
+                    ensure!(edit == original || inside, "目标控件已失去焦点，未提交选择");
+                    if inside && Controls::inspect(target).address == edit {
+                        if !band.paused {
+                            band.pause()?;
+                        }
+                        if band.ready(edit) {
+                            return Ok((band, edit, original));
+                        }
+                    }
+                }
+                sleep(Duration::from_millis(5));
+            }
+            // Drop restores WS_VISIBLE before recovering a missed mnemonic.
         }
         bail!("未能聚焦地址栏，未提交选择")
     }
@@ -539,7 +621,7 @@ impl AddressBand {
 
 impl Drop for AddressBand {
     fn drop(&mut self) {
-        if self.target.owns(self.hwnd) {
+        if self.paused && self.target.owns(self.hwnd) {
             unsafe {
                 if send(self.hwnd, WM_SETREDRAW, 1, 0).is_none() {
                     PostMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
@@ -557,10 +639,8 @@ impl Drop for AddressBand {
 
 // Deliver the key directly to the address control, bypassing the dialog
 // manager's default-button processing. Never retry via the filename box.
-fn navigate_address(target: Target, controls: &Controls, path: &str) -> Result<()> {
-    let previous = target.focused();
-    let band = AddressBand::pause(target, controls)?;
-    let edit = band.editor(controls)?;
+fn navigate_address(target: Target, path: &str) -> Result<()> {
+    let (band, edit, previous) = AddressBand::acquire(target)?;
     let old = text(edit).context("无法读取地址栏")?;
     ensure!(band.ready(edit), "地址栏已失去焦点");
     target.set_text(edit, path)?;
@@ -580,7 +660,7 @@ fn navigate_address(target: Target, controls: &Controls, path: &str) -> Result<(
         let mut paused = Some(band);
         target.wait_for(path, || {
             if let Some(guard) = &paused {
-                if !guard.showing(controls.breadcrumb) {
+                if !guard.showing(guard.breadcrumb) {
                     return Ok(false);
                 }
                 paused.take();
@@ -592,11 +672,14 @@ fn navigate_address(target: Target, controls: &Controls, path: &str) -> Result<(
     // back to breadcrumbs. Do not move focus if the user has already moved it.
     if target.active() && target.focused() == Some(edit) {
         if unsafe { IsWindowVisible(edit) == 0 } {
-            let focus = previous.filter(|&hwnd| {
-                target.owns(hwnd)
-                    && unsafe { IsWindowVisible(hwnd) != 0 && IsWindowEnabled(hwnd) != 0 }
-            });
-            let _ = target.focus(focus.unwrap_or(controls.file));
+            let focus = if target.owns(previous)
+                && unsafe { IsWindowVisible(previous) != 0 && IsWindowEnabled(previous) != 0 }
+            {
+                previous
+            } else {
+                Controls::inspect(target).file
+            };
+            let _ = target.focus(focus);
         } else if result.is_err() && text(edit).as_deref() == Some(path) {
             target.write(edit, &old).context("还原地址栏失败")?;
         }
@@ -693,8 +776,11 @@ fn navigate(
         ensure!(target.active(), "目标对话框已失去焦点");
         return Ok(());
     }
+    // The address route takes its own validated focus snapshot after the
+    // shortcut menu releases input. Other routes must keep the original one.
+    let route = controls.route(mode, protected);
     ensure!(
-        target.active() && target.focused() == original_focus,
+        target.active() && (route == Route::Address || target.focused() == original_focus),
         "目标控件已失去焦点"
     );
     if protected {
@@ -703,7 +789,6 @@ fn navigate(
             "发送窗口只能跳转到本地或网络目录"
         );
     }
-    let route = controls.route(mode, protected);
     if route == Route::Blocked {
         bail!("此窗口没有可导航的地址栏或目录树，未提交选择");
     }
@@ -715,7 +800,7 @@ fn navigate(
             crate::notice::show("此窗口没有可用的目录树，改用地址栏导航。", false);
         }
         *method = "Windows · 地址栏";
-        return navigate_address(target, controls, path);
+        return navigate_address(target, path);
     }
     if let Route::Tree { confirm } = route {
         *method = if confirm {
@@ -1018,6 +1103,54 @@ mod tests {
         for mode in 1..=5 {
             assert_eq!(c.route(mode, true), Route::Tree { confirm: false });
         }
+    }
+
+    #[test]
+    fn wechat_file_picker_never_uses_the_filename_when_address_focus_is_unavailable() {
+        let cfg = Config::from_text("[基础配置]\n跳转方式=1");
+        for exe in ["Weixin.exe", "WeChat.exe"] {
+            let picker = Window {
+                hwnd: std::ptr::null_mut(),
+                pid: 1,
+                exe: exe.into(),
+                class: "#32770".into(),
+                title: "选择文件".into(),
+            };
+            let guarded = send_picker(&picker.exe, &picker.title, "打开(&O)");
+            let mut controls = shell_controls();
+            assert_eq!(
+                controls.route(picker.jump_mode(&cfg), guarded),
+                Route::Address
+            );
+            controls.breadcrumb = std::ptr::null_mut();
+            assert_eq!(controls.route(1, guarded), Route::Tree { confirm: false });
+            controls.tree = std::ptr::null_mut();
+            assert_eq!(controls.route(1, guarded), Route::Blocked);
+        }
+    }
+
+    #[test]
+    fn address_input_waits_for_the_picker_to_own_keyboard_focus() {
+        let picker = std::ptr::dangling_mut();
+        let mut gui = GUITHREADINFO {
+            hwndActive: picker,
+            ..Default::default()
+        };
+        assert!(!input_ready(picker, &gui));
+        gui.hwndFocus = picker;
+        for state in [
+            GUI_INMENUMODE,
+            GUI_POPUPMENUMODE,
+            GUI_SYSTEMMENUMODE,
+            GUI_INMOVESIZE,
+        ] {
+            gui.flags = state | GUI_CARETBLINKING;
+            assert!(!input_ready(picker, &gui));
+        }
+        gui.flags = GUI_CARETBLINKING;
+        assert!(input_ready(picker, &gui));
+        gui.hwndActive = std::ptr::null_mut();
+        assert!(!input_ready(picker, &gui));
     }
 
     #[test]
