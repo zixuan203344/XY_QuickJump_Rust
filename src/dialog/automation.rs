@@ -44,6 +44,8 @@ use windows_sys::Win32::{
     },
 };
 
+mod wps;
+
 type Element = IUIAutomationElement;
 
 fn automation() -> windows::core::Result<IUIAutomation2> {
@@ -184,7 +186,7 @@ impl WpsDialog {
         None
     }
 
-    pub(super) fn directory(&self) -> Option<String> {
+    fn legacy_directory(&self) -> Option<String> {
         unsafe {
             let by_type = |id: UIA_CONTROLTYPE_ID| {
                 self.ui
@@ -260,9 +262,7 @@ impl WpsDialog {
                 );
                 let hwnd = self.target.focused().context("WPS 对话框已失去焦点")?;
                 self.target.enter(hwnd)?;
-                self.target.wait_for(path, || {
-                    Ok(self.directory().is_some_and(|s| same_directory(&s, path)))
-                })
+                self.wait_for_directory(path)
             })();
 
             // WPS may replace the editor asynchronously; never use the old
