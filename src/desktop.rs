@@ -38,6 +38,9 @@ pub fn open(path: &Path) -> Result<()> {
     ensure!(path.is_dir(), "目录不存在：{}", path.display());
     shell("open", path)
 }
+pub(crate) fn open_folder(folder: &crate::target::Directory) -> Result<()> {
+    shell("open", Path::new(folder.navigation()))
+}
 pub(crate) fn open_settings() -> Result<()> {
     let gui = crate::home().join(crate::GUI_EXE);
     if gui.is_file() {

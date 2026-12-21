@@ -280,6 +280,12 @@ impl Monitor {
         {
             return Ok(());
         }
+        // Opening a panel or menu manually can precede the automatic delay.
+        // Do not navigate a second time when focus returns to the picker.
+        if self.local {
+            self.seen.insert(t.hwnd, t.pid);
+            self.pending.take_if(|(automatic, _)| *automatic);
+        }
         if id == 2 {
             let opened = sources::opened(&self.cfg);
             let path = opened
@@ -374,11 +380,11 @@ impl Monitor {
             }
             let result = result.and_then(|path| jump(t, &path, &self.cfg));
             if !automatic {
-                result?;
+                result.map_err(|e| anyhow::anyhow!("一键跳转失败：{e:#}"))?;
                 return self.send(2, hwnd);
             }
             if let Err(e) = result {
-                self.error(&e.to_string());
+                self.error(&format!("自动跳转失败：{e:#}"));
             }
             return self.finish_auto(hwnd, t.pid);
         }

@@ -73,10 +73,10 @@ pub fn stamp() -> Option<SystemTime> {
 }
 /// Only pass a resolved folder here. History follows verified navigation, not
 /// resolution or the act of posting a key to another window.
-pub fn jump(t: &target::Target, folder: &str, cfg: &Config) -> Result<()> {
+pub fn jump(t: &target::Target, folder: &target::Directory, cfg: &Config) -> Result<()> {
     ensure!(t.valid(), "目标窗口已关闭");
-    dialog::jump(t, folder, cfg)?;
-    config::record(folder, cfg)?;
+    dialog::jump(t, folder.navigation(), cfg)?;
+    config::record(&folder.original, cfg)?;
     Ok(())
 }
 pub fn default_path(cfg: &Config) -> Option<String> {

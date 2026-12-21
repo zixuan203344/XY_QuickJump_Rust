@@ -1,9 +1,10 @@
 mod jump_rule;
+pub(crate) mod network;
 pub use jump_rule::{JumpRule, JUMP_MODES, JUMP_RULES};
 
 use crate::{config::Config, dialog};
-use anyhow::{ensure, Result};
-use std::{borrow::Cow, fs, path::Path};
+use anyhow::{ensure, Context, Result};
+use std::{borrow::Cow, fs, io, path::Path};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HWND},
     System::Threading::*,
@@ -290,25 +291,127 @@ impl Target {
     }
 }
 
-pub fn directory(path: &str, create: bool) -> Result<String> {
-    let path = Path::new(path);
-    ensure!(path.is_absolute(), "需要绝对目录：{}", path.display());
-    let folder = match fs::metadata(path) {
-        Ok(meta) if meta.is_file() => path.parent().unwrap(),
-        Ok(meta) if meta.is_dir() => path,
-        Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(path)?;
-            path
+pub struct Directory {
+    // History should continue to use the user's drive letter even when
+    // navigation needs the corresponding UNC path in this logon session.
+    pub(crate) original: String,
+    pub(crate) unc: Option<String>,
+}
+
+impl Directory {
+    fn from_file(mut original: String, mut unc: Option<String>) -> Result<Self> {
+        for file in std::iter::once(&mut original).chain(unc.iter_mut()) {
+            let parent = Path::new(file).parent().context("文件缺少上级目录")?;
+            file.truncate(parent.as_os_str().len());
         }
-        Err(e) => anyhow::bail!("无法访问目录 {}：{e}", path.display()),
-        _ => anyhow::bail!("不是目录：{}", path.display()),
-    };
-    Ok(folder.to_string_lossy().into_owned())
+        Ok(Self { original, unc })
+    }
+
+    pub(crate) fn navigation(&self) -> &str {
+        self.unc.as_deref().unwrap_or(&self.original)
+    }
+}
+
+fn metadata(path: &Path) -> io::Result<fs::Metadata> {
+    match fs::metadata(path) {
+        // Some SMB providers cannot query a share root by name, but can
+        // obtain its attributes by opening the directory itself.
+        Err(e) if network::missing(&e) && network::share_root(path) => {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+            };
+            fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)?
+                .metadata()
+        }
+        result => result,
+    }
+}
+
+fn inspect(path: &str) -> io::Result<(fs::Metadata, Option<String>)> {
+    match metadata(Path::new(path)) {
+        Ok(meta) => Ok((meta, None)),
+        Err(error) if network::missing(&error) => {
+            let Some(unc) = network::alternate(path) else {
+                return Err(error);
+            };
+            match metadata(Path::new(&unc)) {
+                Ok(meta) => Ok((meta, Some(unc))),
+                // Creation, when explicitly enabled, may only use the original
+                // drive path, never a potentially stale remembered share.
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !network::absent_drive(path) => {
+                    Err(error)
+                }
+                Err(e) => Err(io::Error::other(format!(
+                    "共享目录 {unc} 不可用，请检查 NAS 连接与访问权限：{e}"
+                ))),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn available(path: &str) -> bool {
+    inspect(path).is_ok()
+}
+
+pub(crate) fn directory(path: String, create: bool) -> Result<Directory> {
+    ensure!(Path::new(&path).is_absolute(), "需要绝对目录：{path}");
+    match inspect(&path) {
+        Ok((meta, unc)) if meta.is_dir() => Ok(Directory {
+            original: path,
+            unc,
+        }),
+        Ok((meta, unc)) if meta.is_file() => Directory::from_file(path, unc),
+        Err(e) if network::missing(&e) && network::absent_drive(&path) => {
+            anyhow::bail!(
+                r"当前会话看不到盘符 {path}。请检查映射和运行权限，或改用 \\服务器\共享名。{e}"
+            )
+        }
+        Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(&path).with_context(|| format!("无法新建目录 {path}"))?;
+            Ok(Directory {
+                original: path,
+                unc: None,
+            })
+        }
+        Err(e) => anyhow::bail!("无法访问目录 {path}：{e}"),
+        _ => anyhow::bail!("不是目录：{path}"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mapped_files_keep_original_parent_for_history() {
+        let folder = Directory::from_file(
+            r"Y:\设计\说明.txt".into(),
+            Some(r"\\nas\共享\设计\说明.txt".into()),
+        )
+        .unwrap();
+        assert_eq!(folder.original, r"Y:\设计");
+        assert_eq!(folder.navigation(), r"\\nas\共享\设计");
+        let root =
+            Directory::from_file(r"X:\a.txt".into(), Some(r"\\nas\share\a.txt".into())).unwrap();
+        assert_eq!(root.original, r"X:\");
+        assert_eq!(Path::new(root.navigation()), Path::new(r"\\nas\share\"));
+    }
+
+    #[test]
+    fn local_files_resolve_to_parent_and_missing_paths_are_not_silenced() {
+        let exe = std::env::current_exe().unwrap();
+        let folder = directory(exe.to_string_lossy().into_owned(), false).unwrap();
+        assert_eq!(Path::new(folder.navigation()), exe.parent().unwrap());
+        assert_eq!(folder.navigation(), folder.original);
+        let missing = exe.join("absent").join("old-version");
+        assert!(!available(missing.to_str().unwrap()));
+        assert!(directory(missing.to_string_lossy().into_owned(), false).is_err());
+    }
+
     #[test]
     fn per_window_actions_do_not_remove_broad_rules() {
         let t = Target {

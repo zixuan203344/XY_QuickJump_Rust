@@ -1,4 +1,5 @@
 //! Keep potentially blocking filesystem metadata calls off the Win32 message loops.
+use crate::target::Directory;
 use anyhow::{ensure, Result};
 use std::{
     sync::{
@@ -20,11 +21,11 @@ impl Drop for Permit {
 }
 
 pub struct PathTask {
-    result: Receiver<Result<String>>,
+    result: Receiver<Result<Directory>>,
     started: Instant,
 }
 impl PathTask {
-    pub fn start(work: impl FnOnce() -> Result<String> + Send + 'static) -> Result<Self> {
+    pub(crate) fn start(work: impl FnOnce() -> Result<Directory> + Send + 'static) -> Result<Self> {
         // A disconnected share can outlive the caller. Never queue unlimited
         // native requests or perform a late dialog action from a worker.
         ensure!(
@@ -50,13 +51,16 @@ impl PathTask {
     pub fn resolve(path: String, create: bool) -> Result<Self> {
         Self::start(move || {
             if path.contains("://") {
-                Ok(path)
+                Ok(Directory {
+                    original: path,
+                    unc: None,
+                })
             } else {
-                crate::target::directory(&path, create)
+                crate::target::directory(path, create)
             }
         })
     }
-    pub fn poll(&self) -> Option<Result<String>> {
+    pub fn poll(&self) -> Option<Result<Directory>> {
         if self.started.elapsed() >= TIMEOUT {
             return Some(Err(anyhow::anyhow!("访问路径超时，请检查网络或磁盘")));
         }
@@ -76,7 +80,10 @@ mod tests {
         let (send, recv) = mpsc::channel();
         let mut task = PathTask::start(move || {
             recv.recv()?;
-            Ok("stale".into())
+            Ok(Directory {
+                original: "stale".into(),
+                unc: None,
+            })
         })
         .unwrap();
         assert!(task.poll().is_none());

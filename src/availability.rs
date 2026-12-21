@@ -4,7 +4,6 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    path::Path,
     sync::{
         mpsc::{self, Receiver, Sender},
         Arc, Mutex,
@@ -41,7 +40,7 @@ impl Availability {
                 let Ok(path) = jobs.lock().unwrap().recv() else {
                     return;
                 };
-                let present = Path::new(&path).exists();
+                let present = crate::target::available(&path);
                 if tx.send((path, present)).is_err() {
                     return;
                 }
@@ -60,6 +59,7 @@ impl Availability {
     pub fn check(&mut self, groups: &Groups) {
         self.entries
             .retain(|_, (time, done)| done.is_none() || time.elapsed() < Duration::from_secs(5));
+        let drives = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
         for (i, (_, rows)) in groups.iter().enumerate() {
             if i == 0 || i == 3 {
                 continue;
@@ -68,7 +68,7 @@ impl Availability {
                 if !self.entries.contains_key(&row.path) {
                     self.entries
                         .insert(row.path.clone(), (Instant::now(), None));
-                    let queue = if row.path.starts_with(r"\\") || row.path.starts_with("//") {
+                    let queue = if crate::target::network::possibly_remote(&row.path, drives) {
                         &self.shares
                     } else {
                         &self.requests

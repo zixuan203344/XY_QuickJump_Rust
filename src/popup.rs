@@ -20,7 +20,6 @@ use std::{
     env, fs,
     mem::zeroed,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::Path,
     ptr::null_mut,
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant, SystemTime},
@@ -427,8 +426,8 @@ impl PopupHost {
                 let create = self.cfg.on("不存在时新建", false);
                 self.pending_action = Some(PendingAction {
                     task: PathTask::start(move || {
-                        let path = directory(&path, create)?;
-                        desktop::open(Path::new(&path))?;
+                        let path = directory(path, create)?;
+                        desktop::open_folder(&path)?;
                         Ok(path)
                     })?,
                     target: None,
@@ -751,7 +750,16 @@ impl PopupHost {
                 self.pending_action = None;
             } else if let Some(result) = action.task.poll() {
                 let action = self.pending_action.take().unwrap();
-                let folder = result?;
+                let folder = result.map_err(|e| {
+                    anyhow::anyhow!(
+                        "{}：{e:#}",
+                        if action.target.is_some() {
+                            "手动跳转失败"
+                        } else {
+                            "打开目录失败"
+                        }
+                    )
+                })?;
                 if let Some(t) = action.target {
                     jump(&t, &folder, &self.cfg)?;
                 }
