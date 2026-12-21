@@ -73,23 +73,10 @@ fn layout(
     outside.map(|r| (r, 0))
 }
 
-// Unlike a live toolbar, the preview must never be clamped over its owner.
-// If the offset enters the form, use the nearest edge with enough room.
+// Only overlap settings when the user explicitly requests a negative gap.
 fn toolbar_layout(work: RECT, owner: RECT, height: i32, dpi: u32, offset: POINT) -> Option<RECT> {
-    let mut r = position::toolbar_rect(work, owner, height, dpi, offset)?;
-    if r.bottom > owner.top && r.top < owner.bottom {
-        let above = owner.top - work.top >= height;
-        let below = work.bottom - owner.bottom >= height;
-        r.top = if below && (!above || owner.bottom - r.top <= r.bottom - owner.top) {
-            owner.bottom
-        } else if above {
-            owner.top - height
-        } else {
-            return None;
-        };
-        r.bottom = r.top + height;
-    }
-    Some(r)
+    let r = position::toolbar_rect(work, owner, height, dpi, offset)?;
+    (offset.y < 0 || r.bottom <= owner.top || r.top >= owner.bottom).then_some(r)
 }
 
 impl Dock {
@@ -132,19 +119,20 @@ impl Dock {
             return;
         }
         let work = position::work_area(MonitorFromWindow(self.owner, MONITOR_DEFAULTTONEAREST));
-        let mut owner = RECT::default();
-        if GetWindowRect(self.owner, &mut owner) == 0 {
-            return;
-        }
         let dpi = GetDpiForWindow(self.owner);
         if ui.view.borrow().style.dpi != dpi {
             ui.restyle(dpi);
         }
         let placement = if ui.view.borrow().is_toolbar() {
+            let owner = position::bounds(self.owner);
             let height = ui.view.borrow().minimum().1;
             let offset = position::toolbar_offset(&ui.data.borrow().cfg);
             toolbar_layout(work, owner, height, dpi, offset).map(|r| (r, 0))
         } else {
+            let mut owner = RECT::default();
+            if GetWindowRect(self.owner, &mut owner) == 0 {
+                return;
+            }
             self.side_layout(ui, work, owner, dpi)
         };
         let Some((r, inset)) = placement else {
@@ -374,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_preview_shows_offsets_but_keeps_the_settings_form_clear() {
+    fn toolbar_preview_uses_the_same_signed_gap_above_and_below() {
         let work = RECT {
             left: -1600,
             top: -960,
@@ -388,13 +376,18 @@ mod tests {
             bottom: -180,
         };
         let place = |y| toolbar_layout(work, owner, 48, 144, POINT { x: -9, y }).unwrap();
+        assert_eq!(place(0).top, owner.bottom);
         let r = place(10);
-        assert_eq!((r.left, r.top, r.right), (-1414, -159, -414));
-        assert_eq!(place(-10).top, owner.bottom);
-        assert_eq!(place(60).bottom, owner.top);
-        let short = RECT { top: -820, ..work };
-        let r = toolbar_layout(short, owner, 48, 144, POINT { x: 0, y: 60 }).unwrap();
-        assert_eq!(r.top, owner.bottom);
+        assert_eq!((r.left, r.top, r.right), (-1414, -165, -414));
+        assert_eq!(place(-10).top, owner.bottom - 15);
+        let low = RECT {
+            bottom: -50,
+            ..owner
+        };
+        for (y, gap) in [(0, 0), (10, 15), (-10, -15)] {
+            let r = toolbar_layout(work, low, 48, 144, POINT { x: 0, y }).unwrap();
+            assert_eq!(r.bottom, low.top - gap);
+        }
     }
 
     #[test]

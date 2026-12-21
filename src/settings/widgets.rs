@@ -310,13 +310,13 @@ impl Form {
         self.field(
             cfg,
             "工具栏垂直偏移",
-            "工具栏偏移 Y",
+            "工具栏间距 Y",
             "0",
             Rule::Number(-16384, 16384),
             [176, 132, 551],
         )?;
         self.label(
-            "正值向右、向下，负值向左、向上。工具栏不显示标题，展开后单击路径即可跳转。",
+            "X 正值向右，负值向左。Y 为 0 时紧贴窗口，正值留空，负值重叠，上下停靠均适用。",
             [176, 198, 551, 24],
         )?;
         self.widgets.positions = [first..middle, middle..self.children.len()];

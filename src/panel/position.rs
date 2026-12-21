@@ -257,7 +257,7 @@ pub(super) fn toolbar_offset(cfg: &Config) -> POINT {
     }
 }
 
-fn bounds(target: HWND) -> RECT {
+pub(super) fn bounds(target: HWND) -> RECT {
     let mut r = RECT::default();
     unsafe {
         if DwmGetWindowAttribute(
@@ -335,13 +335,11 @@ pub(super) fn toolbar_rect(
     dpi: u32,
     offset: POINT,
 ) -> Option<RECT> {
-    let gap = scale(4, 96, dpi);
     let x = frame.left + scale(offset.x, 96, dpi);
-    let dy = scale(offset.y, 96, dpi);
-    // Positive Y always moves down, including when docked above. Compare
-    // the space at the shifted anchors, not the unshifted picker edges.
-    let lower = frame.bottom + gap + dy;
-    let upper = frame.top - gap + dy;
+    // Y is the signed distance from the visible edge, not a screen coordinate.
+    let gap = scale(offset.y, 96, dpi);
+    let lower = frame.bottom + gap;
+    let upper = frame.top - gap;
     let below = work.bottom - lower;
     let above = upper - work.top;
     let y = if below < height && above > below {
@@ -833,8 +831,8 @@ mod tests {
             let r = toolbar_rect(work, frame, 48, 144, POINT::default()).unwrap();
             (r.left, r.top, r.right, r.bottom)
         };
-        assert_eq!(place(rect(-900, -700, -50, -94)), (-900, -88, -50, -40));
-        assert_eq!(place(rect(-900, -700, -50, -93)), (-900, -754, -50, -706));
+        assert_eq!(place(rect(-900, -700, -50, -88)), (-900, -88, -50, -40));
+        assert_eq!(place(rect(-900, -700, -50, -87)), (-900, -748, -50, -700));
         assert_eq!(place(rect(-800, -950, 100, -60)), (-900, -88, 0, -40));
         assert_eq!(place(rect(-1700, -940, 100, -50)), (-1600, -960, 0, -912));
     }
@@ -848,11 +846,27 @@ mod tests {
             let r = toolbar_rect(work, frame, 48, 144, offset).unwrap();
             (r.left, r.top, r.right, r.bottom)
         };
-        assert_eq!(place(-102), (-917, -88, -67, -40));
-        assert_eq!(place(-101), (-917, -746, -67, -698));
-        let frame = rect(-900, -700, -50, -86);
+        assert_eq!(place(-96), (-917, -88, -67, -40));
+        assert_eq!(place(-95), (-917, -756, -67, -708));
+        let frame = rect(-900, -700, -50, -80);
         let r = toolbar_rect(work, frame, 48, 144, POINT { x: 80, y: -5 }).unwrap();
         assert_eq!((r.left, r.top, r.right, r.bottom), (-850, -88, 0, -40));
+    }
+
+    #[test]
+    fn toolbar_gap_is_measured_outward_from_either_visible_edge() {
+        let work = rect(0, 0, 1200, 1000);
+        let high = rect(100, 80, 900, 500);
+        let low = rect(100, 480, 900, 990);
+        for (dpi, pixels) in [(96, 6), (120, 8), (144, 9), (192, 12)] {
+            for (y, gap) in [(0, 0), (6, pixels), (-6, -pixels)] {
+                let offset = POINT { x: 0, y };
+                let below = toolbar_rect(work, high, 60, dpi, offset).unwrap();
+                let above = toolbar_rect(work, low, 60, dpi, offset).unwrap();
+                assert_eq!(below.top - high.bottom, gap);
+                assert_eq!(low.top - above.bottom, gap);
+            }
+        }
     }
 
     #[test]
@@ -868,15 +882,15 @@ mod tests {
             size: SIZE { cx: 400, cy: 48 },
         };
         let r = follow.place(p, true, None).unwrap();
-        assert_eq!((r.left, r.top, r.right), (-400, -299, 0));
+        assert_eq!((r.left, r.top, r.right), (-400, -303, 0));
         let outer = rect(-801, -700, -401, -400);
         p.frame = p.translated(outer).unwrap();
         p.outer = outer;
         let r = follow.place(p, true, None).unwrap();
-        assert_eq!((r.left, r.top, r.right), (-789, -399, -389));
+        assert_eq!((r.left, r.top, r.right), (-789, -403, -389));
         p.dpi = 192;
         let r = follow.place(p, true, None).unwrap();
-        assert_eq!((r.left, r.top, r.right), (-777, -398, -377));
+        assert_eq!((r.left, r.top, r.right), (-777, -406, -377));
     }
 
     #[test]
@@ -888,13 +902,13 @@ mod tests {
         let up = dropdown_rect(work, below, 3090, size).unwrap();
         assert_eq!(
             (up.left, up.top, up.right, up.bottom),
-            (2900, 444, 3200, 804)
+            (2900, 440, 3200, 800)
         );
 
         let above =
             toolbar_rect(work, rect(2000, 640, 3100, 1020), 40, 96, POINT::default()).unwrap();
         let down = dropdown_rect(work, above, 2010, size).unwrap();
-        assert_eq!((down.left, down.top, down.bottom), (2010, 636, 996));
+        assert_eq!((down.left, down.top, down.bottom), (2010, 640, 1000));
     }
 
     #[test]
