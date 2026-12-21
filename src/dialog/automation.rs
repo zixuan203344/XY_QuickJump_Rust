@@ -44,6 +44,7 @@ use windows_sys::Win32::{
     },
 };
 
+pub(super) mod qt;
 mod wps;
 
 type Element = IUIAutomationElement;
@@ -557,11 +558,22 @@ pub(super) fn select_tree(
 ) -> Result<()> {
     let hwnd = controls.tree;
     ensure!(target.owns(hwnd), "目标目录树已关闭");
-    let deadline = Instant::now() + Duration::from_secs(5);
     let ui = automation()?;
+    let root = unsafe { ui.ElementFromHandle(ComHwnd(hwnd))? };
+    select_node(&ui, root, target, hwnd, path, Some((controls, confirm)))
+}
+
+fn select_node(
+    ui: &IUIAutomation,
+    mut parent: Element,
+    target: Target,
+    hwnd: HWND,
+    path: &str,
+    native: Option<(&Controls, bool)>,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
     let levels = levels(path).context("无法读取目录层级")?;
     unsafe {
-        let mut parent = ui.ElementFromHandle(ComHwnd(hwnd))?;
         let item_type = ui.CreatePropertyCondition(
             UIA_ControlTypePropertyId,
             &VARIANT::from(UIA_TreeItemControlTypeId.0),
@@ -572,7 +584,7 @@ pub(super) fn select_tree(
             let entry = loop {
                 ensure!(target.active() && target.owns(hwnd), "目标目录树已失去焦点");
                 ensure!(Instant::now() < deadline, "等待目录树展开超时");
-                if let Some(found) = child(&ui, &parent, &item_type, level)? {
+                if let Some(found) = child(ui, &parent, &item_type, level)? {
                     break Some(found);
                 }
                 if level.virtual_parent && !last {
@@ -619,6 +631,9 @@ pub(super) fn select_tree(
                 selection.CurrentIsSelected()?.as_bool() && target.active() && target.owns(hwnd),
                 "目录树未选中目标，已取消确认"
             );
+            let Some((controls, confirm)) = native else {
+                return Ok(());
+            };
             if confirm {
                 entry.SetFocus()?;
                 ensure!(selection.CurrentIsSelected()?.as_bool(), "目录树选择已改变");

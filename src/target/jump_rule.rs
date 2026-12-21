@@ -3,12 +3,13 @@ use anyhow::{bail, ensure, Context, Result};
 use std::borrow::Cow;
 
 pub const JUMP_RULES: &str = "独立跳转规则";
-pub const JUMP_MODES: [&str; 5] = [
+pub const JUMP_MODES: [&str; 6] = [
     "1 · 智能跳转",
     "2 · 标准对话框优先",
     "3 · 目录树定位并确认",
     "4 · 目录树智能确认",
     "5 · 文件名输入框",
+    "6 · Qt 通用跳转",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,7 +35,7 @@ fn validate(exe: &str, title: &str, mode: u8) -> Result<()> {
         title.trim() == title && !title.contains(['\r', '\n', '\0']),
         "窗口标题不能包含换行或首尾空白"
     );
-    ensure!((1..=5).contains(&mode), "跳转方式必须是 1–5");
+    ensure!((1..=6).contains(&mode), "独立跳转方式必须是 1–6");
     Ok(())
 }
 
@@ -51,7 +52,7 @@ fn parts(line: &str) -> Result<(bool, u8, Cow<'_, str>, Cow<'_, str>)> {
         .next()
         .context("缺少跳转方式")?
         .parse::<u8>()
-        .context("跳转方式必须是 1–5")?;
+        .context("独立跳转方式必须是 1–6")?;
     let rule = WindowRule::parse(fields.next().context("缺少进程条件")?)?
         .context("请指定进程，例如 进程=QQ.exe")?;
     ensure!(rule.class.is_none(), "独立跳转规则仅支持进程和窗口标题");
@@ -143,7 +144,7 @@ mod tests {
     }
     #[test]
     fn malformed_or_disabled_rules_do_not_broaden_matches() {
-        let cfg = Config::from_text("[基础配置]\n跳转方式=4\n[独立跳转规则]\n开启 | 3 | 标题=打开\n开启 | 3 | 进程=QQ.exe | 标题=\n开启 | 6 | 进程=QQ.exe\n关闭 | 2 | 进程=QQ.exe");
+        let cfg = Config::from_text("[基础配置]\n跳转方式=4\n[独立跳转规则]\n开启 | 3 | 标题=打开\n开启 | 3 | 进程=QQ.exe | 标题=\n开启 | 7 | 进程=QQ.exe\n关闭 | 2 | 进程=QQ.exe");
         assert_eq!(target("QQ.exe", "打开").jump_mode(&cfg), 4);
         assert_eq!(
             target("Weixin.exe", "打开").jump_mode(&Config::from_text("[基础配置]\n跳转方式=0")),
@@ -152,6 +153,14 @@ mod tests {
         for line in cfg.lines(JUMP_RULES).take(3) {
             assert!(JumpRule::parse(line).is_err());
         }
+    }
+    #[test]
+    fn qt_adapter_is_an_opt_in_override_not_a_global_method() {
+        let cfg = Config::from_text(
+            "[基础配置]\n跳转方式=6\n[独立跳转规则]\n开启 | 6 | 进程=App.exe | 标题=导入",
+        );
+        assert_eq!(target("App.exe", "导入文件").jump_mode(&cfg), 6);
+        assert_eq!(target("App.exe", "选项").jump_mode(&cfg), 1);
     }
     #[test]
     fn round_trip_and_literal_title_delimiters() {

@@ -1,7 +1,7 @@
 use super::{
     Config, Form, Kind, Result,
     Rule::{Number, Query, Text},
-    ADD, BROWSE, GROUP, PICK_ALLOW, PICK_BLOCK,
+    ADD, BROWSE, GROUP, PICK_ALLOW, PICK_BLOCK, PICK_DIAGNOSE,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,33 +108,17 @@ impl Form {
                     [524, 42, 203],
                 )?;
 
-                self.check(
-                    cfg,
-                    "自动跳转到文件管理器路径",
-                    "自动跳到文件管理器的活动目录",
-                    false,
-                    [176, 72, 266],
-                )?;
-                self.check(
-                    cfg,
-                    "自动跳转到默认路径",
-                    "自动跳转到默认目录",
-                    false,
-                    [460, 72, 267],
-                )?;
-                self.check(
-                    cfg,
-                    "历史路径设为默认路径",
-                    "将最近的历史路径设为默认",
-                    false,
-                    [176, 102, 266],
-                )?;
+                self.auto_jump(cfg)?;
                 self.check(
                     cfg,
                     "不存在时新建",
                     "目标目录不存在时新建",
                     false,
-                    [460, 102, 267],
+                    [520, 72, 207],
+                )?;
+                self.label(
+                    "文件管理器模式支持 Explorer 和 Directory Opus。跳转后请自行选择文件。",
+                    [176, 106, 551, 22],
                 )?;
                 self.caption("默认路径", 176, 132, 112)?;
                 self.edit(
@@ -197,16 +181,21 @@ impl Form {
                 self.label("路径可包含变量，在末尾加 ? 和名称可自定义显示文字。例如：\r\n%A_MyDocuments%?我的文档\r\nD:\\项目\\%A_YYYY%-%A_MM%\r\n仅对指定程序显示：ahk_exe QQ.exe=D:\\下载?接收文件",[176,320,551,84])?;
             }
             Page::Rules => {
+                self.label(
+                    "点选查看窗口类型、控件结构和跳转方式，不执行跳转。",
+                    [176, 13, 433, 22],
+                )?;
+                self.button("窗口诊断…", PICK_DIAGNOSE, [617, 8, 110, 28])?;
                 for (y, title, hint, id, key) in [
                     (
-                        10,
+                        44,
                         "自动弹出（白名单）",
                         "补充未识别的对话框，每行一条。",
                         PICK_ALLOW,
                         "窗口列表1",
                     ),
                     (
-                        165,
+                        182,
                         "屏蔽自动弹出（黑名单）",
                         "禁用自动弹出和跳转，保留热键。",
                         PICK_BLOCK,
@@ -222,7 +211,7 @@ impl Form {
                     )?;
                     self.label(hint, [362, y + 4, 251, 22])?;
                     self.button("点选窗口…", id, [617, y, 110, 26])?;
-                    self.lines(cfg, key, [176, y + 30, 551, 118])?;
+                    self.lines(cfg, key, [176, y + 30, 551, 101])?;
                 }
                 self.section("屏蔽程序（用逗号分隔程序名）", 320)?;
                 self.edit(
@@ -232,7 +221,7 @@ impl Form {
                     [176, 347, 551, 26],
                 )?;
                 self.label(
-                    "推荐：进程=示例.exe | 类名=#32770 | 标题=打开。可点选窗口，Esc 取消。",
+                    "示例：进程=示例.exe | 类名=#32770 | 标题=打开。按 Esc 或右键取消点选。",
                     [176, 380, 551, 22],
                 )?;
             }

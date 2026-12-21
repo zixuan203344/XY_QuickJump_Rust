@@ -11,6 +11,8 @@ use xyjump::target::{JumpRule, JUMP_MODES, JUMP_RULES};
 
 pub(super) const MODE: &str = "跳转方式";
 pub(super) const PROTECT: &str = "防止误发送文件夹";
+// Qt navigation is opt-in per application; it must never become a global default.
+const GLOBAL_MODE_COUNT: usize = 5;
 const MODE_ID: i32 = 120;
 pub(super) const LIST: i32 = 121;
 pub(super) const ADD: i32 = 122;
@@ -19,10 +21,52 @@ pub(super) const DELETE: i32 = 124;
 pub(super) const TOGGLE: i32 = 125;
 pub(super) const PICK: i32 = 126;
 pub(super) const LIST_TOP: i32 = 249;
+const AUTO_ID: i32 = 127;
+pub(super) const AUTO_KEYS: [&str; 3] = [
+    "自动跳转到文件管理器路径",
+    "自动跳转到默认路径",
+    "历史路径设为默认路径",
+];
+const AUTO_MODES: [&str; 4] = [
+    "不自动跳转",
+    "上次活动的文件管理器目录",
+    "最近跳转的历史目录",
+    "指定默认目录",
+];
+
+fn auto_mode(cfg: &Config) -> usize {
+    let [manager, default, history] = AUTO_KEYS;
+    if cfg.on(manager, false) {
+        1
+    } else if !cfg.on(default, false) {
+        0
+    } else if cfg.on(history, false) {
+        2
+    } else {
+        3
+    }
+}
+
+pub(super) fn set_auto_mode(cfg: &mut Config, index: usize) -> Result<()> {
+    ensure!(index < AUTO_MODES.len(), "请选择默认跳转模式。");
+    // Multiple legacy combinations map to the same choice. Leave them intact
+    // unless the user actually switches to a different destination.
+    if index == auto_mode(cfg) {
+        return Ok(());
+    }
+    let [manager, default, history] = AUTO_KEYS;
+    cfg.set(manager, switch(index == 1, false));
+    cfg.set(default, switch(index >= 2, false));
+    // The manual default-path shortcut uses this preference independently.
+    if index >= 2 {
+        cfg.set(history, switch(index == 2, false));
+    }
+    Ok(())
+}
 
 pub(super) unsafe fn selected_mode(hwnd: HWND) -> Result<u8> {
     let index = SendMessageW(hwnd, CB_GETCURSEL, 0, 0) as usize;
-    ensure!(index < JUMP_MODES.len(), "请选择全局跳转方式。");
+    ensure!(index < GLOBAL_MODE_COUNT, "请选择全局跳转方式。");
     Ok(index as u8 + 1)
 }
 
@@ -53,10 +97,27 @@ pub(super) fn validate(cfg: &Config, text: &str) -> Result<()> {
 }
 
 impl Form {
+    pub(super) unsafe fn auto_jump(&mut self, cfg: &Config) -> Result<()> {
+        self.caption("默认跳转模式", 176, 72, 112)?;
+        let hwnd = self.combo(
+            &AUTO_MODES,
+            CBS_DROPDOWNLIST as u32,
+            AUTO_ID,
+            [288, 72, 208],
+        )?;
+        SendMessageW(hwnd, CB_SETCURSEL, auto_mode(cfg), 0);
+        self.fields.push(Field {
+            hwnd,
+            key: AUTO_KEYS[0],
+            kind: Kind::AutoJump,
+        });
+        Ok(())
+    }
+
     pub(super) unsafe fn jump_rules(&mut self, cfg: &Config) -> Result<()> {
         self.caption("全局跳转方式", 176, 192, 112)?;
         let mode = self.combo(
-            &JUMP_MODES,
+            &JUMP_MODES[..GLOBAL_MODE_COUNT],
             CBS_DROPDOWNLIST as u32,
             MODE_ID,
             [288, 192, 208],
@@ -313,8 +374,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn auto_mode_preserves_legacy_overrides_and_manual_history_on_apply() {
+        let original = Config::from_text(
+            "[基础配置]\n自动跳转到文件管理器路径 = 是\n自动跳转到默认路径=1\n历史路径设为默认路径=true\n默认路径=D:\\固定",
+        );
+        let mut draft = original.clone();
+        set_auto_mode(&mut draft, 1).unwrap();
+        assert_eq!(draft.text(), original.text());
+
+        let fields = [Field {
+            hwnd: null_mut(),
+            key: AUTO_KEYS[0],
+            kind: Kind::AutoJump,
+        }];
+        set_auto_mode(&mut draft, 0).unwrap();
+        let saved = edits::project(&original, &draft, &fields);
+        assert_eq!(auto_mode(&saved), 0);
+        assert_eq!(saved.get(AUTO_KEYS[2], ""), "true");
+
+        set_auto_mode(&mut draft, 2).unwrap();
+        assert_eq!(auto_mode(&draft), 2);
+        set_auto_mode(&mut draft, 1).unwrap();
+        assert!(draft.on(AUTO_KEYS[2], false));
+        set_auto_mode(&mut draft, 3).unwrap();
+        let fixed = edits::project(&saved, &draft, &fields);
+        assert_eq!(auto_mode(&fixed), 3);
+        assert_eq!(fixed.get("默认路径", ""), r"D:\固定");
+        assert_eq!(
+            edits::project(&fixed, &original, &fields).text(),
+            original.text()
+        );
+    }
+
+    #[test]
     fn advanced_rules_reserve_disabled_targets_but_allow_title_overrides() {
-        let text = "[基础配置]\n跳转方式=3\n[独立跳转规则]\n开启 | 2 | 进程=QQ.exe\n关闭 | 3 | 进程=qq.exe | 标题=打开";
+        let text = "[基础配置]\n跳转方式=3\n[独立跳转规则]\n开启 | 6 | 进程=QQ.exe\n关闭 | 3 | 进程=qq.exe | 标题=打开";
         let cfg = Config::from_text(text);
         assert_eq!(JumpRule::global_mode(&cfg), 3);
         validate(&cfg, text).unwrap();
@@ -328,6 +422,7 @@ mod tests {
         for text in [
             "[基础配置]\n跳转方式=6",
             "[基础配置]\n[独立跳转规则]\n关闭 | 0 | 进程=QQ.exe",
+            "[基础配置]\n[独立跳转规则]\n开启 | 7 | 进程=QQ.exe",
             "[基础配置]\n[独立跳转规则]\n[独立跳转规则]\n开启 | 4 | 进程=QQ.exe",
         ] {
             assert!(validate(&Config::from_text(text), text).is_err(), "{text}");

@@ -39,11 +39,21 @@ pub fn favorites(cfg: &Config) -> Vec<String> {
     };
     let file = Path::new(&app_data).join(r"GPSoftware\Directory Opus\ConfigFiles\favorites.ofv");
     fs::read_to_string(file)
-        .map(|xml| parse(&xml, "pathstring", true))
+        .map(|xml| parse(&xml, "pathstring", true, None))
         .unwrap_or_default()
 }
 
-fn parse(xml: &str, element: &str, all_tabs: bool) -> Vec<String> {
+fn lister_handle(value: &str) -> Option<usize> {
+    match value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        Some(hex) => usize::from_str_radix(hex, 16).ok(),
+        None => value.parse().ok(),
+    }
+}
+
+fn parse(xml: &str, element: &str, all_tabs: bool, lister: Option<usize>) -> Vec<String> {
     let mut reader = Reader::from_str(xml);
     let mut primary = Vec::new();
     let mut secondary = Vec::new();
@@ -51,6 +61,21 @@ fn parse(xml: &str, element: &str, all_tabs: bool) -> Vec<String> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(tag)) if tag.name().0 == element => {
+                let state = tag.try_get_attribute("tab_state").ok().flatten();
+                let state = state.as_ref().map(|attr| attr.value.as_ref());
+                if let Some(hwnd) = lister {
+                    // 每个 Lister 都可能有 tab_state=1，不能拿另一个窗口的源面板。
+                    if state != Some("1")
+                        || tag
+                            .try_get_attribute("lister")
+                            .ok()
+                            .flatten()
+                            .and_then(|attr| lister_handle(&attr.value))
+                            != Some(hwnd)
+                    {
+                        continue;
+                    }
+                }
                 let Ok(content) = reader.read_text(tag.name()) else {
                     break;
                 };
@@ -59,13 +84,25 @@ fn parse(xml: &str, element: &str, all_tabs: bool) -> Vec<String> {
                 let Some(path) = path_line(&value) else {
                     continue;
                 };
-                let state = tag.try_get_attribute("tab_state").ok().flatten();
-                let group = match state.as_ref().map(|attr| attr.value.as_ref()) {
-                    Some("1") => &mut primary,
-                    Some("2") => &mut secondary,
-                    _ => &mut others,
-                };
-                group.push(path.to_owned());
+                if lister.is_some() {
+                    return vec![path.to_owned()];
+                }
+                match state {
+                    Some("1") => {
+                        let active = tag
+                            .try_get_attribute("active_lister")
+                            .ok()
+                            .flatten()
+                            .is_some_and(|attr| attr.value == "1");
+                        if active {
+                            primary.insert(0, path.to_owned());
+                        } else {
+                            primary.push(path.to_owned());
+                        }
+                    }
+                    Some("2") => secondary.push(path.to_owned()),
+                    _ => others.push(path.to_owned()),
+                }
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => (),
@@ -161,8 +198,12 @@ fn export(win: &Window) -> Option<String> {
 
 pub(super) fn tabs(win: &Window, all_tabs: bool) -> Vec<String> {
     export(win)
-        .map(|xml| parse(&xml, "path", all_tabs))
+        .map(|xml| parse(&xml, "path", all_tabs, None))
         .unwrap_or_default()
+}
+
+pub(super) fn active_tab(win: &Window) -> Option<String> {
+    parse(&export(win)?, "path", false, Some(win.hwnd as usize)).pop()
 }
 
 #[cfg(test)]
@@ -174,10 +215,24 @@ mod tests {
         let xml = r#"<paths><path>D:\old</path><path tab_state="2">C:\</path>
         <path tab_state="1">D:\A &amp; B&apos;s</path><path>D:\other</path></paths>"#;
         assert_eq!(
-            parse(xml, "path", true),
+            parse(xml, "path", true, None),
             [r"D:\A & B's", r"C:\", r"D:\old", r"D:\other"]
         );
-        assert_eq!(parse(xml, "path", false), [r"D:\A & B's", r"C:\"]);
+        assert_eq!(parse(xml, "path", false, None), [r"D:\A & B's", r"C:\"]);
+    }
+
+    #[test]
+    fn observed_lister_beats_export_order_and_later_activation() {
+        let xml = r#"<paths>
+        <path lister="0xA1" active_lister="0" tab_state="1">C:\first</path>
+        <path lister="0xA2" active_lister="1" tab_state="1">C:\later</path>
+        <path lister="0xA3" active_tab="1" tab_state="2">C:\destination</path>
+        <path lister="0xA3">C:\hidden</path>
+        <path lister="0xA3" active_tab="2" tab_state="1">C:\source</path>
+        </paths>"#;
+        assert_eq!(parse(xml, "path", false, Some(0xa3)), [r"C:\source"]);
+        assert!(parse(xml, "path", false, Some(0xa4)).is_empty());
+        assert_eq!(parse(xml, "path", false, None)[0], r"C:\later");
     }
 
     #[test]
@@ -185,6 +240,9 @@ mod tests {
         let xml = r#"<favorites><pathstring>lib://库</pathstring><group>
         <pathstring>/downloads</pathstring><pathstring>\\server\中文&#32;&amp;amp;</pathstring>
         <path>F:\not-a-favorite</path></group></favorites>"#;
-        assert_eq!(parse(xml, "pathstring", true), [r"\\server\中文 &amp;"]);
+        assert_eq!(
+            parse(xml, "pathstring", true, None),
+            [r"\\server\中文 &amp;"]
+        );
     }
 }

@@ -1,5 +1,7 @@
 use super::*;
 
+const DIAGNOSIS: &str = "窗口诊断";
+
 #[derive(Default)]
 pub(super) struct Search {
     query: String,
@@ -171,6 +173,8 @@ impl Form {
             // About is read-only, so focus its navigation button.
             let tab = PAGES.iter().position(|p| p.0 == hit.page).unwrap();
             GetDlgItem(self.hwnd, NAV + tab as i32)
+        } else if hit.key == DIAGNOSIS {
+            GetDlgItem(self.hwnd, PICK_DIAGNOSE)
         } else {
             self.input(hit.key)
         };
@@ -273,15 +277,13 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
             ("自动弹出菜单", "自动弹出菜单", "打开对话框时"),
             ("延迟自动弹出时间", "自动弹出延迟（毫秒）", "打开对话框时"),
             (
-                "自动跳转到文件管理器路径",
-                "自动跳到文件管理器的活动目录",
-                "默认目录 资源管理器",
-            ),
-            ("自动跳转到默认路径", "自动跳转到默认目录", ""),
-            (
-                "历史路径设为默认路径",
-                "将最近的历史路径设为默认",
-                "默认目录",
+                jump::AUTO_KEYS[0],
+                "默认跳转模式",
+                concat!(
+                    "打开对话框时 不自动跳转 上次活动的文件管理器目录 最近跳转的历史目录 指定默认目录 ",
+                    "Explorer.exe 资源管理器 Directory Opus dopus 自动跳到文件管理器的活动目录 ",
+                    "自动跳转到默认路径 自动跳转到默认目录 历史路径设为默认路径 将最近的历史路径设为默认",
+                ),
             ),
             ("默认路径", "默认路径", "固定目录 默认目录 浏览"),
             (
@@ -293,7 +295,7 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
             (
                 xyjump::target::JUMP_RULES,
                 "应用程序独立跳转规则",
-                "进程名称 窗口标题 跳转方式 点选窗口 添加 增加 编辑 删除 启用 停用",
+                "进程名称 窗口标题 跳转方式 点选窗口 添加 增加 编辑 删除 启用 停用 Qt通用跳转",
             ),
             ("历史跳转保留数", "历史保留条数", "历史记录 数量"),
             ("自动按修改时间排序", "跳转后按修改时间排序", ""),
@@ -302,6 +304,11 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
         ],
         Page::Favorites => &[], // Indexed by group from pages::FAVORITES.
         Page::Rules => &[
+            (
+                DIAGNOSIS,
+                DIAGNOSIS,
+                "点选窗口 进程 窗口类名 UIA 控件结构 窗口类型 跳转方式 失败原因 复制报告",
+            ),
             (
                 "窗口列表1",
                 "自动弹出（白名单）",

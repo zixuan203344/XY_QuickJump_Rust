@@ -275,19 +275,7 @@ impl Target {
     }
 
     pub fn supported(&self, cfg: &Config) -> bool {
-        if self.class == "#32770" || self.class == "Qt5QWindowIcon" {
-            if dialog::detect(self.hwnd, &self.exe, &self.class) {
-                return true;
-            }
-            if self.class == "Qt5QWindowIcon"
-                && ["wps.exe", "wpp.exe", "et.exe", "wpspdf.exe"]
-                    .iter()
-                    .any(|s| self.exe.eq_ignore_ascii_case(s))
-            {
-                return false;
-            }
-        }
-        self.listed(cfg, "窗口列表1")
+        dialog::detect(self, cfg).unwrap_or_else(|| self.listed(cfg, "窗口列表1"))
     }
 }
 

@@ -9,7 +9,7 @@ pub(super) fn project(saved: &Config, draft: &Config, fields: &[Field]) -> Confi
     }
     let mut page = saved.clone();
     for field in fields {
-        page.copy_setting(draft, field.key, matches!(field.kind, Kind::Lines));
+        field.copy_to(draft, &mut page);
     }
     page
 }

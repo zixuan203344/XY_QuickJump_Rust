@@ -8,6 +8,7 @@ use std::{
     mem::zeroed,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr::{null, null_mut},
+    task::Poll,
     time::{Duration, Instant, SystemTime},
 };
 use windows_sys::Win32::{
@@ -69,6 +70,8 @@ struct Monitor {
     update: Option<update::Task>,
     update_status: &'static str,
     seen: HashMap<HWND, u32>,
+    recent: Option<sources::RecentManager>,
+    manual: Option<sources::Lookup>,
     pending: Option<(bool, PathTask)>,
     auto_excluded: bool,
     since: Instant,
@@ -83,6 +86,10 @@ impl Monitor {
             gui: window(&GUI_CLASS),
             popup: None,
             take_over: cfg.on("只保留核心后台", false),
+            recent: cfg
+                .on("自动跳转到文件管理器路径", false)
+                .then(Default::default),
+            manual: None,
             keys: vec![],
             cfg,
             modified: stamp(),
@@ -111,14 +118,23 @@ impl Monitor {
     fn reset(&mut self) {
         self.unbind();
         self.active = None;
+        self.manual = None;
         self.pending = None;
         self.auto_excluded = false;
         self.foreground = null_mut();
         self.local = false;
     }
+    fn sync_manager_mode(&mut self) {
+        let enabled = self.cfg.on("自动跳转到文件管理器路径", false);
+        if enabled != self.recent.is_some() {
+            self.recent = enabled.then(Default::default);
+            self.reset();
+        }
+    }
     fn reload(&mut self) -> Result<()> {
         let was_background = self.background();
         self.cfg = Config::load()?;
+        self.sync_manager_mode();
         self.modified = stamp();
         self.gui = window(&GUI_CLASS);
         if !self.background() {
@@ -147,14 +163,19 @@ impl Monitor {
     }
 
     fn finish_dispatch(&mut self) {
+        let mut saved = false;
         if let Some(popup) = &mut self.popup {
             if let Some((cfg, modified)) = popup.take_saved() {
                 self.cfg.clone_from(cfg);
                 self.modified = modified;
+                saved = true;
             }
             if popup.idle() {
                 self.popup = None;
             }
+        }
+        if saved {
+            self.sync_manager_mode();
         }
     }
 
@@ -287,16 +308,8 @@ impl Monitor {
             self.pending.take_if(|(automatic, _)| *automatic);
         }
         if id == 2 {
-            let opened = sources::opened(&self.cfg);
-            let path = opened
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("没有检测到打开的文件夹"))?;
-            if unsafe { GetForegroundWindow() } == t.hwnd {
-                self.pending = Some((
-                    false,
-                    PathTask::resolve(path.clone(), self.cfg.on("不存在时新建", false))?,
-                ));
-            }
+            self.pending = None;
+            self.manual = Some(sources::Lookup::opened(&self.cfg)?);
             return Ok(());
         }
         self.send(id, t.hwnd)
@@ -348,8 +361,14 @@ impl Monitor {
                     GetWindowThreadProcessId(self.gui, &mut gui_pid);
                 }
             }
-            self.active =
-                Target::read(hwnd).filter(|t| t.pid != gui_pid && !self.cfg.blocked(&t.exe));
+            let target = Target::read(hwnd);
+            if let Some(recent) = &mut self.recent {
+                recent.foreground(target.as_ref());
+            }
+            self.active = target.filter(|t| t.pid != gui_pid && !self.cfg.blocked(&t.exe));
+        }
+        if let Some(recent) = &mut self.recent {
+            recent.tick();
         }
         let Some(t) = self.active.as_ref() else {
             return Ok(());
@@ -369,6 +388,21 @@ impl Monitor {
             }
         }
         let t = self.active.as_ref().unwrap();
+        if let Some(lookup) = &self.manual {
+            let Poll::Ready(path) = lookup.poll() else {
+                return Ok(());
+            };
+            self.manual = None;
+            if !t.valid() || unsafe { GetForegroundWindow() } != hwnd {
+                return Ok(());
+            }
+            let path = path.ok_or_else(|| anyhow::anyhow!("没有检测到打开的文件夹"))?;
+            self.pending = Some((
+                false,
+                PathTask::resolve(path, self.cfg.on("不存在时新建", false))?,
+            ));
+            return Ok(());
+        }
         if let Some((automatic, task)) = &self.pending {
             let Some(result) = task.poll() else {
                 return Ok(());
@@ -378,7 +412,9 @@ impl Monitor {
             if !t.valid() || unsafe { GetForegroundWindow() } != hwnd {
                 return Ok(());
             }
-            let result = result.and_then(|path| jump(t, &path, &self.cfg));
+            let result = result
+                .inspect_err(|e| dialog::resolution_failed(t, e))
+                .and_then(|path| jump(t, &path, &self.cfg));
             if !automatic {
                 result.map_err(|e| anyhow::anyhow!("一键跳转失败：{e:#}"))?;
                 return self.send(2, hwnd);
@@ -396,17 +432,25 @@ impl Monitor {
         {
             return Ok(());
         }
-        let opened = if self.cfg.on("自动跳转到文件管理器路径", false) {
-            sources::opened(&self.cfg)
+        let path = if let Some(recent) = &mut self.recent {
+            match recent.automatic(&self.cfg) {
+                Ok(Poll::Pending) => return Ok(()),
+                Ok(Poll::Ready(path)) => path,
+                Err(e) => {
+                    self.error(&format!("自动跳转失败：{e:#}"));
+                    None
+                }
+            }
         } else {
-            vec![]
+            auto_path(&self.cfg, &[])
         };
-        let path = auto_path(&self.cfg, &opened);
         if !t.valid() || unsafe { GetForegroundWindow() } != hwnd {
             return Ok(());
         }
         if let Some(path) = path {
-            match PathTask::resolve(path, self.cfg.on("不存在时新建", false)) {
+            // A remembered folder can disappear; it is never a creation request.
+            let create = self.recent.is_none() && self.cfg.on("不存在时新建", false);
+            match PathTask::resolve(path, create) {
                 Ok(task) => {
                     self.pending = Some((true, task));
                     return Ok(());

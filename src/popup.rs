@@ -751,6 +751,9 @@ impl PopupHost {
             } else if let Some(result) = action.task.poll() {
                 let action = self.pending_action.take().unwrap();
                 let folder = result.map_err(|e| {
+                    if let Some(target) = &action.target {
+                        crate::dialog::resolution_failed(target, &e);
+                    }
                     anyhow::anyhow!(
                         "{}：{e:#}",
                         if action.target.is_some() {

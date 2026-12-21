@@ -81,26 +81,7 @@ pub(super) fn edit(owner: HWND, initial: &JumpRule, adding: bool) -> Result<Opti
             w!("编辑跳转规则")
         };
         SetWindowTextW(hwnd, caption);
-        let control = |id: i32, class, text: &str, style| -> Result<HWND> {
-            let child = CreateWindowExW(
-                0,
-                class,
-                wide(text).as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
-                0,
-                0,
-                0,
-                0,
-                hwnd,
-                id as _,
-                instance,
-                null(),
-            );
-            if child.is_null() {
-                return Err(io::Error::last_os_error().into());
-            }
-            Ok(child)
-        };
+        let control = |id, class, text: &str, style| child(hwnd, class, text, style, id, [0; 4]);
         let field = WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32;
         control(EXE_LABEL, w!("STATIC"), "进程名", 0)?;
         let exe = control(EXE, w!("EDIT"), &initial.exe, field)?;
@@ -217,22 +198,7 @@ impl Editor {
         if SetWindowPos(hwnd, null_mut(), x, y, cx, cy, flags) == 0 {
             return Err(io::Error::last_os_error().into());
         }
-        let font = CreateFontW(
-            -px(14),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            w!("Microsoft YaHei UI"),
-        );
+        let font = ui_font(px(14), 400);
         ensure!(!font.is_null(), "无法创建跳转规则窗口字体。");
         let place = |id, x, y, width, height| {
             let child = GetDlgItem(hwnd, id);

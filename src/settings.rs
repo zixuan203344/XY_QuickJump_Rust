@@ -1,5 +1,6 @@
 //! One working copy shared by the structured pages and the complete INI editor.
 mod about;
+mod diagnostics;
 mod edits;
 mod jump;
 mod jump_editor;
@@ -68,6 +69,7 @@ const SCALE_CHANGED: u32 = WM_APP + 3;
 const RESET_ALL: i32 = 15;
 const APPLY: i32 = 16;
 const UNDO: i32 = 17;
+const PICK_DIAGNOSE: i32 = 18;
 const ACTION: u32 = WM_APP + 1;
 const RESET: i32 = 10;
 const BROWSE: i32 = 11;
@@ -142,6 +144,77 @@ unsafe fn refit(hwnd: HWND, proposed: RECT, dpi: u32) {
     layout::resize(hwnd);
 }
 
+unsafe fn minimum_size(hwnd: HWND, lp: LPARAM, width: i32, height: i32) -> isize {
+    let scale = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i32;
+    if scale <= 0 {
+        return 0;
+    }
+    let mut bounds = RECT {
+        right: (width * scale + 48) / 96,
+        bottom: (height * scale + 48) / 96,
+        ..Default::default()
+    };
+    AdjustWindowRectExForDpi(
+        &mut bounds,
+        STYLE,
+        0,
+        WS_EX_DLGMODALFRAME,
+        GetDpiForWindow(hwnd),
+    );
+    (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT {
+        x: bounds.right - bounds.left,
+        y: bounds.bottom - bounds.top,
+    };
+    1
+}
+
+unsafe fn ui_font(height: i32, weight: i32) -> HFONT {
+    CreateFontW(
+        -height,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        0,
+        0,
+        CLEARTYPE_QUALITY as u32,
+        0,
+        w!("Microsoft YaHei UI"),
+    )
+}
+
+unsafe fn child(
+    owner: HWND,
+    class: *const u16,
+    text: &str,
+    style: u32,
+    id: i32,
+    [x, y, width, height]: [i32; 4],
+) -> Result<HWND> {
+    let hwnd = CreateWindowExW(
+        0,
+        class,
+        wide(text).as_ptr(),
+        WS_CHILD | WS_VISIBLE | style,
+        x,
+        y,
+        width,
+        height,
+        owner,
+        id as _,
+        GetModuleHandleW(null()),
+        null(),
+    );
+    if hwnd.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(hwnd)
+}
+
 // Keep state in the modal loop, never behind a pointer borrowed by reentrant Win32 callbacks.
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     let code = wp >> 16;
@@ -160,29 +233,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         PostMessageW(hwnd, FIELD_CHANGED, 0, 0);
     }
     let id = match msg {
-        WM_GETMINMAXINFO => {
-            let scale = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i32;
-            if scale > 0 {
-                let mut bounds = RECT {
-                    right: (WIDTH * scale + 48) / 96,
-                    bottom: (HEIGHT * scale + 48) / 96,
-                    ..Default::default()
-                };
-                AdjustWindowRectExForDpi(
-                    &mut bounds,
-                    STYLE,
-                    0,
-                    WS_EX_DLGMODALFRAME,
-                    GetDpiForWindow(hwnd),
-                );
-                (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT {
-                    x: bounds.right - bounds.left,
-                    y: bounds.bottom - bounds.top,
-                };
-                return 1;
-            }
-            return 0;
-        }
+        WM_GETMINMAXINFO => return minimum_size(hwnd, lp, WIDTH, HEIGHT),
         WM_DPICHANGED => {
             refit(hwnd, *(lp as *const RECT), wp as u16 as u32);
             return 1;
@@ -340,6 +391,7 @@ struct Field {
 enum Kind {
     Check { default: bool, numeric: bool },
     Value(&'static str, Rule),
+    AutoJump,
     JumpMode,
     Lines,
     Ini,
@@ -393,25 +445,7 @@ impl Form {
 
     unsafe fn update_fonts(&mut self) -> Result<()> {
         let old = [self.font, self.heading_font];
-        let font = |size, weight| {
-            CreateFontW(
-                -self.px(size),
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                0,
-                0,
-                CLEARTYPE_QUALITY as u32,
-                0,
-                w!("Microsoft YaHei UI"),
-            )
-        };
-        (self.font, self.heading_font) = (font(14, 400), font(15, 600));
+        (self.font, self.heading_font) = (ui_font(self.px(14), 400), ui_font(self.px(15), 600));
         if self.font.is_null() || self.heading_font.is_null() {
             bail!("无法创建设置窗口字体。");
         }
@@ -439,23 +473,14 @@ impl Form {
         id: i32,
         [x, y, w, h]: [i32; 4],
     ) -> Result<HWND> {
-        let hwnd = CreateWindowExW(
-            0,
-            class,
-            wide(text).as_ptr(),
-            WS_CHILD | WS_VISIBLE | style,
-            self.px(x),
-            self.px(y),
-            self.px(w),
-            self.px(h),
+        let hwnd = child(
             self.hwnd,
-            id as _,
-            GetModuleHandleW(null()),
-            null(),
-        );
-        if hwnd.is_null() {
-            return Err(io::Error::last_os_error().into());
-        }
+            class,
+            text,
+            style,
+            id,
+            [x, y, w, h].map(|n| self.px(n)),
+        )?;
         self.children.push(hwnd);
         self.layout.add(hwnd, id, [x, y, w, h]);
         let font = if matches!(id, theme::SECTION | theme::BRAND) {
@@ -811,6 +836,7 @@ impl Form {
                     Kind::Check { default, numeric } => {
                         draft.set(key, switch(defaults.on(key, default), numeric))
                     }
+                    Kind::AutoJump => field.copy_to(&defaults, draft),
                     Kind::Value(..) | Kind::JumpMode => draft.set(key, defaults.get(key, "")),
                     Kind::Ini => unreachable!(),
                 }
@@ -872,12 +898,19 @@ impl Form {
         let original = &mut saved;
         let mut recording: Option<(HWND, HWND)> = None;
         let mut picking = None;
+        let mut report = None;
         let mut msg = MSG::default();
         while IsWindow(self.hwnd) != 0 {
             match GetMessageW(&mut msg, null_mut(), 0, 0) {
                 -1 => return Err(io::Error::last_os_error().into()),
-                0 => return Ok(Exit::Cancelled),
+                0 => {
+                    PostQuitMessage(msg.wParam as i32);
+                    return Ok(Exit::Cancelled);
+                }
                 _ => {}
+            }
+            if diagnostics::dispatch(&mut report, &msg) {
+                continue;
             }
             if msg.hwnd == self.hwnd {
                 if msg.message == WM_TIMER && msg.wParam == about::TIMER {
@@ -971,7 +1004,13 @@ impl Form {
                     }
                     SetWindowTextW(self.hwnd, wide(TITLE).as_ptr());
                     if clicked {
-                        match window_target(msg.pt, self.hwnd) {
+                        match window_target(msg.pt, self.hwnd, picker) {
+                            Ok(target) if picker == PICK_DIAGNOSE => {
+                                match diagnostics::Report::open(self, target, &draft) {
+                                    Ok(dialog) => report = Some(dialog),
+                                    Err(e) => self.error(&format!("无法打开窗口诊断：{e:#}")),
+                                }
+                            }
                             Ok(target) if picker == jump::PICK => {
                                 if let Err(e) = self.jump_action(&mut draft, picker, Some(target)) {
                                     self.error(&e.to_string());
@@ -990,7 +1029,7 @@ impl Form {
                         }
                         continue;
                     }
-                    if keydown && key == VK_ESCAPE {
+                    if (keydown && key == VK_ESCAPE) || msg.message == WM_RBUTTONDOWN {
                         continue;
                     }
                 } else if msg.message == WM_MOUSEMOVE {
@@ -1129,11 +1168,19 @@ impl Form {
                         self.error(&e.to_string());
                     }
                 }
-                PICK_ALLOW | PICK_BLOCK | jump::PICK => {
+                PICK_ALLOW | PICK_BLOCK | jump::PICK | PICK_DIAGNOSE => {
+                    let hint = if id == PICK_DIAGNOSE {
+                        if !self.collect(&mut draft) {
+                            continue;
+                        }
+                        w!("窗口诊断 · 单击目标窗口，按 Esc 或右键取消")
+                    } else {
+                        w!("单击目标窗口以添加规则，按 Esc 或右键取消")
+                    };
                     picking = Some(id);
                     SetCapture(self.hwnd);
                     SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
-                    SetWindowTextW(self.hwnd, w!("单击目标窗口以添加规则，按 Esc 取消"));
+                    SetWindowTextW(self.hwnd, hint);
                 }
                 _ if (RECORD..RECORD + SHORTCUTS.len() as i32).contains(&id) => {
                     let button = GetDlgItem(self.hwnd, id);
@@ -1181,6 +1228,16 @@ fn header(line: &str) -> Option<&str> {
 }
 
 impl Field {
+    fn copy_to(&self, from: &Config, to: &mut Config) {
+        if matches!(self.kind, Kind::AutoJump) {
+            for key in jump::AUTO_KEYS {
+                to.copy_setting(from, key, false);
+            }
+        } else {
+            to.copy_setting(from, self.key, matches!(self.kind, Kind::Lines));
+        }
+    }
+
     unsafe fn apply(&self, cfg: &mut Config, widgets: &widgets::Widgets) -> Result<()> {
         let key = self.key;
         match self.kind {
@@ -1189,6 +1246,10 @@ impl Field {
                 if checked != cfg.on(key, default) {
                     cfg.set(key, switch(checked, numeric));
                 }
+            }
+            Kind::AutoJump => {
+                let index = SendMessageW(self.hwnd, CB_GETCURSEL, 0, 0) as usize;
+                jump::set_auto_mode(cfg, index)?;
             }
             Kind::JumpMode => {
                 let mode = jump::selected_mode(self.hwnd)?;
@@ -1366,7 +1427,7 @@ fn validate_rules<'a>(section: &str, lines: impl Iterator<Item = &'a str>) -> Re
     Ok(())
 }
 
-unsafe fn window_target(point: POINT, settings: HWND) -> Result<crate::Target> {
+unsafe fn window_target(point: POINT, settings: HWND, picker: i32) -> Result<crate::Target> {
     let hwnd = GetAncestor(WindowFromPoint(point), GA_ROOT);
     ensure!(
         !hwnd.is_null() && hwnd != settings,
@@ -1375,7 +1436,7 @@ unsafe fn window_target(point: POINT, settings: HWND) -> Result<crate::Target> {
     let target =
         crate::Target::read(hwnd).ok_or_else(|| anyhow::anyhow!("请点选其他程序的窗口。"))?;
     ensure!(
-        !target.exe.is_empty() && !target.class.is_empty(),
+        picker == PICK_DIAGNOSE || (!target.exe.is_empty() && !target.class.is_empty()),
         "无法读取窗口类名或进程名，请检查访问权限。"
     );
     Ok(target)

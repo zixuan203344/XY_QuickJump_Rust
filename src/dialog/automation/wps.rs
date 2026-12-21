@@ -2,7 +2,7 @@ use super::*;
 
 // WPS exposes each path component as a separate Qt checkbox, interspersed
 // with unnamed arrow buttons. A missing component is not proof of its parent.
-fn breadcrumb_path(labels: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+pub(super) fn breadcrumb_path(labels: impl IntoIterator<Item = Option<String>>) -> Option<String> {
     let mut path: Option<PathBuf> = None;
     let mut separator = false;
     for label in labels {

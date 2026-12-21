@@ -1,10 +1,12 @@
-//! 文件管理器来源。先固定窗口 Z 序，再发跨进程消息，避免查询过程改变顺序。
+//! 自动跳转优先取最近前台窗口。列举已打开目录时，先固定 Z 序再发跨进程消息。
 mod clipboard;
 mod double_cmd;
 pub mod everything;
 mod opus;
+mod recent;
 
 pub use opus::favorites;
+pub use recent::{Lookup, RecentManager};
 
 use crate::config::Config;
 use std::{
@@ -136,40 +138,55 @@ fn windows(parent: HWND) -> Vec<HWND> {
 }
 
 pub fn opened(cfg: &Config) -> Vec<String> {
+    collect_paths(cfg, false)
+}
+
+fn collect_paths(cfg: &Config, first_only: bool) -> Vec<String> {
     let mut buffer = vec![0u16; 32768];
     let mut managers: Vec<_> = windows(null_mut())
         .into_iter()
         .filter_map(|h| identify(h, &mut buffer))
         .collect();
     if managers.iter().any(|w| w.manager == Manager::Explorer) {
-        explorer(&mut managers);
+        explorer(&mut managers, false);
     }
     let mut exported_opus = Vec::new();
     for win in &mut managers {
         if pid(win.hwnd) != win.pid {
             continue;
         }
-        match win.manager {
-            Manager::Explorer => (),
-            Manager::Opus => {
-                // /info 一次导出同进程的全部 Lister。
-                if exported_opus.contains(&win.pid) {
-                    continue;
-                }
-                win.paths = opus::tabs(win, cfg.on("DirectoryOpus全标签路径", true));
-                if !win.paths.is_empty() {
-                    exported_opus.push(win.pid);
-                }
-            }
-            Manager::Total | Manager::Xy => win.paths = clipboard::panes(win),
-            Manager::Double => win.paths = double_cmd::tabs(win, cfg),
-            Manager::QDir => (),
+        // /info 一次导出同进程的全部 Lister。
+        if win.manager == Manager::Opus && exported_opus.contains(&win.pid) {
+            continue;
         }
-        if win.paths.is_empty() && win.manager != Manager::Explorer {
-            win.paths = control_paths(win.hwnd, &mut buffer);
+        if win.manager != Manager::Explorer {
+            win.paths = other_paths(win, cfg, &mut buffer);
+        }
+        if !win.paths.is_empty() {
+            if first_only {
+                return std::mem::take(&mut win.paths);
+            }
+            if win.manager == Manager::Opus {
+                exported_opus.push(win.pid);
+            }
         }
     }
     managers.into_iter().flat_map(|w| w.paths).collect()
+}
+
+fn other_paths(win: &Window, cfg: &Config, buffer: &mut [u16]) -> Vec<String> {
+    let paths = match win.manager {
+        Manager::Opus => opus::tabs(win, cfg.on("DirectoryOpus全标签路径", true)),
+        Manager::Total | Manager::Xy => clipboard::panes(win),
+        Manager::Double => double_cmd::tabs(win, cfg),
+        Manager::QDir => Vec::new(),
+        Manager::Explorer => unreachable!(),
+    };
+    if paths.is_empty() {
+        control_paths(win.hwnd, buffer)
+    } else {
+        paths
+    }
 }
 
 fn shell_windows() -> windows::core::Result<IShellWindows> {
@@ -202,7 +219,7 @@ fn active_tab(hwnd: HWND) -> HWND {
     }
 }
 
-fn explorer(managers: &mut [Window]) {
+fn explorer(managers: &mut [Window], active_only: bool) {
     let Ok(shell) = shell_windows() else { return };
     unsafe {
         for i in 0..shell.Count().unwrap_or(0) {
@@ -219,6 +236,12 @@ fn explorer(managers: &mut [Window]) {
             else {
                 continue;
             };
+            // Win11 的多个标签共用顶层 HWND；只有当前 ShellTabWindowClass 可见。
+            let tab = active_tab(win.hwnd);
+            let active = !tab.is_null() && browser_tab(&app) == Some(tab);
+            if active_only && !tab.is_null() && !active {
+                continue;
+            }
             let Ok(path) = app
                 .Document()
                 .and_then(|doc| doc.cast::<IShellFolderViewDual>())
@@ -233,9 +256,10 @@ fn explorer(managers: &mut [Window]) {
             if !Path::new(&path).is_absolute() {
                 continue;
             }
-            // Win11 的多个标签共用顶层 HWND；只有当前 ShellTabWindowClass 可见。
-            let tab = active_tab(win.hwnd);
-            let active = !tab.is_null() && browser_tab(&app) == Some(tab);
+            if active_only {
+                win.paths.push(path);
+                return;
+            }
             if active {
                 win.paths.insert(0, path);
             } else {

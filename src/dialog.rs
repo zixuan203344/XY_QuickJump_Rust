@@ -20,7 +20,12 @@ use windows_sys::Win32::{
 };
 
 mod automation;
+mod diagnostics;
 mod sort;
+
+use crate::target::Target as Window;
+use automation::qt;
+pub use diagnostics::diagnose;
 
 // All queued input is addressed to a validated HWND, never to the system input queue.
 #[derive(Clone, Copy)]
@@ -388,23 +393,34 @@ fn needs_restore(old: &str, submitted: &str, current: &str) -> Result<bool> {
     Ok(true)
 }
 
-pub fn detect(hwnd: HWND, exe: &str, class: &str) -> bool {
-    let Some(target) = Target::new(hwnd) else {
-        return false;
-    };
-    match class {
-        "#32770" => Controls::inspect(target).standard(),
-        "Qt5QWindowIcon" if automation::wps_exe(exe) => automation::wps_dialog(target).is_some(),
-        _ => false,
+// None allows a user whitelist. Do not let a broad WPS whitelist match the
+// main editor, or treat a Qt rule alone as evidence of a file dialog.
+pub(crate) fn detect(window: &Window, cfg: &Config) -> Option<bool> {
+    let qt = qt::window_class(&window.class);
+    let native = window.class == "#32770";
+    let explicit = !native && window.jump_mode(cfg) == 6;
+    if !native && !qt && !explicit {
+        return None;
     }
+    let target = Target::new(window.hwnd).filter(|t| t.pid == window.pid)?;
+    if native {
+        return Controls::inspect(target).standard().then_some(true);
+    }
+    let wps = automation::wps_exe(&window.exe);
+    if (wps && automation::wps_dialog(target).is_some()) || qt::inspect(target, explicit).is_some()
+    {
+        return Some(true);
+    }
+    (wps || explicit).then_some(false)
 }
 
 pub fn current(hwnd: HWND) -> Option<String> {
     let target = Target::new(hwnd)?;
-    if class_name(hwnd, &mut [0; 128]) == "Qt5QWindowIcon" {
+    if qt::window_class(class_name(hwnd, &mut [0; 128])) {
         if let Some(dialog) = automation::wps_dialog(target) {
             return dialog.directory();
         }
+        return qt::inspect(target, true)?.directory();
     }
     let controls = Controls::inspect(target);
     if let Some(path) = controls.location(target) {
@@ -660,6 +676,7 @@ fn navigate(
     path: &str,
     mode: u8,
     protected: bool,
+    method: &mut &'static str,
 ) -> Result<()> {
     let standard = controls.standard();
     // SetForegroundWindow can return before the other thread restores focus.
@@ -667,6 +684,7 @@ fn navigate(
     send(target.hwnd, WM_NULL, 0, 0).context("目标对话框未响应")?;
     let original_focus = target.focused();
     if standard && !controls.browse && controls.at(target, path) {
+        *method = "已在目标目录";
         ensure!(target.active(), "目标对话框已失去焦点");
         return Ok(());
     }
@@ -691,9 +709,15 @@ fn navigate(
         if matches!(mode, 3 | 4) {
             crate::notice::show("此窗口没有可用的目录树，改用地址栏导航。", false);
         }
+        *method = "Windows · 地址栏";
         return navigate_address(target, controls, path);
     }
     if let Route::Tree { confirm } = route {
+        *method = if confirm {
+            "Windows · 目录树确认"
+        } else {
+            "Windows · 目录树定位"
+        };
         let result = automation::select_tree(target, controls, path, confirm);
         if result.is_ok() && standard && !controls.browse {
             return target.wait_for(path, || Ok(Controls::inspect(target).at(target, path)));
@@ -715,6 +739,7 @@ fn navigate(
             return result;
         }
     }
+    *method = "Windows · 文件名输入框";
     if !standard || controls.browse {
         // A custom extraction dialog normally displays the destination itself,
         // not a filename. Changing this field must not start extraction.
@@ -722,6 +747,7 @@ fn navigate(
         if mode == 5 && !controls.browse {
             return submit_filename(target, controls.file, path, path);
         }
+        *method = "Windows · 目标路径输入框";
         let edit = controls.file;
         ensure!(target.owns(edit), "目标路径输入框不可用");
         if controls.browse {
@@ -784,17 +810,8 @@ fn navigate(
     }
 }
 
-pub fn jump(dialog: &crate::target::Target, path: &str, cfg: &Config) -> Result<()> {
-    let hwnd = dialog.hwnd;
-    ensure!(!path.is_empty() && !path.contains('\0'), "目标路径无效");
-    let target = Target::new(hwnd).context("目标窗口已关闭")?;
-    if class_name(hwnd, &mut [0; 128]) == "Qt5QWindowIcon" {
-        if let Some(dialog) = automation::wps_dialog(target) {
-            return dialog.jump(path);
-        }
-    }
-    target.activate()?;
-    let controls = Controls::inspect(target);
+fn protected(dialog: &Window, target: Target, controls: &Controls, cfg: &Config) -> bool {
+    let hwnd = target.hwnd;
     let ok = unsafe { GetDlgItem(hwnd, IDOK) };
     let accept = if target.owns(ok) { text(ok) } else { None };
     // IFileDialog in FOS_PICKFOLDERS mode has a direct edt1 rather than a
@@ -802,9 +819,114 @@ pub fn jump(dialog: &crate::target::Target, path: &str, cfg: &Config) -> Result<
     let folder = !controls.breadcrumb.is_null()
         && !controls.file.is_null()
         && unsafe { GetParent(controls.file) == hwnd && GetDlgCtrlID(controls.file) == 0x480 };
-    let protected = cfg.on("防止误发送文件夹", true)
-        && (folder || send_picker(&dialog.exe, &dialog.title, accept.as_deref().unwrap_or("")));
-    navigate(target, &controls, path, dialog.jump_mode(cfg), protected)?;
+    cfg.on("防止误发送文件夹", true)
+        && (folder || send_picker(&dialog.exe, &dialog.title, accept.as_deref().unwrap_or("")))
+}
+
+fn describe(window: &Window, cfg: &Config) -> String {
+    let Some(target) = Target::new(window.hwnd).filter(|t| t.pid == window.pid) else {
+        return "目标窗口已关闭".into();
+    };
+    let mode = window.jump_mode(cfg);
+    let configured = crate::target::JUMP_MODES[mode as usize - 1];
+    let details = if qt::window_class(&window.class) || (mode == 6 && window.class != "#32770") {
+        if automation::wps_exe(&window.exe) && automation::wps_dialog(target).is_some() {
+            "识别类型：WPS 自绘文件对话框\n可用方式：WPS 专用导航（面包屑或完整地址验证）".into()
+        } else if let Some(qt) = qt::inspect(target, mode == 6) {
+            qt.describe(window)
+        } else {
+            "识别类型：未识别为 Qt 文件选择器\n可用方式：无；UIA 不可访问或缺少文件视图及目录定位控件".into()
+        }
+    } else {
+        let c = Controls::inspect(target);
+        let guarded = protected(window, target, &c, cfg);
+        let mut supported = Vec::new();
+        if !c.breadcrumb.is_null() {
+            supported.push("地址栏");
+        }
+        if !c.tree.is_null() {
+            supported.push(if guarded {
+                "目录树（不确认）"
+            } else {
+                "目录树"
+            });
+        }
+        if !guarded && !c.file.is_null() {
+            if c.standard() && !c.browse {
+                supported.push("文件名输入框");
+            } else if c.browse || automation::destination_edit(c.file) {
+                supported.push("目标路径输入框");
+            }
+        }
+        let kind = if c.browse {
+            "Windows 文件夹选择器"
+        } else if c.standard() {
+            "Windows 文件对话框"
+        } else {
+            "非标准窗口"
+        };
+        format!(
+            "识别类型：{kind}\n可用方式：{}",
+            if supported.is_empty() {
+                "未发现可安全操作的导航控件".to_owned()
+            } else {
+                supported.join("、")
+            }
+        )
+    };
+    format!(
+        "配置方式：{configured}\n{details}\n自动动作：{}",
+        if window.auto_blocked(cfg) {
+            "已由窗口规则或进程设置屏蔽"
+        } else {
+            "未屏蔽"
+        }
+    )
+}
+
+pub fn resolution_failed(window: &Window, error: &anyhow::Error) {
+    diagnostics::record(window, "未执行（目录检查失败）", Some(&error.to_string()));
+}
+
+pub fn jump(dialog: &Window, path: &str, cfg: &Config) -> Result<()> {
+    let mut method = "未执行";
+    let result = execute(dialog, path, cfg, &mut method);
+    diagnostics::record(
+        dialog,
+        method,
+        result.as_ref().err().map(|e| format!("{e:#}")).as_deref(),
+    );
+    result
+}
+
+fn execute(dialog: &Window, path: &str, cfg: &Config, method: &mut &'static str) -> Result<()> {
+    let hwnd = dialog.hwnd;
+    ensure!(!path.is_empty() && !path.contains('\0'), "目标路径无效");
+    let target = Target::new(hwnd)
+        .filter(|t| t.pid == dialog.pid)
+        .context("目标窗口已关闭")?;
+    let mode = dialog.jump_mode(cfg);
+    let mut buffer = [0; 128];
+    let class = class_name(hwnd, &mut buffer);
+    if qt::window_class(class) || (mode == 6 && class != "#32770") {
+        if let Some(wps) = automation::wps_dialog(target) {
+            *method = "WPS · 专用导航";
+            return wps.jump(path);
+        }
+        let qt =
+            qt::inspect(target, mode == 6).context("未识别到可操作的 Qt 文件选择器，未提交选择")?;
+        return qt.jump(dialog, path, method);
+    }
+    target.activate()?;
+    let controls = Controls::inspect(target);
+    let protected = protected(dialog, target, &controls, cfg);
+    // A Qt application can also request a native Windows picker.
+    let mode = if mode == 6 {
+        crate::target::JumpRule::global_mode(cfg)
+    } else {
+        mode
+    };
+    navigate(target, &controls, path, mode, protected, method)?;
     if cfg.on("自动按修改时间排序", false) && !controls.shell.is_null() && target.active()
     {
         let direction = cfg.get("修改时间排序方向", "降序");
