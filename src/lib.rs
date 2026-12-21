@@ -3,6 +3,8 @@
 mod availability;
 pub mod desktop;
 pub mod icon;
+mod item_editor;
+mod items;
 mod menu;
 pub mod notice;
 pub mod palette;

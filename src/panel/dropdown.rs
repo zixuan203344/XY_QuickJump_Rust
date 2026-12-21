@@ -68,7 +68,7 @@ impl Dropdown {
         }
     }
 
-    fn bind_escape(&self, owner: HWND, bind: bool) {
+    pub(super) fn bind_escape(&self, owner: HWND, bind: bool) {
         if bind == self.escape.get() {
             return;
         }

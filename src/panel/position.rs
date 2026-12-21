@@ -590,7 +590,7 @@ impl Follow {
                 // every move. Reuse the composited surface until drag end.
                 if translate
                     && ui.target_drag.get()
-                    && ui.view.try_borrow().is_ok_and(|v| !v.style.modern)
+                    && ui.view.try_borrow().is_ok_and(|v| !v.style.custom_frame())
                 {
                     flags |= SWP_NOREDRAW | SWP_DEFERERASE;
                     ui.deferred_paint.set(true);

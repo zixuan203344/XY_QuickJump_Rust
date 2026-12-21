@@ -1,6 +1,8 @@
 //! One implementation of the path panel, menu and search for either host.
 use crate::{
-    availability, config, default_path, desktop, home, jump, menu, panel,
+    availability, config, default_path, desktop, home, item_editor,
+    items::{custom_slots, Change, Source},
+    jump, menu, panel,
     path_task::PathTask,
     sources, stamp,
     target::{directory, RuleAction, Target},
@@ -83,14 +85,11 @@ fn catalog(cfg: &Config, exe: &str, opened: Vec<String>) -> Groups {
             },
         ),
     ];
-    for i in 1..=5 {
-        if cfg.on(&format!("常用路径开关{i}"), false) {
-            groups.push((
-                cfg.get(&format!("常用路径名称{i}"), &format!("常用{i}"))
-                    .to_owned(),
-                cfg.common(&format!("常用路径{i}"), exe),
-            ));
-        }
+    for i in custom_slots(cfg) {
+        groups.push((
+            Source::Favorite(i).name(cfg),
+            cfg.common(&format!("常用路径{i}"), exe),
+        ));
     }
     if cfg.on("失效路径显示设置", true) {
         availability::populate_all(&mut groups);
@@ -656,19 +655,66 @@ impl PopupHost {
                 desktop::copy(self.host.hwnd(), &path)?;
                 return desktop::paste(&t);
             }
-            Action::Add(path) => Command::Add(path),
-            Action::Remove(path) => {
-                let group = p.view.favorite_group().and_then(|n| {
-                    if n == 1 {
-                        Some(0)
-                    } else {
-                        (1..=5)
-                            .filter(|i| self.cfg.on(&format!("常用路径开关{i}"), false))
-                            .nth(n.checked_sub(5)?)
+            Action::Create(source) => {
+                self.pending_action = None;
+                let name = source.name(&self.cfg);
+                let Some(entry) =
+                    item_editor::edit(p.view.hwnd(), &name, None, source != Source::History)?
+                else {
+                    return Ok(());
+                };
+                if matches!(source, Source::Live(_)) {
+                    ensure!(
+                        !p.view.contains_live(source, &entry.path),
+                        "本分组已包含该路径"
+                    );
+                }
+                let mut cfg = Config::existing()?;
+                source.add(&mut cfg, &t.exe, &entry)?;
+                self.items_changed(cfg, &format!("已增加到「{name}」"));
+                return Ok(());
+            }
+            Action::Manage(item, change) => {
+                self.pending_action = None;
+                let edited = if matches!(change, Change::Edit) {
+                    let original = item.editable(&self.cfg, &t.exe)?;
+                    let Some(value) = item_editor::edit(
+                        p.view.hwnd(),
+                        &item.source.name(&self.cfg),
+                        Some(&original),
+                        item.source != Source::History,
+                    )?
+                    else {
+                        return Ok(());
+                    };
+                    if value == original {
+                        return Ok(());
                     }
-                });
-                self.store(|c| c.remove_common(&path, &t.exe, group))?;
-                self.refresh();
+                    if matches!(item.source, Source::Live(_))
+                        && config::identity(&value.path) != config::identity(&original.path)
+                    {
+                        ensure!(
+                            !p.view.contains_live(item.source, &value.path),
+                            "本分组已包含该路径"
+                        );
+                    }
+                    Some(value)
+                } else {
+                    None
+                };
+                let mut cfg = Config::existing()?;
+                item.commit(&mut cfg, &t.exe, change, edited.as_ref())?;
+                let feedback = match change {
+                    Change::Copy(slot) => {
+                        format!("已复制到「{}」", Source::Favorite(slot).name(&self.cfg))
+                    }
+                    Change::Move(slot) => {
+                        format!("已移动到「{}」", Source::Favorite(slot).name(&self.cfg))
+                    }
+                    Change::Remove => format!("已从「{}」移除", item.source.name(&self.cfg)),
+                    Change::Edit => "路径条目已更新".into(),
+                };
+                self.items_changed(cfg, &feedback);
                 return Ok(());
             }
             Action::Default(path) => {
@@ -686,6 +732,13 @@ impl PopupHost {
             Action::More => menu::more(p.view.hwnd(), &self.cfg, !global),
         };
         self.handle(cmd, Some(&t), global)
+    }
+    fn items_changed(&mut self, cfg: Config, feedback: &str) {
+        self.cfg = cfg;
+        self.modified = stamp();
+        self.stored = matches!(self.host, Host::Background(_));
+        self.refresh();
+        crate::notice::show(feedback, false);
     }
     fn poll_paths(&mut self) -> Result<()> {
         if let Some(action) = &self.pending_action {

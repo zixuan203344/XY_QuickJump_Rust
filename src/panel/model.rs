@@ -1,4 +1,5 @@
 use super::*;
+use crate::items::Overrides;
 use crate::sources::everything::Status;
 use std::collections::HashMap;
 
@@ -82,6 +83,7 @@ pub(super) struct Model {
     rows: Vec<(usize, usize)>,
     seen: HashMap<String, usize>,
     external: Vec<Entry>,
+    overrides: Overrides,
 }
 
 impl Model {
@@ -91,10 +93,16 @@ impl Model {
             .iter()
             .position(|(name, _)| name.eq_ignore_ascii_case(start))
             .unwrap_or(0);
-        if active == 0 && groups.len() > 1 && groups[0].1.is_empty() {
+        let overrides = Overrides::load(cfg, &groups, &[]);
+        if active == 0
+            && groups.len() > 1
+            && groups[0].1.is_empty()
+            && overrides.added(0).is_empty()
+        {
             active = 1;
         }
         let mut model = Self {
+            overrides,
             cfg: cfg.clone(),
             buttons: buttons(cfg, &groups),
             active,
@@ -116,13 +124,51 @@ impl Model {
         self.rows.len()
     }
 
-    pub fn get(&self, row: usize) -> Option<&Entry> {
-        let &(group, i) = self.rows.get(row)?;
+    fn original(&self, (group, i): (usize, usize)) -> Option<&Entry> {
         if group == self.groups.len() {
             self.external.get(i)
         } else {
-            self.groups.get(group)?.1.get(i)
+            let entries = &self.groups.get(group)?.1;
+            if i < entries.len() {
+                entries.get(i)
+            } else {
+                self.overrides.added(group).get(i - entries.len())
+            }
         }
+    }
+
+    pub fn get(&self, row: usize) -> Option<&Entry> {
+        let key = *self.rows.get(row)?;
+        self.overrides.resolve(key, self.original(key)?)
+    }
+
+    pub fn item(&self, row: usize) -> Option<Item> {
+        let key = *self.rows.get(row)?;
+        let source = Source::from_index(&self.cfg, key.0, self.groups.len())?;
+        let original = self.original(key)?;
+        Some(Item {
+            source,
+            shown: self.overrides.resolve(key, original)?.clone(),
+            original: (matches!(source, Source::Live(_))
+                && self.groups.get(key.0).is_none_or(|g| key.1 < g.1.len()))
+            .then(|| original.path.clone()),
+        })
+    }
+
+    pub fn has_live_path(&self, source: Source, path: &str) -> bool {
+        let key = crate::config::identity(path);
+        self.groups.iter().enumerate().any(|(g, (_, entries))| {
+            Source::from_index(&self.cfg, g, self.groups.len()) == Some(source)
+                && entries
+                    .iter()
+                    .chain(self.overrides.added(g))
+                    .enumerate()
+                    .any(|(i, e)| {
+                        self.overrides
+                            .resolve((g, i), e)
+                            .is_some_and(|row| crate::config::identity(&row.path) == key)
+                    })
+        })
     }
 
     // The manager catalog already puts the active pane/tab first, independently
@@ -163,6 +209,7 @@ impl Model {
             self.status = None;
             self.deadline = Some(Instant::now());
         }
+        self.overrides = Overrides::load(cfg, &groups, &self.external);
         self.cfg = cfg.clone();
         self.buttons = buttons(cfg, &groups);
         self.groups = groups;
@@ -213,13 +260,17 @@ impl Model {
         };
         self.status = Some(format!("Everything {state} · {} ms", elapsed.as_millis()));
         self.external = rows;
+        self.overrides = Overrides::load(&self.cfg, &self.groups, &self.external);
         self.append_external();
         true
     }
 
     fn append_external(&mut self) {
         let group = self.groups.len();
-        for (i, entry) in self.external.iter().enumerate() {
+        for (i, original) in self.external.iter().enumerate() {
+            let Some(entry) = self.overrides.resolve((group, i), original) else {
+                continue;
+            };
             let key = crate::config::identity(&entry.path);
             if !key.is_empty() && !self.seen.contains_key(&key) {
                 self.seen.insert(key, self.rows.len());
@@ -234,8 +285,16 @@ impl Model {
         self.selected = None;
         if self.query.is_empty() {
             if let Some((_, entries)) = self.groups.get(self.active) {
-                self.rows
-                    .extend((0..entries.len()).map(|i| (self.active, i)));
+                self.rows.extend(
+                    entries
+                        .iter()
+                        .chain(self.overrides.added(self.active))
+                        .enumerate()
+                        .filter_map(|(i, e)| {
+                            let key = (self.active, i);
+                            self.overrides.resolve(key, e).map(|_| key)
+                        }),
+                );
             }
         } else {
             let query = self.query.to_lowercase();
@@ -243,7 +302,15 @@ impl Model {
             // A path in 当前打开 can also appear with an alias in 常用路径. Keep
             // the original order while preferring the row with a meaningful alias.
             for (g, (_, entries)) in self.groups.iter().enumerate() {
-                for (i, entry) in entries.iter().enumerate() {
+                // 全部 is a derived union, not an independent search source.
+                // Resolving to it would mask a custom group's real slot.
+                for (i, original) in entries.iter().chain(self.overrides.added(g)).enumerate() {
+                    if g == 3 && i < entries.len() {
+                        continue;
+                    }
+                    let Some(entry) = self.overrides.resolve((g, i), original) else {
+                        continue;
+                    };
                     let path = crate::config::identity(&entry.path);
                     if path.is_empty()
                         || (!path.contains(&path_query)
@@ -281,6 +348,56 @@ mod tests {
             path: path.into(),
             alias: alias.into(),
         }
+    }
+
+    #[test]
+    fn search_edits_the_matching_custom_slot_not_the_union_or_active_tab() {
+        let cfg = Config::from_text("[基础配置]\n常用路径开关4=开启");
+        let mut groups = vec![(String::new(), Vec::new()); 6];
+        groups[0].1.push(entry(r"D:\work", ""));
+        groups[5].1.push(entry(r"D:\work", "项目"));
+        crate::availability::populate_all(&mut groups);
+        let mut model = Model::new(&cfg, groups);
+        model.changed("work".into());
+        model.search();
+        let selected = model.item(0).unwrap();
+        assert_eq!(selected.source, Source::Favorite(4));
+        assert_eq!(selected.shown.alias, "项目");
+    }
+
+    #[test]
+    fn local_edits_do_not_change_the_manager_or_the_same_path_in_history() {
+        let cfg = Config::from_text(
+            "[基础配置]\n[分组条目调整]\n当前打开\tD:\\work\tC:\\new\t新名\n全部路径\tD:\\work",
+        );
+        let mut groups = vec![(String::new(), Vec::new()); 5];
+        groups[0].1.push(entry(r"D:\work", ""));
+        groups[2].1.push(entry(r"D:\work", ""));
+        crate::availability::populate_all(&mut groups);
+        let mut model = Model::new(&cfg, groups);
+        assert_eq!(model.active_path(), Some(r"D:\work"));
+        assert_eq!(model.path(), Some(r"C:\new"));
+        assert_eq!(model.item(0).unwrap().original.as_deref(), Some(r"D:\work"));
+        model.active = 3;
+        model.search();
+        assert_eq!(model.len(), 0);
+        model.active = 2;
+        model.search();
+        assert_eq!(model.path(), Some(r"D:\work"));
+    }
+
+    #[test]
+    fn added_current_rows_survive_refresh_without_becoming_the_manager_path() {
+        let cfg = Config::from_text("[基础配置]\n[分组条目调整]\n当前打开\t+\tD:\\extra\t手动添加");
+        let mut groups = vec![(String::new(), vec![]); 5];
+        let mut model = Model::new(&cfg, groups.clone());
+        assert_eq!(model.active_path(), None);
+        assert_eq!(model.get(0).unwrap().alias, "手动添加");
+        groups[0].1.push(entry(r"D:\extra", ""));
+        model.update(&cfg, groups);
+        assert_eq!(model.len(), 1);
+        assert_eq!(model.item(0).unwrap().original, None);
+        assert_eq!(model.active_path(), Some(r"D:\extra"));
     }
 
     #[test]

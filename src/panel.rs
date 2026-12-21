@@ -7,6 +7,7 @@ pub use preview::Preview;
 
 use crate::{
     config::{Config, Entry},
+    items::{custom_slots, Change, Item, Source},
     wide, Groups,
 };
 use anyhow::{ensure, Result};
@@ -47,6 +48,8 @@ use windows_sys::{
     },
 };
 
+const BORDER_TIMER: usize = 0x584a;
+
 #[derive(Debug)]
 pub enum Action {
     Close,
@@ -55,8 +58,8 @@ pub enum Action {
     Copy(String),
     Paste(String),
     Open(String),
-    Add(String),
-    Remove(String),
+    Create(Source),
+    Manage(Item, Change),
     Default(String),
     Block,
     Exclude,
@@ -101,6 +104,7 @@ struct Ui {
     manual_layout: Cell<bool>,
     target_drag: Cell<bool>,
     deferred_paint: Cell<bool>,
+    animating: Cell<bool>,
     follow: Cell<Option<Follow>>,
 }
 
@@ -236,6 +240,7 @@ impl Panel {
                 manual_layout: Cell::new(false),
                 target_drag: Cell::new(false),
                 deferred_paint: Cell::new(false),
+                animating: Cell::new(false),
                 follow: Cell::new(Some(follow)),
             });
             let tip = (!preview).then(|| Tooltip::new(hwnd));
@@ -268,9 +273,8 @@ impl Panel {
         self.ui.hwnd
     }
 
-    pub fn favorite_group(&self) -> Option<usize> {
-        let data = self.ui.data.borrow();
-        (data.query.is_empty() && (data.active == 1 || data.active >= 5)).then_some(data.active)
+    pub fn contains_live(&self, source: Source, path: &str) -> bool {
+        self.ui.data.borrow().has_live_path(source, path)
     }
 
     pub fn focus(&self) {
@@ -298,6 +302,7 @@ impl Panel {
                 "窗口初始高度",
                 "界面风格",
                 "隐藏标题栏",
+                "外框跑马灯",
             ]
             .iter()
             .any(|key| data.cfg.get(key, "") != cfg.get(key, ""))
@@ -488,6 +493,43 @@ impl Ui {
         }
     }
 
+    unsafe fn sync_animation(&self, visible: bool) {
+        let enabled = visible && self.view.borrow().style.marquee;
+        if enabled == self.animating.get() {
+            return;
+        }
+        if enabled {
+            self.animating
+                .set(SetTimer(self.hwnd, BORDER_TIMER, 33, None) != 0);
+        } else {
+            KillTimer(self.hwnd, BORDER_TIMER);
+            self.animating.set(false);
+        }
+    }
+
+    unsafe fn animate(&self) {
+        if !self.animating.get() || self.target_drag.get() {
+            return;
+        }
+        if IsWindowVisible(self.hwnd) == 0 {
+            self.sync_animation(false);
+            return;
+        }
+        let draw = |hwnd, surface: &RefCell<View>| {
+            let dc = GetDC(hwnd);
+            if !dc.is_null() {
+                if let Ok(view) = surface.try_borrow() {
+                    view.paint_border(dc);
+                }
+                ReleaseDC(hwnd, dc);
+            }
+        };
+        draw(self.hwnd, &self.view);
+        if let Some(list) = self.visible_list() {
+            draw(list.hwnd, &list.view);
+        }
+    }
+
     unsafe fn paint(&self, hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
@@ -522,6 +564,8 @@ impl Ui {
                 | Action::Open(_)
                 | Action::More
                 | Action::Settings
+                | Action::Create(_)
+                | Action::Manage(_, Change::Edit)
         ) {
             self.collapse();
         }
@@ -629,6 +673,7 @@ impl Ui {
                     | SWP_NOACTIVATE
                     | SWP_FRAMECHANGED,
             );
+            self.sync_animation(IsWindowVisible(self.hwnd) != 0);
         }
     }
 
@@ -1112,14 +1157,19 @@ impl Ui {
     }
 
     fn context(&self, screen: Option<POINT>) {
-        let pos = if let Some(p) = screen {
+        const COPY: usize = 100;
+        const MOVE: usize = 200;
+        let (pos, row) = if let Some(p) = screen {
             let hwnd = unsafe { WindowFromPoint(p) };
             let local = client(hwnd, p);
             let hit = self.surface(hwnd).borrow().hit(local);
-            if let Hit::Row(row) = hit {
+            let selected = if let Hit::Row(row) = hit {
                 self.select(row);
-            }
-            p
+                Some(row)
+            } else {
+                None
+            };
+            (p, selected)
         } else {
             let e = self.view.borrow().edit();
             let mut p = POINT {
@@ -1129,9 +1179,17 @@ impl Ui {
             unsafe {
                 ClientToScreen(self.hwnd, &mut p);
             }
-            p
+            (p, self.data.borrow().selected.or(Some(0)))
         };
-        let path = self.data.borrow().path().map(str::to_owned);
+        let item = row.and_then(|i| self.data.borrow().item(i));
+        let source = item
+            .as_ref()
+            .map(|item| item.source)
+            .filter(|s| *s != Source::Live("Everything"))
+            .or_else(|| {
+                let data = self.data.borrow();
+                Source::from_index(&data.cfg, data.active, data.groups.len())
+            });
         let menu = unsafe { CreatePopupMenu() };
         if menu.is_null() {
             return;
@@ -1144,15 +1202,45 @@ impl Ui {
                 wide(label).as_ptr(),
             );
         };
-        if path.is_some() {
+        if item.is_some() {
             add(1, "打开(&O)");
             add(2, "打开所在路径");
             add(3, "复制到剪贴板(&C)\tCtrl+C");
             add(4, "直接复制粘贴(&V)");
             add(0, "");
             add(5, "设为默认路径(&D)");
-            add(6, "添加到常用(&A)");
-            add(7, "从常用中移除(&R)");
+            add(0, "");
+        }
+        if source.is_some() {
+            add(15, "增加(&A)");
+        }
+        if let Some(selected) = &item {
+            add(7, "编辑(&E)");
+            let data = self.data.borrow();
+            for (base, title) in [(COPY, "复制到分组"), (MOVE, "移动到分组")] {
+                unsafe {
+                    let sub = CreatePopupMenu();
+                    if sub.is_null() {
+                        continue;
+                    }
+                    for slot in std::iter::once(0).chain(custom_slots(&data.cfg)) {
+                        let group = Source::Favorite(slot);
+                        let label = group.name(&data.cfg).replace('&', "&&");
+                        let flags = if group == selected.source {
+                            MF_GRAYED | MF_CHECKED
+                        } else {
+                            MF_STRING
+                        };
+                        AppendMenuW(sub, flags, base + slot, wide(&label).as_ptr());
+                    }
+                    if AppendMenuW(menu, MF_POPUP, sub as usize, wide(title).as_ptr()) == 0 {
+                        DestroyMenu(sub);
+                    }
+                }
+            }
+            add(6, "本分组移除(&R)");
+        }
+        if source.is_some() {
             add(0, "");
         }
         if !self.global {
@@ -1165,7 +1253,13 @@ impl Ui {
         add(12, "设置(&S)");
         add(13, "更多功能");
         add(14, "关闭\tEsc");
+        self.pending_hover.set(None);
         let command = unsafe {
+            SetForegroundWindow(self.hwnd);
+            self.sync_hover_enter();
+            if let Some(list) = self.visible_list() {
+                list.bind_escape(self.hwnd, false);
+            }
             let id = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
@@ -1179,16 +1273,30 @@ impl Ui {
             id
         };
         let action = match command {
-            1..=7 => {
-                let Some(path) = path else { return };
+            1..=5 => {
+                let Some(Item {
+                    shown: Entry { path, .. },
+                    ..
+                }) = item
+                else {
+                    return;
+                };
                 match command {
                     1 | 2 => Action::Open(path),
                     3 => Action::Copy(path),
                     4 => Action::Paste(path),
-                    5 => Action::Default(path),
-                    6 => Action::Add(path),
-                    _ => Action::Remove(path),
+                    _ => Action::Default(path),
                 }
+            }
+            6 | 7 | 100..=105 | 200..=205 => {
+                let Some(item) = item else { return };
+                let op = match command as usize {
+                    6 => Change::Remove,
+                    7 => Change::Edit,
+                    n if n >= MOVE => Change::Move(n - MOVE),
+                    n => Change::Copy(n - COPY),
+                };
+                Action::Manage(item, op)
             }
             8 => Action::Include,
             9 => Action::Exclude,
@@ -1197,6 +1305,10 @@ impl Ui {
             12 => Action::Settings,
             13 => Action::More,
             14 => Action::Close,
+            15 => {
+                let Some(source) = source else { return };
+                Action::Create(source)
+            }
             _ => return,
         };
         self.push(action);
@@ -1211,6 +1323,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     Rc::increment_strong_count(raw);
     let ui = Rc::from_raw(raw);
     if msg == WM_NCDESTROY {
+        ui.sync_animation(false);
         if ui.hover_enter.replace(false) {
             UnregisterHotKey(hwnd, 1);
         }
@@ -1252,10 +1365,21 @@ unsafe fn panel_message(ui: &Ui, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         WM_ERASEBKGND => return 1,
         WM_SIZE => ui.resize(),
         WM_MOVE => ui.place_list(),
-        WM_SHOWWINDOW if w == 0 => {
-            ui.collapse();
+        WM_SHOWWINDOW => {
+            if w == 0 {
+                ui.collapse();
+            }
+            ui.sync_animation(w != 0);
             return DefWindowProcW(hwnd, msg, w, l);
         }
+        WM_WINDOWPOSCHANGED => {
+            let flags = (*(l as *const WINDOWPOS)).flags;
+            if flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW) != 0 {
+                ui.sync_animation(flags & SWP_SHOWWINDOW != 0);
+            }
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        WM_TIMER if w == BORDER_TIMER => ui.animate(),
         WM_ACTIVATE if w & 0xffff == WA_INACTIVE as usize => {
             ui.collapse();
             return DefWindowProcW(hwnd, msg, w, l);

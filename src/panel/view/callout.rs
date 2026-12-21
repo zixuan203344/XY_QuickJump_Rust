@@ -110,6 +110,10 @@ impl Drop for Callout {
 }
 
 impl Callout {
+    pub(super) fn region(&self, inset: i32) -> HRGN {
+        self.shape.region(inset)
+    }
+
     pub(super) fn body(&self) -> Area {
         self.shape.body()
     }
@@ -161,6 +165,8 @@ impl View {
             return None;
         }
         self.callout = Some(Callout { shape, inner });
+        // A direction change can move the pointer without changing the size.
+        self.marquee = None;
         self.resize(shape.width, shape.height);
         Some(outer)
     }

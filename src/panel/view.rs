@@ -1,5 +1,6 @@
 mod callout;
 mod ink;
+mod marquee;
 
 use super::*;
 use crate::palette::{self, mix};
@@ -12,6 +13,7 @@ fn color(text: &str, fallback: u32) -> u32 {
 #[derive(PartialEq, Eq)]
 pub(super) struct Style {
     pub modern: bool,
+    pub marquee: bool,
     pub caption: bool,
     pub dark: bool,
     pub alpha: u8,
@@ -57,6 +59,7 @@ impl Style {
         };
         Self {
             modern,
+            marquee: cfg.on("外框跑马灯", false),
             dark,
             alpha,
             fg,
@@ -85,8 +88,14 @@ impl Style {
         (n * self.dpi as i32 + 48) / 96
     }
 
+    // DWM owns a native caption. Draw the caption ourselves while animating
+    // so the border also runs above it, without a second overlay window.
+    pub fn custom_frame(&self) -> bool {
+        self.modern || self.marquee
+    }
+
     pub fn flags(&self) -> u32 {
-        let frame = if self.modern {
+        let frame = if self.custom_frame() {
             0
         } else if self.caption {
             WS_THICKFRAME | WS_CAPTION | WS_SYSMENU
@@ -494,6 +503,7 @@ pub(super) struct View {
     pub style: Style,
     mode: Mode,
     callout: Option<callout::Callout>,
+    marquee: Option<marquee::Marquee>,
     pub expanded: bool,
     has_active_path: bool,
     search_status: bool,
@@ -547,10 +557,11 @@ impl View {
         Self {
             mode,
             callout: None,
+            marquee: None,
             expanded: false,
             has_active_path: false,
             search_status: false,
-            mark: (mode == Mode::Panel && style.modern && style.caption)
+            mark: (mode == Mode::Panel && style.custom_frame() && style.caption)
                 .then(|| crate::icon::Icon::load(style.px(24))),
             style,
             canvas,
@@ -615,8 +626,8 @@ impl View {
                 self.row_height() + self.footer_height() + 2 * s.px(5) + callout::arrow_height(s),
             );
         }
-        let lines = if s.modern {
-            4 + s.caption as i32 + s.names as i32
+        let lines = if s.custom_frame() {
+            4 + s.caption as i32 + (s.modern && s.names) as i32
         } else {
             3
         };
@@ -734,8 +745,14 @@ impl View {
         let s = &self.style;
         let px = |n| s.px(n);
         let w = l.screen.w;
-        let pad = px(if s.modern { 10 } else { 3 });
-        let head = if s.modern && s.caption {
+        let pad = px(if s.modern {
+            10
+        } else if s.marquee {
+            6
+        } else {
+            3
+        });
+        let head = if s.custom_frame() && s.caption {
             self.line + px(20)
         } else {
             0
@@ -774,6 +791,10 @@ impl View {
     }
 
     pub fn resize(&mut self, w: i32, h: i32) {
+        let old = self.layout.screen;
+        if self.style.marquee && (self.marquee.is_none() || old.w != w || old.h != h) {
+            self.marquee = marquee::Marquee::new(&self.style, w, h, self.callout.as_ref());
+        }
         self.ink.invalidate(0);
         let mut l = Layout {
             screen: Area::new(0, 0, w, h),
@@ -954,7 +975,7 @@ impl View {
             return None;
         }
         let l = &self.layout;
-        if self.style.modern {
+        if self.style.custom_frame() {
             let edge = self.style.px(5);
             let left = p.x < edge;
             let top = p.y < edge;
@@ -981,6 +1002,12 @@ impl View {
         None
     }
 
+    pub(super) fn paint_border(&self, dc: HDC) {
+        if let Some(border) = &self.marquee {
+            border.paint(dc, self.layout.screen);
+        }
+    }
+
     pub fn paint(&mut self, dc: HDC, data: &Model, edit_focus: bool, global: bool, preview: bool) {
         let s = &self.style;
         let l = &self.layout;
@@ -1003,6 +1030,7 @@ impl View {
         if !self.is_toolbar() {
             self.paint_list(data, global, preview, radius);
         }
+        self.paint_border(self.canvas.dc);
         unsafe {
             BitBlt(dc, 0, 0, w, h, self.canvas.dc, 0, 0, SRCCOPY);
         }

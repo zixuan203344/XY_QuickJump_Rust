@@ -6,6 +6,8 @@ use windows_sys::Win32::{
     Globalization::*, Storage::FileSystem::*, UI::Input::KeyboardAndMouse::*,
 };
 
+mod favorites;
+
 const BASE: &str = "基础配置";
 const DEFAULT: &str = include_str!("../assets/default.ini");
 const CONFIG: &str = "个人配置.ini";
@@ -251,26 +253,6 @@ impl Config {
         lines.extend(self.lines("常用路径").map(String::from));
         self.set_lines("常用路径", &lines);
     }
-    pub fn remove_common(&mut self, path: &str, exe: &str, group: Option<usize>) {
-        let clean = self.on("替换双斜杠单反斜杠双引号", false);
-        let id = identity(path);
-        for index in group.unwrap_or(0)..=group.unwrap_or(5) {
-            let section = if index == 0 {
-                "常用路径".to_owned()
-            } else {
-                format!("常用路径{index}")
-            };
-            let mut lines: Vec<_> = self.lines(&section).map(String::from).collect();
-            let len = lines.len();
-            let matches = |line: &String| {
-                parse_entry(line, exe, clean).is_some_and(|e| identity(&e.path) == id)
-            };
-            lines.retain(|line| !matches(line));
-            if lines.len() != len {
-                self.set_lines(&section, &lines);
-            }
-        }
-    }
 }
 
 pub fn folder(id: &windows::core::GUID) -> Option<String> {
@@ -360,8 +342,8 @@ impl Entry {
         }
     }
 }
-fn parse_entry(line: &str, exe: &str, clean: bool) -> Option<Entry> {
-    let line = if line
+fn entry_parts<'a>(line: &'a str, exe: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    let (prefix, line) = if line
         .get(..8)
         .is_some_and(|s| s.eq_ignore_ascii_case("ahk_exe "))
     {
@@ -369,15 +351,20 @@ fn parse_entry(line: &str, exe: &str, clean: bool) -> Option<Entry> {
         if !filter.trim().eq_ignore_ascii_case(exe) {
             return None;
         }
-        path.trim()
+        let body = path.trim_start();
+        (&line[..line.len() - body.len()], body)
     } else {
-        line
+        ("", line)
     };
     let (raw, alias) = line
         .rsplit_once('?')
         .filter(|(p, _)| *p != r"\\" && !line.contains("://"))
         .unwrap_or((line, ""));
-    let mut path = expand(raw.trim());
+    Some((prefix, raw.trim(), alias.trim()))
+}
+fn parse_entry(line: &str, exe: &str, clean: bool) -> Option<Entry> {
+    let (_, raw, alias) = entry_parts(line, exe)?;
+    let mut path = expand(raw);
     if clean && !path.contains("://") {
         path = path.replace('"', "").replace('/', r"\");
         let unc = path.starts_with(r"\\");
@@ -395,7 +382,7 @@ fn parse_entry(line: &str, exe: &str, clean: bool) -> Option<Entry> {
     }
     (!path.is_empty()).then(|| Entry {
         path,
-        alias: alias.trim().to_owned(),
+        alias: alias.to_owned(),
     })
 }
 pub fn identity(s: &str) -> String {
@@ -430,6 +417,9 @@ fn recent(path: &str, old: Vec<Entry>, limit: usize) -> Vec<Entry> {
 pub fn record(path: &str, cfg: &Config) -> io::Result<()> {
     let limit = cfg.num("历史跳转保留数", 5).max(0) as usize;
     let rows = recent(path, history()?, limit);
+    save_history(&rows)
+}
+pub(crate) fn save_history(rows: &[Entry]) -> io::Result<()> {
     fs::create_dir_all(home().join("ICO"))?;
     replace(
         &home().join(HISTORY),
@@ -506,14 +496,12 @@ mod tests {
     #[test]
     fn scoped_paths_and_comments() {
         let mut c=Config::from_text("[常用路径]\n;说明\nahk_exe QQ.exe=D:\\a=b?文档\nahk_exe Other.exe=D:\\a=b\n[基础配置]\n未知=保留\n空=\n");
-        assert_eq!(
-            c.common("常用路径", "qq.EXE"),
-            [Entry {
-                path: r"D:\a=b".into(),
-                alias: "文档".into()
-            }]
-        );
-        c.remove_common(r"d:\A=B\", "qq.exe", None);
+        let shown = Entry {
+            path: r"D:\a=b".into(),
+            alias: "文档".into(),
+        };
+        assert_eq!(c.common("常用路径", "qq.EXE"), std::slice::from_ref(&shown));
+        c.change_favorite(0, "qq.exe", &shown, None).unwrap();
         c.set("默认路径", r"C:\");
         assert_eq!(
             c.lines("常用路径").collect::<Vec<_>>(),
