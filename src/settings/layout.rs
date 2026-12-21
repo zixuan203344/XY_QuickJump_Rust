@@ -113,7 +113,7 @@ impl Space {
                 (Page::About, 120..=166) => &[550],
                 (Page::About, 248 | 254) => &[370],
                 (Page::Search, 108..=112) => &[500],
-                (Page::General, 74) | (Page::Jump, 42..=46) => &[320, 520, 680],
+                (Page::General, 74 | 105 | 109) | (Page::Jump, 42..=46) => &[320, 520, 680],
                 _ => &[370, 615],
             };
             stretch(&mut left, &mut width, x, w, dx, columns);

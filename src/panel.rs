@@ -291,6 +291,12 @@ impl Panel {
         self.ui.resize();
     }
 
+    pub(crate) fn update_current(&mut self, entries: &[Entry]) {
+        if self.ui.data.borrow_mut().update_current(entries) {
+            self.ui.refresh(false);
+        }
+    }
+
     pub fn update(&mut self, cfg: &Config, groups: Groups) {
         let reposition = {
             let data = self.ui.data.borrow();

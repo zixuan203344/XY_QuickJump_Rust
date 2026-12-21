@@ -295,6 +295,10 @@ impl Directory {
         Ok(Self { original, unc })
     }
 
+    pub fn original(&self) -> &str {
+        &self.original
+    }
+
     pub(crate) fn navigation(&self) -> &str {
         self.unc.as_deref().unwrap_or(&self.original)
     }

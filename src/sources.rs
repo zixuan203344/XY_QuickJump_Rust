@@ -2,9 +2,12 @@
 mod clipboard;
 mod double_cmd;
 pub mod everything;
+mod live;
 mod opus;
 mod recent;
 
+use live::collect_paths;
+pub(crate) use live::Watch;
 pub use opus::favorites;
 pub use recent::{Lookup, RecentManager};
 
@@ -139,39 +142,6 @@ fn windows(parent: HWND) -> Vec<HWND> {
 
 pub fn opened(cfg: &Config) -> Vec<String> {
     collect_paths(cfg, false)
-}
-
-fn collect_paths(cfg: &Config, first_only: bool) -> Vec<String> {
-    let mut buffer = vec![0u16; 32768];
-    let mut managers: Vec<_> = windows(null_mut())
-        .into_iter()
-        .filter_map(|h| identify(h, &mut buffer))
-        .collect();
-    if managers.iter().any(|w| w.manager == Manager::Explorer) {
-        explorer(&mut managers, false);
-    }
-    let mut exported_opus = Vec::new();
-    for win in &mut managers {
-        if pid(win.hwnd) != win.pid {
-            continue;
-        }
-        // /info 一次导出同进程的全部 Lister。
-        if win.manager == Manager::Opus && exported_opus.contains(&win.pid) {
-            continue;
-        }
-        if win.manager != Manager::Explorer {
-            win.paths = other_paths(win, cfg, &mut buffer);
-        }
-        if !win.paths.is_empty() {
-            if first_only {
-                return std::mem::take(&mut win.paths);
-            }
-            if win.manager == Manager::Opus {
-                exported_opus.push(win.pid);
-            }
-        }
-    }
-    managers.into_iter().flat_map(|w| w.paths).collect()
 }
 
 fn other_paths(win: &Window, cfg: &Config, buffer: &mut [u16]) -> Vec<String> {

@@ -54,6 +54,7 @@ pub const CORE_PAUSE: u32 = WM_APP + 16;
 pub const CORE_RESUME: u32 = WM_APP + 17;
 pub const CHECK_UPDATE: u32 = WM_APP + 18;
 pub const INSTALL_UPDATE: u32 = WM_APP + 19;
+pub const MANUAL_CHOICE: u32 = WM_APP + 20;
 pub fn window(class: &str) -> HWND {
     unsafe { FindWindowW(wide(class).as_ptr(), std::ptr::null()) }
 }

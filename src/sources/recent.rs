@@ -136,6 +136,7 @@ impl Hint {
 #[derive(Default)]
 pub struct RecentManager {
     last: Option<Source>,
+    visit: Option<Instant>,
     path: Option<String>,
     focused: Option<(Hint, Instant)>,
     refresh: Option<Instant>,
@@ -144,6 +145,12 @@ pub struct RecentManager {
 }
 
 impl RecentManager {
+    // Only a real manager activation can arm another navigation. Sampling,
+    // directory enumeration and ordinary application switches are not visits.
+    pub fn visit(&self) -> Option<Instant> {
+        self.visit
+    }
+
     pub fn foreground(&mut self, target: Option<&Target>) {
         self.lookup = None;
         let now = Instant::now();
@@ -154,6 +161,7 @@ impl RecentManager {
         let Some(source) = target.and_then(Source::read) else {
             return;
         };
+        self.visit = Some(now);
         if self.last != Some(source) {
             self.last = Some(source);
             self.path = None;

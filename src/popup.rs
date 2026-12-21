@@ -207,6 +207,7 @@ pub struct PopupHost {
     modified: Option<SystemTime>,
     stored: bool,
     panels: Vec<Session>,
+    folders: Option<sources::Watch>,
     availability: Option<availability::Availability>,
     waiting_menu: Option<WaitingMenu>,
     pending_action: Option<PendingAction>,
@@ -267,6 +268,7 @@ impl PopupHost {
             modified: stamp(),
             stored: false,
             panels: vec![],
+            folders: None,
             availability: None,
             waiting_menu: None,
             pending_action: None,
@@ -277,11 +279,34 @@ impl PopupHost {
             quit: false,
         }
     }
-    fn refresh(&mut self) {
+    fn update_current(&mut self, opened: &[String]) {
         if self.panels.is_empty() {
             return;
         }
-        let opened = sources::opened(&self.cfg);
+        let entries = unique(opened.iter().cloned().map(Entry::plain));
+        for session in &mut self.panels {
+            // A late availability result must not restore the old manager list.
+            if let Some(pending) = &mut session.pending {
+                pending[0].1.clone_from(&entries);
+            }
+            session.view.update_current(&entries);
+        }
+    }
+
+    fn panel_paths(&mut self) -> Vec<String> {
+        let opened = sources::Watch::open(&self.cfg, &mut self.folders);
+        if self.folders.is_some() {
+            self.update_current(&opened);
+        }
+        opened
+    }
+
+    fn refresh(&mut self) {
+        self.folders = None;
+        if self.panels.is_empty() {
+            return;
+        }
+        let opened = sources::Watch::open(&self.cfg, &mut self.folders);
         for p in &mut self.panels {
             let (rows, pending) = filter_catalog(
                 &mut self.availability,
@@ -381,11 +406,8 @@ impl PopupHost {
             }
             return Ok(());
         }
-        let rows = catalog(
-            &self.cfg,
-            &t.exe,
-            opened.unwrap_or_else(|| sources::opened(&self.cfg)),
-        );
+        let opened = opened.unwrap_or_else(|| self.panel_paths());
+        let rows = catalog(&self.cfg, &t.exe, opened);
         let (rows, pending) = filter_catalog(&mut self.availability, &self.cfg, rows);
         let view = Panel::new(t.hwnd, global, &self.cfg, rows)?;
         if focus {
@@ -404,9 +426,13 @@ impl PopupHost {
         let target = || target.ok_or_else(|| anyhow::anyhow!("没有可用的目标窗口"));
         match cmd {
             Choose(path) if !global => {
+                let picker = target()?;
+                // A panel selection can itself reactivate its owner. It takes
+                // precedence over any pending follow-on-return operation.
+                control(crate::MANUAL_CHOICE, picker.hwnd as usize);
                 self.pending_action = Some(PendingAction {
                     task: PathTask::resolve(path, self.cfg.on("不存在时新建", false))?,
-                    target: Some(target()?.clone()),
+                    target: Some(picker.clone()),
                     focus: unsafe { GetForegroundWindow() },
                 });
             }
@@ -482,6 +508,7 @@ impl PopupHost {
                 if self.paused {
                     self.pending_action = None;
                     self.waiting_menu = None;
+                    self.folders = None;
                     self.panels.clear();
                 } else {
                     self.restore()?;
@@ -586,7 +613,11 @@ impl PopupHost {
             0 => {
                 let menu = self.cfg.on("自动弹出菜单", false);
                 let panel = self.cfg.on("自动弹出常驻窗口", true);
-                let opened = sources::opened(&self.cfg);
+                let opened = if panel {
+                    self.panel_paths()
+                } else {
+                    sources::opened(&self.cfg)
+                };
                 if !t.valid() || unsafe { GetForegroundWindow() } != hwnd {
                     // The GUI may have lost focus while reading a file manager.
                     // Release only this window's automatic notification.
@@ -839,6 +870,11 @@ impl PopupHost {
             return Ok(());
         }
         self.poll_paths()?;
+        if self.panels.is_empty() {
+            self.folders = None;
+        } else if let Some(opened) = self.folders.as_ref().and_then(sources::Watch::changed) {
+            self.update_current(&opened);
+        }
         for SearchResponse {
             id,
             query,

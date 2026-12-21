@@ -69,24 +69,28 @@ impl Form {
                     [530, 74, 197],
                 )?;
 
-                self.section("文件对话框快捷键", 112)?;
-                self.shortcut(cfg, 0, "呼出菜单", 141)?;
-                self.shortcut(cfg, 1, "一键跳转", 174)?;
-                self.shortcut(cfg, 2, "呼出跟随窗口", 207)?;
+                self.check(cfg, "列表自动刷新", "列表自动刷新", true, [176, 105, 138])?;
+                self.check(cfg, "自动跳转目录", "自动跳转目录", true, [330, 105, 132])?;
+                self.label("切回选择器时跟随新的活动目录。", [470, 109, 257, 22])?;
 
-                self.section("全局快捷键", 246)?;
-                self.shortcut(cfg, 3, "呼出菜单", 275)?;
-                self.shortcut(cfg, 4, "呼出跟随窗口", 308)?;
+                self.section("文件对话框快捷键", 137)?;
+                self.shortcut(cfg, 0, "呼出菜单", 164)?;
+                self.shortcut(cfg, 1, "一键跳转", 195)?;
+                self.shortcut(cfg, 2, "呼出跟随窗口", 226)?;
+
+                self.section("全局快捷键", 259)?;
+                self.shortcut(cfg, 3, "呼出菜单", 286)?;
+                self.shortcut(cfg, 4, "呼出跟随窗口", 317)?;
                 self.choice(
                     cfg,
                     "全局性菜单项功能",
                     "选择路径后",
                     &["复制到剪切板", "直接打开"],
-                    [176, 341, 551],
+                    [176, 348, 551],
                 )?;
                 self.label(
                     "点击「录制」后按组合键，Esc 取消，清空停用。也可输入 ^g（Ctrl+G）。",
-                    [176, 378, 551, 24],
+                    [176, 382, 551, 24],
                 )?;
             }
             Page::Jump => {
@@ -117,7 +121,7 @@ impl Form {
                     [520, 72, 207],
                 )?;
                 self.label(
-                    "文件管理器模式支持 Explorer 和 Directory Opus。跳转后请自行选择文件。",
+                    "支持 Explorer 和 Directory Opus。切回时是否跟随可在「常规与快捷键」设置。",
                     [176, 106, 551, 22],
                 )?;
                 self.caption("默认路径", 176, 132, 112)?;

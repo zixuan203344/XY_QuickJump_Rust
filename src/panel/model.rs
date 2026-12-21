@@ -186,6 +186,23 @@ impl Model {
             .map(|entry| entry.path.as_str())
     }
 
+    // Update only the dynamic group and its derived union. Do not reset the
+    // active tab, pending search, Everything response or keyboard selection.
+    pub(super) fn update_current(&mut self, entries: &[Entry]) -> bool {
+        if self.groups[0].1 == entries {
+            return false;
+        }
+        let keep = self
+            .selected
+            .and_then(|i| self.get(i))
+            .map(|e| e.path.clone());
+        entries.clone_into(&mut self.groups[0].1);
+        crate::availability::populate_all(&mut self.groups);
+        self.overrides = Overrides::load(&self.cfg, &self.groups, &self.external);
+        self.filter(keep.as_deref());
+        true
+    }
+
     pub fn update(&mut self, cfg: &Config, groups: Groups) {
         let keep = self
             .selected
@@ -398,6 +415,38 @@ mod tests {
         assert_eq!(model.len(), 1);
         assert_eq!(model.item(0).unwrap().original, None);
         assert_eq!(model.active_path(), Some(r"D:\extra"));
+    }
+
+    #[test]
+    fn live_refresh_reorders_current_and_union_without_stealing_a_selection_or_search() {
+        let cfg = Config::from_text("[基础配置]\n启用ev进行搜索=关闭");
+        let mut groups = vec![(String::new(), Vec::new()); 5];
+        groups[0] = (
+            "当前打开".into(),
+            vec![entry(r"D:\keep", ""), entry(r"D:\closed", "")],
+        );
+        groups[1] = ("常用路径".into(), vec![entry(r"D:\favorite", "")]);
+        let mut model = Model::new(&cfg, groups);
+        model.selected = Some(0);
+        let incoming = [entry(r"D:\new", ""), entry(r"D:\keep", "")];
+        assert!(model.update_current(&incoming));
+        assert_eq!(model.active_path(), Some(r"D:\new"));
+        assert_eq!(model.selected, Some(1));
+        assert_eq!(model.path(), Some(r"D:\keep"));
+        assert!(!model.update_current(&incoming));
+        model.active = 3;
+        model.changed("new".into());
+        model.search();
+        assert_eq!(model.len(), 1);
+        model.update_current(&[entry(r"D:\other", "")]);
+        assert_eq!(model.active, 3);
+        assert_eq!(model.query, "new");
+        assert_eq!(model.len(), 0);
+        model.changed(String::new());
+        model.search();
+        assert_eq!(model.get(0).unwrap().path, r"D:\other");
+        assert_eq!(model.get(1).unwrap().path, r"D:\favorite");
+        assert_eq!(model.len(), 2);
     }
 
     #[test]

@@ -54,6 +54,44 @@ fn lifecycle(event: &str) {
     }
 }
 
+// Opening the panel/menu is a once-per-picker action. Following a new
+// manager visit is independent, and must never re-open a dismissed panel.
+#[derive(Default)]
+struct Picker {
+    pid: u32,
+    visit: Option<Instant>,
+    directory: Option<String>,
+}
+
+impl Picker {
+    fn follow(&self, visit: Option<Instant>, enabled: bool) -> bool {
+        enabled && visit.is_some() && visit != self.visit
+    }
+
+    fn same_folder(&self, path: &str) -> bool {
+        self.directory
+            .as_ref()
+            .is_some_and(|old| *old == config::identity(path))
+    }
+}
+
+fn ready_to_follow(hwnd: HWND) -> bool {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // Foreground can change before focus has returned. Sending the address
+    // mnemonic while a system menu owns keyboard input loses the navigation.
+    unsafe {
+        GetGUIThreadInfo(0, &mut info) != 0
+            && info.hwndActive == hwnd
+            && !info.hwndFocus.is_null()
+            && info.flags
+                & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE)
+                == 0
+    }
+}
+
 struct Monitor {
     hwnd: HWND,
     gui: HWND,
@@ -69,7 +107,7 @@ struct Monitor {
     user_paused: bool,
     update: Option<update::Task>,
     update_status: &'static str,
-    seen: HashMap<HWND, u32>,
+    seen: HashMap<HWND, Picker>,
     recent: Option<sources::RecentManager>,
     manual: Option<sources::Lookup>,
     pending: Option<(bool, PathTask)>,
@@ -291,6 +329,20 @@ impl Monitor {
             notice::show(why, true);
         }
     }
+    fn manual_choice(&mut self, hwnd: HWND, pid: u32) {
+        let visit = self.recent.as_ref().and_then(sources::RecentManager::visit);
+        let picker = self.seen.entry(hwnd).or_default();
+        if picker.pid != pid {
+            *picker = Picker {
+                pid,
+                ..Default::default()
+            };
+        }
+        picker.visit = visit;
+        if self.foreground == hwnd {
+            self.pending.take_if(|(automatic, _)| *automatic);
+        }
+    }
     fn hotkey(&mut self, id: usize) -> Result<()> {
         let Some(t) = &self.active else { return Ok(()) };
         if self.paused
@@ -303,16 +355,16 @@ impl Monitor {
         }
         // Opening a panel or menu manually can precede the automatic delay.
         // Do not navigate a second time when focus returns to the picker.
+        let hwnd = t.hwnd;
         if self.local {
-            self.seen.insert(t.hwnd, t.pid);
-            self.pending.take_if(|(automatic, _)| *automatic);
+            self.manual_choice(hwnd, t.pid);
         }
         if id == 2 {
             self.pending = None;
             self.manual = Some(sources::Lookup::opened(&self.cfg)?);
             return Ok(());
         }
-        self.send(id, t.hwnd)
+        self.send(id, hwnd)
     }
     fn tick(&mut self) -> Result<()> {
         if !self.gui.is_null() && unsafe { IsWindow(self.gui) } == 0 {
@@ -343,13 +395,30 @@ impl Monitor {
             let mut popup = PopupHost::background(self.hwnd, self.cfg.clone());
             popup.restore()?;
             // Restoring a picker is not a new open: don't navigate or count twice.
-            self.seen.extend(popup.restored_targets());
+            let visit = self.recent.as_ref().and_then(sources::RecentManager::visit);
+            for (hwnd, pid) in popup.restored_targets() {
+                self.seen.entry(hwnd).or_insert(Picker {
+                    pid,
+                    visit,
+                    directory: None,
+                });
+            }
             self.popup = Some(popup);
         }
         if let Some(popup) = &mut self.popup {
             popup.tick()?;
         }
-        let hwnd = unsafe { GetForegroundWindow() };
+        // The shell can own foreground for seconds before it actually shows
+        // the picker. Start detection and the user's delay at visibility, not
+        // while its controls are still being constructed.
+        let hwnd = unsafe {
+            let foreground = GetForegroundWindow();
+            if IsWindowVisible(foreground) != 0 {
+                foreground
+            } else {
+                null_mut()
+            }
+        };
         let changed = self.foreground != hwnd;
         if changed {
             self.reset();
@@ -412,6 +481,14 @@ impl Monitor {
             if !t.valid() || unsafe { GetForegroundWindow() } != hwnd {
                 return Ok(());
             }
+            let directory = if automatic && self.recent.is_some() {
+                result
+                    .as_ref()
+                    .ok()
+                    .map(|folder| config::identity(folder.original()))
+            } else {
+                None
+            };
             let result = result
                 .inspect_err(|e| dialog::resolution_failed(t, e))
                 .and_then(|path| jump(t, &path, &self.cfg));
@@ -421,18 +498,25 @@ impl Monitor {
             }
             if let Err(e) = result {
                 self.error(&format!("自动跳转失败：{e:#}"));
+                return self.finish_auto(hwnd, t.pid, None);
             }
-            return self.finish_auto(hwnd, t.pid);
+            return self.finish_auto(hwnd, t.pid, directory);
         }
-        if !self.local
-            || self.auto_excluded
-            || self.seen.get(&hwnd) == Some(&t.pid)
+        if !self.local || self.auto_excluded {
+            return Ok(());
+        }
+        let visit = self.recent.as_ref().and_then(sources::RecentManager::visit);
+        let previous = self.seen.get(&hwnd).filter(|s| s.pid == t.pid);
+        if previous.is_some_and(|s| !s.follow(visit, self.cfg.on("自动跳转目录", true)))
             || self.since.elapsed()
                 < Duration::from_millis(self.cfg.num("延迟自动弹出时间", 100).clamp(0, 60000) as u64)
         {
             return Ok(());
         }
         let path = if let Some(recent) = &mut self.recent {
+            if t.class == "#32770" && !ready_to_follow(hwnd) {
+                return Ok(());
+            }
             match recent.automatic(&self.cfg) {
                 Ok(Poll::Pending) => return Ok(()),
                 Ok(Poll::Ready(path)) => path,
@@ -448,6 +532,9 @@ impl Monitor {
             return Ok(());
         }
         if let Some(path) = path {
+            if previous.is_some_and(|s| s.same_folder(&path)) {
+                return self.finish_auto(hwnd, t.pid, None);
+            }
             // A remembered folder can disappear; it is never a creation request.
             let create = self.recent.is_none() && self.cfg.on("不存在时新建", false);
             match PathTask::resolve(path, create) {
@@ -458,16 +545,31 @@ impl Monitor {
                 Err(e) => self.error(&e.to_string()),
             }
         }
-        self.finish_auto(hwnd, t.pid)
+        self.finish_auto(hwnd, t.pid, None)
     }
 
-    fn finish_auto(&mut self, hwnd: HWND, pid: u32) -> Result<()> {
+    fn finish_auto(&mut self, hwnd: HWND, pid: u32, directory: Option<String>) -> Result<()> {
         // A focus change during source discovery, metadata or navigation must
         // not consume a window's one automatic action.
         if unsafe { GetForegroundWindow() } != hwnd {
             return Ok(());
         }
-        self.seen.insert(hwnd, pid);
+        let visit = self.recent.as_ref().and_then(sources::RecentManager::visit);
+        if let Some(prev) = self.seen.get_mut(&hwnd).filter(|s| s.pid == pid) {
+            prev.visit = visit;
+            if directory.is_some() {
+                prev.directory = directory;
+            }
+            return Ok(());
+        }
+        self.seen.insert(
+            hwnd,
+            Picker {
+                pid,
+                visit,
+                directory,
+            },
+        );
         if self.cfg.on("自动弹出常驻窗口", true) || self.cfg.on("自动弹出菜单", false)
         {
             self.send(0, hwnd)?;
@@ -558,6 +660,13 @@ impl Monitor {
                     CORE_PAUSE | CORE_RESUME => self.set_paused(msg.message == CORE_PAUSE),
                     CHECK_UPDATE | INSTALL_UPDATE => {
                         self.start_update(msg.message == INSTALL_UPDATE)
+                    }
+                    MANUAL_CHOICE => {
+                        let hwnd = msg.wParam as HWND;
+                        if let Some(t) = Target::read(hwnd) {
+                            self.manual_choice(hwnd, t.pid);
+                        }
+                        Ok(())
                     }
                     REARM => {
                         self.seen.remove(&(msg.wParam as HWND));
@@ -735,6 +844,30 @@ fn run() -> Result<()> {
         result.map(|_| ())
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reactivation_requires_a_new_manager_visit_for_this_picker() {
+        let first = Instant::now();
+        let next = first + Duration::from_secs(1);
+        let mut picker = Picker {
+            pid: 1,
+            visit: Some(first),
+            directory: Some(config::identity(r"D:\Source\")),
+        };
+        assert!(!picker.follow(None, true));
+        assert!(!picker.follow(Some(first), true));
+        assert!(!picker.follow(Some(next), false));
+        assert!(picker.follow(Some(next), true));
+        assert!(picker.same_folder("d:/source"));
+        assert!(!picker.same_folder(r"D:\Source\child"));
+        picker.visit = Some(next);
+        assert!(!picker.follow(Some(next), true));
+    }
+}
+
 fn main() {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(update::MODE)) {
         if update::apply().is_err() {
