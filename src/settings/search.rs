@@ -181,6 +181,7 @@ impl Form {
         // Focus the choice that enables an inactive setting.
         let target = if IsWindowEnabled(target) == 0 {
             match hit.page {
+                Page::Appearance if hit.key.starts_with("彩虹外框") => self.input("彩虹外框"),
                 Page::Appearance => self.input("界面风格"),
                 Page::Panel => self.input("窗口位置"),
                 _ => target,
@@ -410,7 +411,9 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
             ("窗口字体大小", "字号", "文字大小"),
             ("现代UI透明度", "现代透明度", "不透明"),
             ("窗口透明度", "经典透明度", "不透明"),
-            ("外框跑马灯", "外框跑马灯", "边框 外轮廓 流动 彩虹 动画 渐变 灯效"),
+            ("彩虹外框", "彩虹外框", "外框跑马灯 边框 外轮廓 流动 动画 渐变 灯效"),
+            ("彩虹外框速度", "彩虹外框速度", "跑马灯 边框 流速 动画 快慢"),
+            ("彩虹外框粗细", "彩虹外框粗细", "跑马灯 边框 宽度 线宽 厚度 像素"),
         ],
         Page::Buttons => &[
             (

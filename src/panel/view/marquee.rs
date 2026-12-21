@@ -3,7 +3,8 @@ use std::sync::LazyLock;
 
 // One phase for all surfaces, including a list opened partway through a cycle.
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-const PERIOD_MS: u128 = 8000;
+// Five speed units retain the original eight-second cycle.
+const UNIT_PERIOD_MS: u128 = 40_000;
 const LIGHT: [u32; 8] = [
     0xe73361, 0xe66417, 0xc39700, 0x12a35c, 0x009cb7, 0x2863ec, 0x8040e1, 0xd62fb8,
 ];
@@ -15,6 +16,7 @@ pub(super) struct Marquee {
     ring: HRGN,
     colors: [u32; 8],
     band: i32,
+    period_ms: u128,
 }
 
 impl Drop for Marquee {
@@ -32,7 +34,7 @@ impl Marquee {
         h: i32,
         callout: Option<&callout::Callout>,
     ) -> Option<Self> {
-        let width = s.px(2).max(1);
+        let width = s.px(s.marquee_width).max(1);
         if w <= 2 * width || h <= 2 * width {
             return None;
         }
@@ -87,6 +89,7 @@ impl Marquee {
             ring,
             colors,
             band: band.min(w / 2).min(h / 2),
+            period_ms: UNIT_PERIOD_MS / s.marquee_speed as u128,
         })
     }
 
@@ -94,7 +97,8 @@ impl Marquee {
         let (w, h, b) = (screen.w, screen.h, self.band);
         let side = h - 2 * b;
         let length = 2 * (w + side);
-        let offset = (START.elapsed().as_millis() % PERIOD_MS * length as u128 / PERIOD_MS) as i32;
+        let offset =
+            (START.elapsed().as_millis() % self.period_ms * length as u128 / self.period_ms) as i32;
         // Split only at palette stops and corners; no per-pixel GDI calls and
         // no repaint of text, controls, or path rows on an animation tick.
         unsafe {

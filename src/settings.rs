@@ -950,6 +950,8 @@ impl Form {
                     if let Some(preview) = &self.preview {
                         if key == "界面风格" {
                             self.sync_opacity();
+                        } else if key == "彩虹外框" {
+                            self.sync_marquee();
                         }
                         if key == palette::KEY {
                             theme::select(self.hwnd, &window_text(msg.lParam as HWND));

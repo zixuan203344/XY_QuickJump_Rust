@@ -302,7 +302,7 @@ impl Panel {
                 "窗口初始高度",
                 "界面风格",
                 "隐藏标题栏",
-                "外框跑马灯",
+                "彩虹外框",
             ]
             .iter()
             .any(|key| data.cfg.get(key, "") != cfg.get(key, ""))

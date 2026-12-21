@@ -112,12 +112,26 @@ impl Config {
         replace(&home().join(CONFIG), &self.text())
     }
     pub fn from_text(text: &str) -> Self {
-        let raw: Vec<_> = text
+        let mut raw: Vec<_> = text
             .trim_start_matches('\u{feff}')
             .lines()
             .map(String::from)
             .collect();
-        let base = section(&raw, BASE).unwrap_or_default();
+        let mut base = section(&raw, BASE).unwrap_or_default();
+        // Migrate the old switch on the next normal save, without changing
+        // comments, path entries, or a newer explicit setting.
+        if text.contains("外框跑马灯") {
+            let key = |i: usize| raw[i].split_once('=').map(|(k, _)| k.trim());
+            if let Some(i) = base.clone().find(|&i| key(i) == Some("外框跑马灯")) {
+                if base.clone().any(|j| key(j) == Some("彩虹外框")) {
+                    raw.remove(i);
+                    base.end -= 1;
+                } else {
+                    let start = raw[i].len() - raw[i].trim_start().len();
+                    raw[i].replace_range(start..start + "外框跑马灯".len(), "彩虹外框");
+                }
+            }
+        }
         Self { raw, base }
     }
     pub fn text(&self) -> String {
@@ -482,6 +496,20 @@ pub fn hotkey(text: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rainbow_switch_migrates_without_overriding_new_value_or_renaming_paths() {
+        let old = "[基础配置]\n;外框跑马灯=关闭\n  外框跑马灯 = 开启\n[常用路径]\nD:\\外框跑马灯";
+        let cfg = Config::from_text(old);
+        assert!(cfg.on("彩虹外框", false));
+        assert_eq!(cfg.lines("常用路径").next(), Some(r"D:\外框跑马灯"));
+        let cfg = Config::from_text(
+            "[基础配置]\n外框跑马灯=开启\n彩虹外框=关闭\n彩虹外框速度=12\n[常用路径]\nD:\\",
+        );
+        assert!(!cfg.on("彩虹外框", true));
+        assert_eq!(cfg.num("彩虹外框速度", 5), 12);
+        assert_eq!(cfg.lines("基础配置").count(), 2);
+    }
     #[test]
     fn utf16_and_utf8() {
         let s = "[常用路径]\r\nD:\\资料";

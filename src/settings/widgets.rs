@@ -59,6 +59,7 @@ pub(super) struct Widgets {
     custom: [u32; 16],
     fonts: OnceCell<Vec<String>>,
     opacity: [std::ops::Range<usize>; 2],
+    marquee: std::ops::Range<usize>,
     preset: [String; 6],
     wheel_target: HWND,
     remainder: i32,
@@ -104,7 +105,7 @@ impl Form {
         self.widgets.preset = values;
     }
 
-    pub(super) unsafe fn footer_tips(&self) -> Result<()> {
+    unsafe fn tooltips(&self, tools: impl IntoIterator<Item = (HWND, *const u16)>) -> Result<HWND> {
         use windows_sys::Win32::UI::Controls::{
             TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH,
             TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
@@ -125,7 +126,25 @@ impl Form {
         );
         ensure!(!tips.is_null(), "创建设置提示失败");
         SendMessageW(tips, TTM_SETMAXTIPWIDTH, 0, self.px(350) as isize);
-        for (id, text) in [
+        for (hwnd, text) in tools {
+            let info = TTTOOLINFOW {
+                cbSize: size_of::<TTTOOLINFOW>() as u32,
+                hwnd: self.hwnd,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                uId: hwnd as usize,
+                lpszText: text as *mut u16,
+                ..Default::default()
+            };
+            ensure!(
+                SendMessageW(tips, TTM_ADDTOOLW, 0, &info as *const _ as isize) != 0,
+                "设置悬停提示注册失败"
+            );
+        }
+        Ok(tips)
+    }
+
+    pub(super) unsafe fn footer_tips(&self) -> Result<()> {
+        let tools = [
             (
                 RESET,
                 w!("恢复本页或当前分组的默认值。高级配置页对应整份 INI。"),
@@ -138,21 +157,52 @@ impl Form {
             (UNDO, w!("撤销上一步修改并回到对应页面（Ctrl+Z）。撤销已应用的修改后，需再次应用或保存。")),
             (IDOK, w!("切换页面保留草稿，保存所有页面并关闭设置（Ctrl+S）。")),
             (IDCANCEL, w!("放弃未保存的修改并关闭设置。已应用的内容保留。")),
-        ] {
-            let info = TTTOOLINFOW {
-                cbSize: size_of::<TTTOOLINFOW>() as u32,
-                hwnd: self.hwnd,
-                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
-                uId: GetDlgItem(self.hwnd, id) as usize,
-                lpszText: text as *mut u16,
-                ..Default::default()
-            };
-            ensure!(
-                SendMessageW(tips, TTM_ADDTOOLW, 0, &info as *const _ as isize) != 0,
-                "设置悬停提示注册失败"
-            );
-        }
+        ];
+        self.tooltips(tools.map(|(id, text)| (GetDlgItem(self.hwnd, id), text)))?;
         Ok(())
+    }
+
+    pub(super) unsafe fn marquee_fields(&mut self, cfg: &Config) -> Result<()> {
+        self.check(cfg, "彩虹外框", "彩虹外框", false, [176, 371, 112])?;
+        let first = self.children.len();
+        for (key, label, default, max, x, width) in [
+            ("彩虹外框速度", "速度", "5", 20, 288, 204),
+            ("彩虹外框粗细", "粗细", "2", 5, 512, 215),
+        ] {
+            self.caption(label, x, 371, 72)?;
+            self.edit(
+                key,
+                cfg.get(key, default),
+                Kind::Value(default, Rule::Number(1, max)),
+                [x + 72, 371, width - 72, 26],
+            )?;
+        }
+        self.widgets.marquee = first..self.children.len();
+        self.sync_marquee();
+        let tips = self.tooltips([
+            (
+                self.input("彩虹外框"),
+                w!("让彩虹沿窗口外框流动，颜色随主题和背景明暗调整。"),
+            ),
+            (
+                self.input("彩虹外框速度"),
+                w!("1–20 档，数值越大流动越快。默认 5 档，8 秒一圈。"),
+            ),
+            (
+                self.input("彩虹外框粗细"),
+                w!("1–5 像素，默认 2 像素。随显示器缩放比例调整。"),
+            ),
+        ])?;
+        // Page controls are rebuilt on tab changes and undo.
+        self.children.push(tips);
+        Ok(())
+    }
+
+    pub(super) unsafe fn sync_marquee(&self) {
+        let enabled = SendMessageW(self.input("彩虹外框"), BM_GETCHECK, 0, 0) != 0;
+        for &hwnd in &self.children[self.widgets.marquee.clone()] {
+            EnableWindow(hwnd, enabled as i32);
+        }
     }
 
     pub(super) unsafe fn sdk_field(&mut self, cfg: &Config) -> Result<()> {
@@ -379,7 +429,7 @@ impl Form {
 }
 
 // A valid change still belongs to the draft after switching styles. Only an
-// incomplete or out-of-range edit in the inactive opacity box is discarded.
+// incomplete or out-of-range edit in a disabled field is discarded.
 pub(super) fn accept_number(
     key: &str,
     value: &str,
@@ -394,7 +444,7 @@ pub(super) fn accept_number(
         return Ok(true);
     }
     ensure!(
-        opacity && !enabled,
+        !enabled && (opacity || matches!(key, "彩虹外框速度" | "彩虹外框粗细")),
         "「{key}」应为 {min} 到 {max} 之间的整数。"
     );
     Ok(false)

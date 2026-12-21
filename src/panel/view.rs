@@ -14,6 +14,8 @@ fn color(text: &str, fallback: u32) -> u32 {
 pub(super) struct Style {
     pub modern: bool,
     pub marquee: bool,
+    marquee_speed: i32,
+    marquee_width: i32,
     pub caption: bool,
     pub dark: bool,
     pub alpha: u8,
@@ -59,7 +61,9 @@ impl Style {
         };
         Self {
             modern,
-            marquee: cfg.on("外框跑马灯", false),
+            marquee: cfg.on("彩虹外框", false),
+            marquee_speed: cfg.num("彩虹外框速度", 5).clamp(1, 20),
+            marquee_width: cfg.num("彩虹外框粗细", 2).clamp(1, 5),
             dark,
             alpha,
             fg,
