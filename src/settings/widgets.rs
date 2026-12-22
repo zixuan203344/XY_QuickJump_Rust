@@ -350,25 +350,24 @@ impl Form {
     }
 
     pub(super) unsafe fn opacity_fields(&mut self, cfg: &Config) -> Result<()> {
-        for (i, (key, default, min)) in [
-            ("现代UI透明度", "255", 200),
-            ("窗口透明度", "245", 0),
-            ("WPF UI透明度", "255", 200),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            // Keep caption, edit and native up/down buddy in the same state.
+        self.caption("窗口透明度", 176, 307, 112)?;
+        for style in palette::Interface::ALL {
+            let (key, alpha, min) = style.opacity();
+            let default = if alpha == 245 { "245" } else { "255" };
             let first = self.children.len();
-            let x = 176 + i as i32 * 188;
-            self.caption(palette::STYLES[i], x, 307, 92)?;
             self.edit(
                 key,
                 cfg.get(key, default),
                 Kind::Value(default, Rule::Number(min, 255)),
-                [x + 92, 307, 83, 26],
+                [288, 307, 154, 26],
             )?;
-            self.widgets.opacity[i] = first..self.children.len();
+            let hint = if min == 0 {
+                "范围 0–255，数值越大越不透明。"
+            } else {
+                "范围 200–255，数值越大越不透明。"
+            };
+            self.label(hint, [460, 311, 267, 22])?;
+            self.widgets.opacity[style as usize] = first..self.children.len();
         }
         self.sync_opacity();
         Ok(())
@@ -380,6 +379,7 @@ impl Form {
             let enabled = i == style as usize;
             for &hwnd in &self.children[range.clone()] {
                 EnableWindow(hwnd, enabled as i32);
+                ShowWindow(hwnd, if enabled { SW_SHOWNA } else { SW_HIDE });
             }
         }
     }
@@ -535,7 +535,9 @@ pub(super) fn accept_number(
     max: i32,
     enabled: bool,
 ) -> Result<bool> {
-    let opacity = matches!(key, "现代UI透明度" | "窗口透明度" | "WPF UI透明度");
+    let opacity = palette::Interface::ALL
+        .iter()
+        .any(|style| style.opacity().0 == key);
     if (value.is_empty() && !opacity)
         || value.parse::<i32>().is_ok_and(|n| (min..=max).contains(&n))
     {
@@ -616,11 +618,9 @@ mod tests {
 
     #[test]
     fn switching_styles_keeps_valid_opacity_and_only_skips_invalid_inactive_edits() {
-        for (key, min, invalid) in [
-            ("现代UI透明度", 200, "199"),
-            ("窗口透明度", 0, "256"),
-            ("WPF UI透明度", 200, "199"),
-        ] {
+        for style in super::palette::Interface::ALL {
+            let (key, _, min) = style.opacity();
+            let invalid = if min == 0 { "256" } else { "199" };
             for value in [invalid, "", "x"] {
                 assert!(!accept_number(key, value, min, 255, false).unwrap());
                 assert!(accept_number(key, value, min, 255, true).is_err());

@@ -38,7 +38,7 @@ pub(super) unsafe fn select(hwnd: HWND, name: &str) {
 pub(super) unsafe fn swatches(hwnd: HWND, dark: bool, style: palette::Interface) {
     for id in SWATCHES {
         let button = GetDlgItem(hwnd, id);
-        let mode = (dark as isize) | (((style == palette::Interface::Fluent) as isize) << 1);
+        let mode = (dark as isize) | ((style as isize) << 1);
         SetWindowLongPtrW(button, GWLP_USERDATA, mode);
         InvalidateRect(button, null(), 0);
     }
@@ -205,6 +205,7 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
     if !(nav
         || swatch
         || quick::button(id)
+        || donation::is_card(id)
         || id == appearance::EDIT_MENU
         || group
         || foot
@@ -255,11 +256,7 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
         let n = (id - SWATCH + 1) as usize;
         let mode = GetWindowLongPtrW(child, GWLP_USERDATA);
         let dark = mode & 1 != 0;
-        let style = if mode & 2 != 0 {
-            palette::Interface::Fluent
-        } else {
-            palette::Interface::Modern
-        };
+        let style = palette::Interface::ALL[(mode >> 1) as usize];
         let colors = PALETTES[n].colors(dark, style);
         if n == index || pressed || hot {
             (
@@ -330,7 +327,22 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
         );
         r.left += px(hwnd, 19);
     }
-    if matches!(id, about::GITHUB | about::ORIGINAL) {
+    if donation::is_card(id) {
+        let pad = px(hwnd, 12);
+        let mut area = r;
+        InflateRect(&mut area, -pad, -pad);
+        area.bottom -= px(hwnd, 32);
+        donation::draw(child, dc, area);
+        r.top = area.bottom;
+        r.bottom -= px(hwnd, 5);
+        text(
+            dc,
+            child,
+            r,
+            if pressed || hot { accent } else { ink },
+            DT_CENTER,
+        );
+    } else if matches!(id, about::GITHUB | about::ORIGINAL) {
         let size = px(hwnd, 22);
         let icon = LoadImageW(
             GetModuleHandleW(null()),

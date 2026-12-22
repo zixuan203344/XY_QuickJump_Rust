@@ -27,21 +27,52 @@ use windows_sys::{
 pub const KEY: &str = "配色主题";
 pub const DEFAULT: &str = "默认";
 
-pub const STYLES: [&str; 3] = ["现代", "经典", "WPF UI"];
+pub const STYLES: [&str; 7] = [
+    "现代",
+    "经典",
+    "WPF UI",
+    "WinUI 3",
+    "MahApps.Metro",
+    "WPFDevelopers",
+    "Rubyer WPF",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interface {
     Modern,
     Classic,
     Fluent,
+    WinUI,
+    Metro,
+    Developers,
+    Rubyer,
 }
 
 impl Interface {
+    pub const ALL: [Self; STYLES.len()] = [
+        Self::Modern,
+        Self::Classic,
+        Self::Fluent,
+        Self::WinUI,
+        Self::Metro,
+        Self::Developers,
+        Self::Rubyer,
+    ];
+
     pub fn from_name(name: &str) -> Self {
-        match name {
-            "经典" => Self::Classic,
-            "WPF UI" => Self::Fluent,
-            _ => Self::Modern,
+        Self::ALL[STYLES.iter().position(|s| *s == name).unwrap_or(0)]
+    }
+
+    /// INI key, default alpha and minimum accepted by both the editor and panel.
+    pub const fn opacity(self) -> (&'static str, i32, i32) {
+        match self {
+            Self::Classic => ("窗口透明度", 245, 0),
+            Self::Modern => ("现代UI透明度", 255, 200),
+            Self::Fluent => ("WPF UI透明度", 255, 200),
+            Self::WinUI => ("WinUI 3透明度", 255, 200),
+            Self::Metro => ("MahApps.Metro透明度", 255, 200),
+            Self::Developers => ("WPFDevelopers透明度", 255, 200),
+            Self::Rubyer => ("Rubyer WPF透明度", 255, 200),
         }
     }
 
@@ -167,38 +198,59 @@ pub fn selected(cfg: &Config) -> &'static Palette {
 
 impl Palette {
     pub fn colors(&self, dark: bool, style: Interface) -> Colors {
-        let mut colors = if dark { self.dark } else { self.light };
-        if style == Interface::Fluent {
-            // Neutral shell, raised cards, and a Windows 11 accent. Named
-            // palettes tint both layers without losing their distinct ink.
-            let base = if dark {
-                Colors {
-                    background: 0x202020,
-                    surface: 0x2c2c2c,
-                    text: 0xffffff,
-                    accent: bgr(0x60cdff),
+        let mut tint = if dark { self.dark } else { self.light };
+        // Each style has its own paper and raised surface. Keep named palettes'
+        // ink and accent, tinting the two layers independently (parts of 16).
+        let (light, night, background, surface) = match style {
+            Interface::Modern => return tint,
+            Interface::Classic => {
+                if self.name == DEFAULT {
+                    tint.background = if dark {
+                        0x202020
+                    } else {
+                        unsafe { GetSysColor(COLOR_WINDOW) }
+                    };
                 }
-            } else {
-                Colors {
-                    background: 0xf3f3f3,
-                    surface: 0xffffff,
-                    text: 0x1a1a1a,
-                    accent: bgr(0x0067c0),
-                }
-            };
-            if self.name == DEFAULT {
-                return base;
+                return tint;
             }
-            colors.background = mix(base.background, colors.background, 10);
-            colors.surface = mix(base.surface, colors.surface, 7);
-        } else if style == Interface::Classic && self.name == DEFAULT {
-            colors.background = if dark {
-                0x202020
-            } else {
-                unsafe { GetSysColor(COLOR_WINDOW) }
-            };
+            Interface::Fluent => (
+                colors(0xf3f3f3, 0xffffff, 0x1a1a1a, 0x0067c0),
+                colors(0x202020, 0x2c2c2c, 0xffffff, 0x60cdff),
+                10,
+                7,
+            ),
+            Interface::WinUI => (
+                colors(0xf3f3f3, 0xfdfdfd, 0x1b1b1b, 0x005fb8),
+                colors(0x202020, 0x292929, 0xf5f5f5, 0x60cdff),
+                6,
+                3,
+            ),
+            Interface::Metro => (
+                colors(0xffffff, 0xf5f5f5, 0x202020, 0x006da8),
+                colors(0x171717, 0x212121, 0xffffff, 0x53c4ff),
+                3,
+                5,
+            ),
+            Interface::Developers => (
+                colors(0xf2f6fb, 0xffffff, 0x25334a, 0x165dbb),
+                colors(0x171f2e, 0x232f44, 0xf0f5ff, 0x82bcff),
+                12,
+                4,
+            ),
+            Interface::Rubyer => (
+                colors(0xf8f8f8, 0xffffff, 0x252526, 0x0069c0),
+                colors(0x1e1e1e, 0x2d2d2d, 0xe6e6e6, 0x6ec6ff),
+                14,
+                10,
+            ),
+        };
+        let base = if dark { night } else { light };
+        if self.name == DEFAULT {
+            return base;
         }
-        colors
+        tint.background = mix(base.background, tint.background, background);
+        tint.surface = mix(base.surface, tint.surface, surface);
+        tint
     }
 
     pub fn menu(&self, dark: bool) -> u32 {
@@ -218,7 +270,7 @@ pub struct MenuColors {
     pub key_bg: u32,
 }
 
-fn contrast(a: u32, b: u32) -> f64 {
+pub(crate) fn contrast(a: u32, b: u32) -> f64 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -607,13 +659,30 @@ mod tests {
     }
 
     #[test]
-    fn fluent_presets_keep_text_readable_on_cards_and_selection() {
-        for p in PALETTES {
-            for dark in [false, true] {
-                let c = p.colors(dark, Interface::Fluent);
-                for paper in [c.background, c.surface, mix(c.surface, c.accent, 2)] {
-                    let (a, b) = (luminance(c.text), luminance(paper));
-                    assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5, "{}", p.name);
+    fn presets_keep_text_readable_on_cards_and_selection() {
+        for style in Interface::ALL {
+            if style == Interface::Classic {
+                continue;
+            } // User's Windows system color.
+            for p in PALETTES {
+                for dark in [false, true] {
+                    let c = p.colors(dark, style);
+                    for paper in [c.background, c.surface, mix(c.surface, c.accent, 2)] {
+                        assert!(
+                            contrast(c.text, paper) >= 4.5,
+                            "{style:?} {} dark={dark}",
+                            p.name
+                        );
+                    }
+                    let menu = menu_preset(&p, dark, style);
+                    let inks = menu_inks(menu.background, menu.text, menu.accent, None);
+                    for paper in [inks.bg, inks.hover] {
+                        assert!(
+                            contrast(inks.fg, paper) >= 4.5 && contrast(inks.muted, paper) >= 4.5,
+                            "{style:?} {} dark={dark}",
+                            p.name
+                        );
+                    }
                 }
             }
         }

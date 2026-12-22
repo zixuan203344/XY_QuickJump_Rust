@@ -49,6 +49,7 @@ pub enum SettingsEntry {
     General,
     About,
     Probe,
+    Donate,
 }
 
 pub type ShowSettings = fn(Config, SettingsEntry, &SettingsLink) -> Result<SettingsExit>;
@@ -606,8 +607,9 @@ impl PopupHost {
                 })?;
                 self.refresh();
             }
-            Settings | About | Probe => {
+            Settings | Donate | About | Probe => {
                 let entry = match cmd {
+                    Donate => SettingsEntry::Donate,
                     About => SettingsEntry::About,
                     Probe => SettingsEntry::Probe,
                     _ => SettingsEntry::General,
@@ -1050,6 +1052,7 @@ impl PopupHost {
                         let command = menu::tray(desk.hwnd, self.paused);
                         return match command {
                             Command::Settings => self.settings(SettingsEntry::General, msg.wParam),
+                            Command::Donate => self.settings(SettingsEntry::Donate, msg.wParam),
                             Command::About => self.settings(SettingsEntry::About, msg.wParam),
                             Command::Probe => self.settings(SettingsEntry::Probe, msg.wParam),
                             _ => self.handle(command, None, true),

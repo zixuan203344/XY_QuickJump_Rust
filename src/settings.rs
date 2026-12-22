@@ -2,6 +2,7 @@
 mod about;
 mod appearance;
 mod diagnostics;
+mod donation;
 mod edits;
 mod jump;
 mod jump_editor;
@@ -342,10 +343,10 @@ pub fn show(cfg: Config, entry: SettingsEntry, link: &SettingsLink) -> Result<Ex
             font: null_mut(),
             heading_font: null_mut(),
             scale: 96,
-            page: if matches!(entry, SettingsEntry::About) {
-                Page::About
-            } else {
-                Page::General
+            page: match entry {
+                SettingsEntry::About => Page::About,
+                SettingsEntry::Donate => Page::Donate,
+                _ => Page::General,
             },
             group: 0,
             fields: Vec::new(),
@@ -359,6 +360,7 @@ pub fn show(cfg: Config, entry: SettingsEntry, link: &SettingsLink) -> Result<Ex
             search: search::Search::default(),
             edits: edits::History::default(),
             update: about::Update::default(),
+            codes: Box::default(),
             layout: Rc::new(layout::Layout::default()),
         };
         SetWindowTextW(hwnd, wide(TITLE).as_ptr());
@@ -398,6 +400,7 @@ struct Form {
     search: search::Search,
     edits: edits::History,
     update: about::Update,
+    codes: Box<[donation::Image]>,
 }
 
 impl Drop for Form {
@@ -566,12 +569,13 @@ impl Form {
             theme::BRAND,
             [20, 10, 126, 32],
         )?;
+        let step = (HEIGHT - 54 - 46) / PAGES.len() as i32;
         for (i, &(_, name)) in PAGES.iter().enumerate() {
             self.tab(
                 name,
                 NAV + i as i32,
                 i == 0,
-                [10, 46 + i as i32 * 30, 134, 28],
+                [10, 46 + i as i32 * step, 134, step - 2],
             )?;
         }
         let search = self.control(
@@ -799,10 +803,11 @@ impl Form {
         for child in self.children.drain(self.permanent..) {
             DestroyWindow(child);
         }
+        self.codes = Box::default();
         self.fields.clear();
         theme::select(self.hwnd, cfg.get(palette::KEY, palette::DEFAULT));
         self.sync_tabs();
-        let editable = !self.search.active() && self.page != Page::About;
+        let editable = !self.search.active() && !matches!(self.page, Page::About | Page::Donate);
         for id in [RESET, APPLY] {
             EnableWindow(GetDlgItem(self.hwnd, id), editable as i32);
         }
@@ -1065,11 +1070,16 @@ impl Form {
                     self.position(msg.lParam as HMONITOR, true)?;
                     if msg.wParam == SettingsEntry::Probe as usize {
                         PostMessageW(self.hwnd, ACTION, PICK_DIAGNOSE as usize, 0);
-                    } else if msg.wParam == SettingsEntry::About as usize
+                    } else if (msg.wParam == SettingsEntry::About as usize
+                        || msg.wParam == SettingsEntry::Donate as usize)
                         && self.collect(&mut draft)
                     {
                         self.clear_search();
-                        self.page = Page::About;
+                        self.page = if msg.wParam == SettingsEntry::Donate as usize {
+                            Page::Donate
+                        } else {
+                            Page::About
+                        };
                         self.render(&draft)?;
                     }
                     continue;
@@ -1263,6 +1273,12 @@ impl Form {
                 msg.wParam as i32
             } else if keydown
                 && key == VK_RETURN
+                && self.page == Page::Donate
+                && donation::is_card(GetDlgCtrlID(msg.hwnd))
+            {
+                GetDlgCtrlID(msg.hwnd)
+            } else if keydown
+                && key == VK_RETURN
                 && msg.hwnd == GetDlgItem(self.hwnd, jump::LIST)
                 && !msg.hwnd.is_null()
             {
@@ -1299,7 +1315,15 @@ impl Form {
             };
             match id {
                 IDCANCEL => return Ok(Exit::Cancelled),
-                APPLY if !self.search.active() && self.page != Page::About => {
+                _ if self.page == Page::Donate && donation::is_card(id) => {
+                    if let Err(err) = self.enlarge(id) {
+                        self.error(&format!("无法放大图片：{err:#}"));
+                    }
+                }
+                APPLY
+                    if !self.search.active()
+                        && !matches!(self.page, Page::About | Page::Donate) =>
+                {
                     if self.collect(&mut draft) {
                         let page = if self.page == Page::Appearance {
                             appearance::project(original, &draft)

@@ -628,7 +628,7 @@ impl Ui {
                 v.style.alpha,
                 v.style.dark as i32,
                 v.font(),
-                v.style.rounded(),
+                v.style.frame_diameter() > 0,
                 v.style.cue_color(),
             )
         };
@@ -721,11 +721,7 @@ impl Ui {
         let radius = {
             let mut v = self.view.borrow_mut();
             v.resize(r.right, r.bottom);
-            if v.style.rounded() {
-                v.style.px(15)
-            } else {
-                0
-            }
+            v.style.frame_diameter()
         };
         self.position_edit();
         self.place_list();

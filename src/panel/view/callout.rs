@@ -15,7 +15,12 @@ struct Shape {
 impl Shape {
     fn new(style: &Style, width: i32, height: i32, anchor: i32, above: bool) -> Self {
         let depth = arrow_height(style).min(width / 4).min(height / 3);
-        let radius = style.px(9).min(width / 4).min((height - depth) / 2);
+        let radius = match style.interface {
+            Interface::Classic | Interface::Modern | Interface::Fluent => style.px(9),
+            _ => style.frame_diameter() / 2,
+        }
+        .min(width / 4)
+        .min((height - depth) / 2);
         let margin = (radius + depth + style.px(2)).min(width / 2);
         Self {
             width,
@@ -41,14 +46,18 @@ impl Shape {
         let diameter = 2 * (self.radius - inset).max(0);
         unsafe {
             // GDI excludes the last row and column of a rounded rectangle.
-            let outline = CreateRoundRectRgn(
-                body.left,
-                body.top,
-                body.right + 1,
-                body.bottom + 1,
-                diameter,
-                diameter,
-            );
+            let outline = if diameter == 0 {
+                CreateRectRgn(body.left, body.top, body.right, body.bottom)
+            } else {
+                CreateRoundRectRgn(
+                    body.left,
+                    body.top,
+                    body.right + 1,
+                    body.bottom + 1,
+                    diameter,
+                    diameter,
+                )
+            };
             if outline.is_null() || self.depth <= 2 * inset {
                 return outline;
             }
@@ -124,7 +133,12 @@ impl Callout {
         // fill keeps the arrow and list surface identical, including at the seam.
         canvas.fill(
             Area::new(0, 0, s.width, s.height),
-            mix(style.surface, style.accent, 13),
+            match style.interface {
+                Interface::WinUI => style.border,
+                Interface::Metro | Interface::Developers => style.accent,
+                Interface::Rubyer => mix(style.surface, style.accent, 7),
+                _ => mix(style.surface, style.accent, 13),
+            },
             0,
         );
         unsafe {
@@ -175,6 +189,42 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn square_and_rounded_popups_keep_edge_anchors_outside_the_first_row() {
+        let mut cfg =
+            Config::from_text("[基础配置]\n文件夹名显示在前=开启\n彩虹外框=开启\n彩虹外框粗细=5");
+        for name in ["WinUI 3", "MahApps.Metro", "WPFDevelopers", "Rubyer WPF"] {
+            cfg.set("界面风格", name);
+            let mut view = View::dropdown(Style::read(&cfg, 144));
+            let data = Model::new(
+                &cfg,
+                vec![("常用".into(), vec![Entry::plain(r"D:\project".into())])],
+            );
+            view.measure(&data, true);
+            let size = view.dropdown_size();
+            let rect = Area::new(0, 0, size.cx, size.cy).rect();
+            let region = view.callout_region(rect, -50, false).unwrap();
+            let tip = view.callout.as_ref().unwrap().shape.tip;
+            let y = view.layout.list.y;
+            unsafe {
+                assert_ne!(PtInRegion(region, tip, 2), 0);
+                assert_eq!(
+                    PtInRegion(region, 0, size.cy - 1) != 0,
+                    name == "MahApps.Metro"
+                );
+                DeleteObject(region);
+            }
+            assert!(view.hit(POINT { x: tip, y: 2 }) == Hit::Empty);
+            assert!(view.hit(POINT { x: size.cx / 2, y }) == Hit::Row(0));
+            assert!(
+                view.hit(POINT {
+                    x: size.cx / 2,
+                    y: y + view.layout.row
+                }) == Hit::Empty
+            );
+        }
+    }
 
     #[test]
     fn same_size_flip_moves_the_tip_but_never_the_row_hit_into_the_arrow() {

@@ -40,6 +40,10 @@ impl Style {
             Interface::Modern => 11,
             Interface::Classic => 7,
             Interface::Fluent => 16,
+            Interface::WinUI => 15,
+            Interface::Metro => 9,
+            Interface::Developers => 12,
+            Interface::Rubyer => 22,
         })
     }
 
@@ -48,6 +52,8 @@ impl Style {
             Interface::Modern => 23,
             Interface::Classic => 20,
             Interface::Fluent => 26,
+            Interface::WinUI | Interface::Rubyer => 24,
+            Interface::Metro | Interface::Developers => 22,
         })
     }
 }
@@ -102,22 +108,30 @@ impl Measure {
             GetTextMetricsW(dc, &mut tm);
             let line = tm.tmHeight.max(style.px(if classic { 16 } else { 18 }));
             let spacing = style.px(appearance.spacing);
-            // Keep the Fluent card's gap and one-pixel edge outside the text
-            // and keycap even when the user sets the padding to zero.
-            let frame = if style.interface == Interface::Fluent {
-                style.px(1) + 1
-            } else {
-                0
+            // Row borders, gaps and keycap rims must fit even at zero padding.
+            let frame = match style.interface {
+                Interface::Modern | Interface::Classic => 0,
+                Interface::Fluent => style.px(1) + 1,
+                Interface::WinUI => style.px(1),
+                Interface::Metro => style.px(2),
+                Interface::Developers => style.px(1) + 2,
+                Interface::Rubyer => style.px(3),
             };
+            let key_height = line
+                + match style.interface {
+                    Interface::Developers => 2,
+                    Interface::Metro | Interface::Rubyer => style.px(2),
+                    _ => spacing.min(style.px(2)),
+                };
             let key = width(dc, &[b'W' as u16]);
             Self {
                 dc,
                 row_height: line + spacing + 2 * frame,
-                key_height: line + spacing.min(style.px(2)),
-                key_width: if classic {
-                    style.px(12).max(key)
-                } else {
-                    style.px(20).max(key + style.px(8))
+                key_height,
+                key_width: match style.interface {
+                    Interface::Classic | Interface::WinUI => style.px(12).max(key),
+                    Interface::Rubyer => (key_height + style.px(4)).max(key + style.px(10)),
+                    _ => style.px(20).max(key + style.px(8)),
                 },
                 max_name: style.px(appearance.name_width),
                 max_width: max_width.max(1),
@@ -205,7 +219,12 @@ impl Page {
     fn measure(m: &Measure, rows: &[Row]) -> Self {
         let px = |n| m.style.px(n);
         let classic = m.style.interface == Interface::Classic;
-        let divider_height = px(if classic { 5 } else { 9 });
+        let divider_height = px(match m.style.interface {
+            Interface::Classic => 5,
+            Interface::Metro => 6,
+            Interface::Rubyer => 11,
+            _ => 9,
+        });
         let mut items = Vec::with_capacity(rows.len());
         let (mut name, mut path, mut single, mut hint) = (0, 0, 0, 0);
         let (mut keys, mut icons, mut arrows) = (false, false, false);
@@ -349,17 +368,18 @@ impl Page {
         let c = &self.style.colors;
         let mid = r.top + (r.bottom - r.top) / 2;
         let pad = r.left + self.style.leading();
-        let classic = self.style.interface == Interface::Classic;
-        let (bg, fg, muted, accent) = if classic && selected {
-            // The palette guarantees contrast between the accent and the
-            // menu paper. Reverse that pair for the entire highlighted row.
+        let interface = self.style.interface;
+        let square = matches!(interface, Interface::Classic | Interface::Metro);
+        let (bg, fg, muted, accent) = if (square && selected)
+            || (interface == Interface::Metro && item.kind == Kind::Hint)
+        {
+            // Reverse the palette's contrast-checked pair for solid selections
+            // and Metro section headers, including path and icon ink.
             fill(dc, r, c.accent, 0);
             (c.accent, c.bg, c.bg, c.bg)
         } else {
             let bg = if selected { c.hover } else { c.bg };
-            if self.style.interface == Interface::Fluent
-                && matches!(item.kind, Kind::Action | Kind::Submenu)
-            {
+            if interface == Interface::Fluent && matches!(item.kind, Kind::Action | Kind::Submenu) {
                 let card = inset(r, px(3), px(1));
                 let edge = if selected {
                     palette::mix(c.divider, c.accent, 4)
@@ -369,38 +389,62 @@ impl Page {
                 fill(dc, card, edge, px(12));
                 fill(dc, inset(card, 1, 1), bg, px(10));
                 if selected {
-                    let h = px(17).min(card.bottom - card.top - px(4));
-                    let top = mid - h / 2;
-                    fill(
-                        dc,
-                        RECT {
-                            left: card.left,
-                            right: card.left + px(3),
-                            top,
-                            bottom: top + h,
-                        },
-                        c.accent,
-                        px(3),
-                    );
+                    self.style.rail(dc, card, px(17));
                 }
             } else if selected {
-                fill(dc, inset(r, px(3), px(1)), bg, px(9));
+                match interface {
+                    Interface::WinUI => {
+                        let card = inset(r, px(4), px(1));
+                        fill(dc, card, bg, px(8));
+                        self.style.rail(dc, card, px(16));
+                    }
+                    Interface::Developers => {
+                        let card = inset(r, px(3), px(1));
+                        fill(dc, card, c.accent, px(5));
+                        fill(dc, inset(card, 1, 1), bg, px(5) - 2);
+                    }
+                    Interface::Rubyer => {
+                        let pill = inset(r, px(3), px(1));
+                        fill(dc, pill, bg, pill.bottom - pill.top);
+                        let x = r.left + px(13);
+                        let radius = px(3);
+                        fill(
+                            dc,
+                            RECT {
+                                left: x - radius,
+                                right: x + radius,
+                                top: mid - radius,
+                                bottom: mid + radius,
+                            },
+                            c.accent,
+                            2 * radius,
+                        );
+                    }
+                    _ => fill(dc, inset(r, px(3), px(1)), bg, px(9)),
+                }
             }
             (bg, c.fg, c.muted, c.accent)
         };
         if item.kind == Kind::Divider {
+            let (margin, thickness, diameter) = match interface {
+                Interface::WinUI => (px(8), 1, 0),
+                Interface::Metro => (0, px(2), 0),
+                Interface::Rubyer => (self.style.leading(), px(2), px(2)),
+                _ => (self.style.leading(), 1, 0),
+            };
+            let top = mid - thickness / 2;
+            let line = RECT {
+                left: r.left + margin,
+                right: r.right - margin,
+                top,
+                bottom: top + thickness,
+            };
             let ink = if selected { accent } else { c.divider };
-            fill(
-                dc,
-                RECT {
-                    left: pad,
-                    top: mid,
-                    right: r.right - self.style.leading(),
-                    bottom: mid + 1,
-                },
-                ink,
-                0,
-            );
+            fill(dc, line, ink, diameter);
+            if interface == Interface::Developers && !selected {
+                let right = (line.left + px(20)).min(line.right);
+                fill(dc, RECT { right, ..line }, accent, 0);
+            }
             return;
         }
         if item.kind == Kind::Hint {
@@ -421,14 +465,32 @@ impl Page {
                 top,
                 bottom: top + self.key_height,
             };
-            let ink = if classic {
-                accent
-            } else if selected {
-                fill(dc, cap, c.accent, px(7));
-                c.bg
-            } else {
-                fill(dc, cap, c.key_bg, px(7));
-                c.accent
+            let ink = match interface {
+                Interface::Classic => accent,
+                Interface::WinUI => muted,
+                Interface::Metro => {
+                    fill(dc, cap, accent, 0);
+                    bg
+                }
+                Interface::Developers if !selected => {
+                    fill(dc, cap, c.accent, px(4));
+                    fill(dc, inset(cap, 1, 1), c.bg, px(4) - 2);
+                    c.accent
+                }
+                _ => {
+                    let diameter = match interface {
+                        Interface::Developers => px(4),
+                        Interface::Rubyer => self.key_height,
+                        _ => px(7),
+                    };
+                    if selected {
+                        fill(dc, cap, c.accent, diameter);
+                        c.bg
+                    } else {
+                        fill(dc, cap, c.key_bg, diameter);
+                        c.accent
+                    }
+                }
             };
             label(dc, cap, key.encode_utf16(&mut [0; 2]), ink, DT_CENTER);
         }
@@ -460,7 +522,7 @@ impl Page {
                     bottom: top + px(5),
                 },
                 accent,
-                if classic { 0 } else { px(2) },
+                if square { 0 } else { px(2) },
             );
             let body = RECT {
                 left: x,
@@ -468,12 +530,12 @@ impl Page {
                 right: x + px(16),
                 bottom: top + px(13),
             };
-            fill(dc, body, accent, if classic { 0 } else { px(4) });
+            fill(dc, body, accent, if square { 0 } else { px(4) });
             fill(
                 dc,
                 inset(body, px(2), px(2)),
                 bg,
-                if classic { 0 } else { px(2) },
+                if square { 0 } else { px(2) },
             );
         }
         let right = r.right - self.right_pad;
@@ -512,8 +574,8 @@ impl Page {
             let light =
                 |v: u32| (v & 255) * 299 + ((v >> 8) & 255) * 587 + (v >> 16) * 114 > 145000;
             let chip = light(bg) == light(ink);
+            let center = r.right - px(10);
             if chip {
-                let center = r.right - px(10);
                 fill(
                     dc,
                     RECT {
@@ -527,18 +589,42 @@ impl Page {
                     } else {
                         palette::mix(c.accent, 0xffffff, 6)
                     },
-                    if classic { 0 } else { px(8) },
+                    match interface {
+                        Interface::Classic | Interface::Metro => 0,
+                        Interface::Developers => px(4),
+                        Interface::Rubyer => px(16),
+                        _ => px(8),
+                    },
                 );
             }
             if preview {
-                let x = r.right - px(12);
+                let x = center - px(2);
                 glyph(
                     dc,
                     if chip { ink } else { muted },
-                    &[(x, mid - px(4)), (x + px(4), mid), (x, mid + px(4))],
+                    &[(x, mid - px(4)), (center + px(2), mid), (x, mid + px(4))],
                 );
             }
         }
+    }
+}
+
+impl Style {
+    unsafe fn rail(&self, dc: HDC, card: RECT, height: i32) {
+        let h = height.min(card.bottom - card.top - self.px(4));
+        let top = card.top + (card.bottom - card.top) / 2 - h / 2;
+        let width = self.px(3);
+        fill(
+            dc,
+            RECT {
+                left: card.left,
+                right: card.left + width,
+                top,
+                bottom: top + h,
+            },
+            self.colors.accent,
+            width,
+        );
     }
 }
 
@@ -908,7 +994,7 @@ mod tests {
                 ..Row::default()
             },
         ];
-        for interface in [Interface::Modern, Interface::Classic, Interface::Fluent] {
+        for interface in Interface::ALL {
             let page = |spacing| {
                 let mut a = palette::menu_appearance(&cfg);
                 a.style = interface;
@@ -935,7 +1021,7 @@ mod tests {
             icon: true,
             ..Row::default()
         }];
-        for interface in [Interface::Modern, Interface::Classic, Interface::Fluent] {
+        for interface in Interface::ALL {
             let page = |name_width| {
                 let mut a = palette::menu_appearance(&cfg);
                 a.style = interface;

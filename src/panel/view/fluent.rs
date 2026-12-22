@@ -50,10 +50,14 @@ impl Canvas {
             0,
         );
 
-        // Vector magnifier: no dependency on a particular symbol font.
+        self.magnifier(s, r, if focus { s.accent } else { s.subtle });
+    }
+
+    // Vector magnifier: no dependency on a particular symbol font.
+    pub(super) fn magnifier(&self, s: &Style, r: Area, ink: u32) {
+        let px = |n| s.px(n);
         let x = r.x + px(9);
         let y = r.centered(px(14)).y;
-        let ink = if focus { s.accent } else { s.subtle };
         let ring = Area::new(x, y, px(11) + 1, px(11) + 1);
         self.fill(ring, ink, px(6));
         self.fill(ring.inset(px(1), px(1)), s.surface, px(5));

@@ -119,7 +119,6 @@ impl Space {
                 (Page::Search, 108..=112) => &[500],
                 (Page::General, 41 | 74 | 78) => &[287, 435, 600],
                 (Page::Jump, 42..=46) => &[320, 520, 680],
-                (Page::Appearance, 307 | 311) => &[312, 500, 688],
                 (Page::Quick, 12..=16) => &[435],
                 (Page::Quick, 317) => &[207, 276, 345, 414, 499, 600, 690],
                 (Page::Quick, _) => &[350],
@@ -132,6 +131,7 @@ impl Space {
             let editors: &[i32] = match self.page {
                 Page::Rules => &[100, 250],
                 Page::Quick => &[270],
+                Page::Donate => &[230],
                 Page::Favorites | Page::Advanced => &[210],
                 Page::Search => &[270],
                 _ => &[],

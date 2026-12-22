@@ -169,8 +169,8 @@ impl Form {
             self.group = hit.group;
         }
         self.render(draft)?;
-        let target = if hit.page == Page::About {
-            // About is read-only, so focus its navigation button.
+        let target = if matches!(hit.page, Page::About | Page::Donate) {
+            // Read-only pages have no bound input fields.
             let tab = PAGES.iter().position(|p| p.0 == hit.page).unwrap();
             GetDlgItem(self.hwnd, NAV + tab as i32)
         } else if hit.key == DIAGNOSIS {
@@ -419,7 +419,7 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
             ("联动设置","联动设置","外观模式 同步 一起 跟随外观"),
             (quick_menu::THEME,"快捷菜单主题","配色 默认 晴海 松石 紫藤 琥珀 蔷薇 青苔"),
             (quick_menu::MODE,"快捷菜单明暗","明暗模式 深色 浅色 跟随系统"),
-            ("快捷菜单风格","快捷菜单风格","现代 经典 WPF UI"),
+            ("快捷菜单风格","快捷菜单风格","现代 经典 WPF UI WinUI 3 MahApps.Metro WPFDevelopers Rubyer WPF"),
             ("菜单强调色","菜单强调色","快捷菜单 RGB 颜色"),
             ("菜单文字颜色","菜单文字颜色","快捷菜单 RGB 颜色"),
             ("菜单路径颜色","菜单路径文字色","两段式 对齐 颜色"),
@@ -428,7 +428,7 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
             ("菜单行内留白","菜单行内留白","快捷菜单 高度 行距 间距"),
             ("菜单名称列宽","菜单名称列宽","快捷菜单 两段式 名称列最大宽度"),
             ("窗口列表底色","列表底色","跳转窗口 背景色 卡片"),
-            ("界面风格", "界面风格", "现代 经典 WPF UI WPFUI Fluent 流畅设计"),
+            ("界面风格", "界面风格", "现代 经典 WPF UI WPFUI Fluent 流畅设计 WinUI 3 MahApps.Metro WPFDevelopers Rubyer WPF"),
             (
                 palette::KEY,
                 "配色主题",
@@ -448,6 +448,10 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
             ("现代UI透明度", "现代透明度", "不透明"),
             ("窗口透明度", "经典透明度", "不透明"),
             ("WPF UI透明度", "WPF UI 透明度", "不透明 WPFUI Fluent"),
+            ("WinUI 3透明度", "WinUI 3 透明度", "不透明 WinUI3"),
+            ("MahApps.Metro透明度", "MahApps.Metro 透明度", "不透明 Metro"),
+            ("WPFDevelopers透明度", "WPFDevelopers 透明度", "不透明"),
+            ("Rubyer WPF透明度", "Rubyer WPF 透明度", "不透明"),
             ("彩虹外框", "彩虹外框", "外框跑马灯 边框 外轮廓 流动 动画 渐变 灯效"),
             ("彩虹外框速度", "彩虹外框速度", "跑马灯 边框 流速 动画 快慢"),
             ("彩虹外框粗细", "彩虹外框粗细", "跑马灯 边框 宽度 线宽 厚度 像素"),
@@ -497,6 +501,7 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
             "个人配置.ini 全文",
             "配置文件 编辑器 源码 注释",
         )],
+        Page::Donate => &[("", "捐赠与赞赏", "支持作者 微信 支付宝 捐赠码 赞赏码 扫码 放大")],
         Page::About => &[(
             "",
             "XYJump · 作者、GitHub、检查更新与统计",

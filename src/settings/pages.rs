@@ -17,6 +17,7 @@ pub(super) enum Page {
     Buttons,
     Search,
     Advanced,
+    Donate,
     About,
 }
 
@@ -32,6 +33,8 @@ pub(super) const PAGES: &[(Page, &str)] = &[
     (Page::Buttons, "顶部按钮"),
     (Page::Search, "搜索"),
     (Page::Advanced, "高级配置"),
+    #[cfg(any(wechat_code, alipay_code))]
+    (Page::Donate, "捐赠"),
     (Page::About, "关于"),
 ];
 
@@ -511,6 +514,7 @@ impl Form {
                     [176, 378, 551, 24],
                 )?;
             }
+            Page::Donate => self.donate()?,
             Page::About => self.about(cfg)?,
         }
         Ok(())

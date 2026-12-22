@@ -38,11 +38,12 @@ impl Marquee {
         if w <= 2 * width || h <= 2 * width {
             return None;
         }
+        let frame = s.frame_diameter();
         let region = |inset: i32| unsafe {
+            let diameter = frame - 2 * inset;
             if let Some(c) = callout {
                 c.region(inset)
-            } else if s.rounded() {
-                let diameter = s.px(15) - 2 * inset;
+            } else if diameter > 0 {
                 CreateRoundRectRgn(
                     inset,
                     inset,
@@ -80,10 +81,8 @@ impl Marquee {
         let colors = ramp.map(|rgb| mix(rgb.swap_bytes() >> 8, s.accent, 2));
         let band = if callout.is_some() {
             s.px(18)
-        } else if s.rounded() {
-            s.px(8)
         } else {
-            width
+            ((frame + 1) / 2).max(width)
         };
         Some(Self {
             ring,

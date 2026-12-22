@@ -1,5 +1,6 @@
 # Cargo、Windows 发布包和本地调试产物。保留 Cargo.lock 和 assets/。
 /PLAN.md
+/赞赏码、捐赠码/
 /target/
 /dist/
 /backups/

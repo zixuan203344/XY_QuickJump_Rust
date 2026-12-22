@@ -1,4 +1,5 @@
 mod callout;
+mod controls;
 mod fluent;
 mod ink;
 mod marquee;
@@ -24,7 +25,10 @@ pub(super) struct Style {
     pub surface: u32,
     pub dpi: u32,
     bg: u32,
+    on_bg: u32,
+    hint: u32,
     accent: u32,
+    on_accent: u32,
     subtle: u32,
     border: u32,
     hover: u32,
@@ -43,7 +47,7 @@ impl Style {
     pub fn read(cfg: &Config, dpi: u32) -> Self {
         let dark = palette::dark(cfg.get("深浅主题切换", "跟随系统"));
         let interface = Interface::from_name(cfg.get("界面风格", "现代"));
-        let rounded = interface != Interface::Classic;
+        let classic = interface == Interface::Classic;
         let scheme = palette::selected(cfg);
         let tones = scheme.colors(dark, interface);
         let bg = color(cfg.get("窗口背景颜色", ""), tones.background);
@@ -51,21 +55,64 @@ impl Style {
         let accent = color(cfg.get("现代UI强调色", ""), tones.accent);
         let surface = color(
             cfg.get("窗口列表底色", ""),
-            if rounded { tones.surface } else { bg },
+            if classic { bg } else { tones.surface },
         );
-        let fluent = interface == Interface::Fluent;
-        let alpha = if rounded {
-            let key = if fluent {
-                "WPF UI透明度"
-            } else {
-                "现代UI透明度"
-            };
-            match cfg.num(key, 255) {
-                a @ 200..=254 => a as u8,
-                _ => 255,
-            }
+        let (key, default, min) = interface.opacity();
+        let alpha = cfg.num(key, default);
+        let alpha = if alpha < min && min > 0 {
+            default
         } else {
-            cfg.num("窗口透明度", 245).clamp(0, 255) as u8
+            alpha.clamp(min, 255)
+        } as u8;
+        // A custom title background can have the opposite tone from the list.
+        // Resolve ink here rather than for each label during mouse moves.
+        let legacy = matches!(
+            interface,
+            Interface::Classic | Interface::Modern | Interface::Fluent
+        );
+        let on_bg = if legacy { fg } else { readable(bg, fg) };
+        let fg = if legacy { fg } else { readable(surface, fg) };
+        let tint = |color, parts| {
+            let fill = mix(surface, color, parts);
+            if legacy || palette::contrast(fill, fg) >= 4.5 {
+                fill
+            } else {
+                // A mid-tone custom surface may be barely readable to begin with.
+                let away = if palette::contrast(fg, 0) > palette::contrast(surface, 0) {
+                    0
+                } else {
+                    0xffffff
+                };
+                mix(surface, away, parts)
+            }
+        };
+        let (hover, selection) = match interface {
+            Interface::Classic => (tint(accent, 2), accent),
+            Interface::Modern => (tint(accent, 2), tint(accent, 3)),
+            Interface::Fluent | Interface::Developers => (tint(accent, 1), tint(accent, 2)),
+            Interface::WinUI => (tint(fg, 1), tint(fg, 2)),
+            Interface::Metro => (tint(accent, 3), accent),
+            Interface::Rubyer => (tint(accent, 1), tint(accent, 3)),
+        };
+        let subtle = if legacy {
+            mix(
+                surface,
+                fg,
+                if interface == Interface::Fluent {
+                    12
+                } else {
+                    10
+                },
+            )
+        } else {
+            let text = muted(surface, fg);
+            if palette::contrast(hover, text) >= 4.5
+                && (interface == Interface::Metro || palette::contrast(selection, text) >= 4.5)
+            {
+                text
+            } else {
+                fg
+            }
         };
         let only = cfg.on("只显示文件夹名", false);
         Self {
@@ -77,18 +124,29 @@ impl Style {
             alpha,
             fg,
             bg,
+            on_bg,
+            hint: if legacy { subtle } else { muted(bg, on_bg) },
             accent,
+            on_accent: if legacy {
+                contrast(accent)
+            } else {
+                readable(accent, 0xffffff)
+            },
             surface,
             dpi,
             caption: !cfg.on("隐藏标题栏", false),
-            subtle: mix(surface, fg, if fluent { 12 } else { 10 }),
-            border: mix(surface, fg, if fluent { 2 } else { 3 }),
-            hover: mix(surface, accent, if fluent { 1 } else { 2 }),
-            selection: match interface {
-                Interface::Classic => accent,
-                Interface::Modern => mix(surface, accent, 3),
-                Interface::Fluent => mix(surface, accent, 2),
-            },
+            subtle,
+            border: mix(
+                surface,
+                fg,
+                match interface {
+                    Interface::Fluent | Interface::WinUI | Interface::Rubyer => 2,
+                    Interface::Developers => 4,
+                    _ => 3,
+                },
+            ),
+            hover,
+            selection,
             face: cfg.get("窗口字体名称", scheme.font).to_owned(),
             points: cfg.num("窗口字体大小", scheme.points).clamp(6, 36),
             line: cfg.num("窗口文本行距", 20).clamp(1, 200),
@@ -106,24 +164,62 @@ impl Style {
         if self.icons {
             self.px(match self.interface {
                 Interface::Classic => 20,
-                Interface::Modern => 23,
+                Interface::Modern | Interface::Developers => 23,
                 Interface::Fluent => 26,
+                Interface::WinUI | Interface::Rubyer => 24,
+                Interface::Metro => 22,
             })
         } else {
             0
         }
     }
 
-    pub fn rounded(&self) -> bool {
+    // Metro uses stacked paths and a custom caption but square window corners.
+    fn modern_layout(&self) -> bool {
         self.interface != Interface::Classic
+    }
+
+    pub fn frame_diameter(&self) -> i32 {
+        self.px(match self.interface {
+            Interface::Classic | Interface::Metro => 0,
+            Interface::Modern | Interface::Fluent => 15,
+            Interface::WinUI => 16,
+            Interface::Developers => 6,
+            Interface::Rubyer => 26,
+        })
+    }
+
+    fn radius(&self) -> i32 {
+        self.px(match self.interface {
+            Interface::Classic | Interface::Metro => 0,
+            Interface::Modern | Interface::Fluent => 6,
+            Interface::WinUI => 4,
+            Interface::Developers => 2,
+            Interface::Rubyer => 12,
+        })
+    }
+
+    fn button_padding(&self) -> i32 {
+        match self.interface {
+            Interface::WinUI | Interface::Rubyer => 8,
+            Interface::Developers | Interface::Metro => 5,
+            _ => 3,
+        }
     }
 
     fn fluent(&self) -> bool {
         self.interface == Interface::Fluent
     }
 
+    fn search_icon(&self) -> bool {
+        matches!(
+            self.interface,
+            Interface::Fluent | Interface::WinUI | Interface::Developers | Interface::Rubyer
+        )
+    }
+
     pub fn cue_color(&self) -> Option<u32> {
-        self.fluent().then_some(self.subtle)
+        (!matches!(self.interface, Interface::Classic | Interface::Modern)).then_some(self.subtle)
     }
 
     pub fn px(&self, n: i32) -> i32 {
@@ -133,7 +229,7 @@ impl Style {
     // DWM owns a native caption. Draw the caption ourselves while animating
     // so the border also runs above it, without a second overlay window.
     pub fn custom_frame(&self) -> bool {
-        self.rounded() || self.marquee
+        self.modern_layout() || self.marquee
     }
 
     pub fn flags(&self) -> u32 {
@@ -517,7 +613,7 @@ impl Layout {
         let r = self.search;
         let clear = s.px(26).min(r.w);
         self.clear = Area::new(r.x + r.w - clear, r.y, clear, r.h);
-        let leading = if s.fluent() { 29 } else { 7 };
+        let leading = if s.search_icon() { 29 } else { 7 };
         self.edit = Area::new(
             r.x + s.px(leading),
             r.y + (r.h - line) / 2 - 1,
@@ -698,28 +794,39 @@ impl View {
             );
         }
         let lines = if s.custom_frame() {
-            4 + s.caption as i32 + (s.rounded() && s.names) as i32
+            4 + s.caption as i32 + (s.modern_layout() && s.names) as i32
         } else {
             3
         };
         let height = (self.line * lines + s.px(92)).max(s.px(160));
         // Large line spacing and wrapped buttons both need room for a full row.
         let l = &self.layout;
-        let bar = if s.rounded() { 0 } else { self.bar_width() };
+        let bar = if s.modern_layout() {
+            0
+        } else {
+            self.bar_width()
+        };
         (s.px(220), height.max(l.list.y + l.row + l.foot.h + bar))
     }
 
     fn row_height(&self) -> i32 {
         let s = &self.style;
-        if s.rounded() {
+        if s.modern_layout() {
             let content = if s.names {
                 self.line + self.bold_line + s.px(1)
             } else {
                 self.line
             };
             let spacing = (6 + s.line - 20).max(3);
-            content.max(if s.icons { s.px(12) } else { 0 })
-                + s.px(if s.fluent() { spacing + 11 } else { spacing })
+            let extra = match s.interface {
+                Interface::Fluent => 11,
+                Interface::WinUI => 7,
+                Interface::Metro => 3,
+                Interface::Developers => 4,
+                Interface::Rubyer => 9,
+                _ => 0,
+            };
+            content.max(if s.icons { s.px(12) } else { 0 }) + s.px(spacing + extra)
         } else {
             s.px(s.line)
                 .max(self.line + 2)
@@ -736,7 +843,8 @@ impl View {
     }
 
     fn bar_width(&self) -> i32 {
-        self.style.px(if self.style.rounded() { 9 } else { 13 })
+        self.style
+            .px(if self.style.modern_layout() { 9 } else { 13 })
     }
 
     pub fn dropdown_size(&self) -> SIZE {
@@ -772,7 +880,7 @@ impl View {
         if self.mode != Mode::Dropdown {
             self.tabs.clear();
             self.wrap_tabs = !toolbar && data.cfg.get("分组按钮布局", "单行模式") == "多行模式";
-            let padding = s.px(if toolbar { 12 } else { 14 });
+            let padding = s.px(2 * s.button_padding() + if toolbar { 6 } else { 8 });
             let max = s.px(if toolbar { 112 } else { 144 });
             for b in &data.buttons {
                 let w = (self.canvas.width(&b.text) + padding).clamp(s.px(32), max);
@@ -788,7 +896,7 @@ impl View {
                 self.labels
                     .remember(0, entry.label(false, s.names, &mut names));
             }
-        } else if !s.rounded() || !s.names {
+        } else if !s.modern_layout() || !s.names {
             let max = s.px(s.max_name);
             for i in 0..data.len() {
                 let Some(entry) = data.get(i) else { continue };
@@ -803,7 +911,7 @@ impl View {
                 } else {
                     entry.label(s.only, false, &mut names)
                 };
-                if !s.rounded() {
+                if !s.modern_layout() {
                     self.extent = self.extent.max(self.canvas.width(&text) + s.px(12));
                 }
                 self.labels.remember(i, text);
@@ -828,7 +936,7 @@ impl View {
         let s = &self.style;
         let px = |n| s.px(n);
         let w = l.screen.w;
-        let pad = px(if s.rounded() {
+        let pad = px(if s.modern_layout() {
             10
         } else if s.marquee {
             6
@@ -836,11 +944,21 @@ impl View {
             3
         });
         let head = if s.custom_frame() && s.caption {
-            self.line + px(20)
+            let height = self.line + px(20);
+            match s.interface {
+                Interface::Classic | Interface::Modern | Interface::Fluent => height,
+                _ => height.max(px(36)),
+            }
         } else {
             0
         };
-        let top = if head == 0 { pad } else { head };
+        let top = if head == 0 {
+            pad
+        } else if matches!(s.interface, Interface::Metro | Interface::Developers) {
+            head + px(7)
+        } else {
+            head
+        };
         l.header = Area::new(0, 0, w, head);
         if head > 0 {
             l.close = Area::new(w - pad - px(26), (head - px(26)) / 2, px(26), px(26));
@@ -852,7 +970,7 @@ impl View {
         l.tabs = Area::new(pad, top, (w - 2 * pad).max(1), 0);
         l.arrange_tabs(
             &mut self.tabs,
-            px(if s.rounded() { 3 } else { 1 }),
+            px(if s.modern_layout() { 3 } else { 1 }),
             px(21),
             self.wrap_tabs,
         );
@@ -860,16 +978,16 @@ impl View {
         let gap = if l.tabs.h == 0 {
             0
         } else {
-            px(if s.rounded() { 7 } else { 3 })
+            px(if s.modern_layout() { 7 } else { 3 })
         };
         l.search = Area::new(
             pad,
             top + l.tabs.h + gap,
             w - 2 * pad,
-            self.line + px(if s.rounded() { 14 } else { 8 }),
+            self.line + px(if s.modern_layout() { 14 } else { 8 }),
         );
         l.arrange_search(s, self.line);
-        let y = l.search.y + l.search.h + px(if s.rounded() { 7 } else { 3 });
+        let y = l.search.y + l.search.h + px(if s.modern_layout() { 7 } else { 3 });
         l.list = Area::new(pad, y, (w - pad * 2).max(1), (l.foot.y - y).max(1));
     }
 
@@ -1094,8 +1212,7 @@ impl View {
     pub fn paint(&mut self, dc: HDC, data: &Model, edit_focus: bool, global: bool, preview: bool) {
         let s = &self.style;
         let l = &self.layout;
-        let px = |n| s.px(n);
-        let radius = if s.rounded() { px(6) } else { 0 };
+        let radius = s.radius();
         let (w, h) = (l.screen.w, l.screen.h);
         let c = &mut self.canvas;
         if !c.prepare(dc, w, h) {
@@ -1104,14 +1221,10 @@ impl View {
         if let Some(callout) = &self.callout {
             callout.paint(c, s);
         } else {
-            c.fill(l.screen, s.border, radius);
-            c.fill(l.screen.inset(1, 1), s.bg, radius);
-            if s.fluent() && self.mode == Mode::Panel {
-                c.fluent_header(s, l);
-            }
+            c.frame(s, l, self.mode);
         }
         if self.mode != Mode::Dropdown {
-            self.paint_controls(data, edit_focus, global, preview, radius);
+            self.paint_controls(data, edit_focus, global, preview);
         }
         if !self.is_toolbar() {
             self.paint_list(data, global, preview, radius);
@@ -1122,18 +1235,16 @@ impl View {
         }
     }
 
-    fn paint_controls(
-        &mut self,
-        data: &Model,
-        edit_focus: bool,
-        global: bool,
-        preview: bool,
-        radius: i32,
-    ) {
+    fn paint_controls(&mut self, data: &Model, edit_focus: bool, global: bool, preview: bool) {
         let s = &self.style;
         let l = &self.layout;
         let px = |n| s.px(n);
         let c = &mut self.canvas;
+        let title = if s.interface == Interface::Metro {
+            s.on_accent
+        } else {
+            s.on_bg
+        };
         if let Some(mark) = &self.mark {
             let size = px(24);
             unsafe {
@@ -1160,7 +1271,7 @@ impl View {
             c.label(
                 Area::new(px(42), 0, l.more.x - px(44), l.header.h),
                 heading,
-                s.fg,
+                title,
                 DT_END_ELLIPSIS,
             );
             unsafe {
@@ -1179,43 +1290,52 @@ impl View {
             if rect.w == 0 {
                 continue;
             }
-            if hit == self.hover {
-                c.fill(rect, s.hover, radius);
-            }
+            let color = if hit == self.hover {
+                c.fill(rect, s.hover, s.radius());
+                s.fg
+            } else if matches!(hit, Hit::Close | Hit::More) {
+                title
+            } else {
+                s.on_bg
+            };
             let ink = self.ink.measure(slot, rect, self.body.0, text, DT_CENTER);
-            c.label(ink.center(rect, true), text, s.fg, DT_CENTER);
+            c.label(ink.center(rect, true), text, color, DT_CENTER);
         }
-        if s.fluent() {
-            c.fluent_search(s, l.search, edit_focus);
-        } else {
-            c.fill(
-                l.search,
-                if edit_focus { s.accent } else { s.border },
-                radius,
-            );
-            c.fill(l.search.inset(1, 1), s.surface, radius);
-        }
+        c.search(
+            s,
+            l.search,
+            edit_focus,
+            matches!(self.hover, Hit::Edit | Hit::Clear),
+        );
         if !data.query.is_empty() {
-            c.label(
-                l.clear,
-                "×",
-                if self.hover == Hit::Clear {
-                    s.accent
-                } else {
-                    s.subtle
-                },
-                DT_CENTER,
-            );
+            let ink = if self.hover != Hit::Clear {
+                s.subtle
+            } else if matches!(
+                s.interface,
+                Interface::Classic | Interface::Modern | Interface::Fluent
+            ) {
+                s.accent
+            } else {
+                let side = px(20).min(l.clear.w).min(l.clear.h);
+                let button = Area {
+                    x: l.clear.x + (l.clear.w - side) / 2,
+                    w: side,
+                    ..l.clear.centered(side)
+                };
+                c.fill(button, s.hover, s.radius());
+                s.fg
+            };
+            c.label(l.clear, "×", ink, DT_CENTER);
         }
         let highlight = self.mode == Mode::Panel || (self.expanded && data.query.is_empty());
         if self.mode == Mode::Toolbar {
-            self.paint_button(0, l.active_path, Hit::ActivePath, data, false, radius);
+            self.paint_button(0, l.active_path, Hit::ActivePath, data, false);
             if self.layout.overflow.w > 0 {
                 let active = highlight
                     && data.buttons[self.layout.visible..]
                         .iter()
                         .any(|b| b.command == Command::Group(data.active));
-                self.paint_button(1, self.layout.overflow, Hit::Overflow, data, active, radius);
+                self.paint_button(1, self.layout.overflow, Hit::Overflow, data, active);
             }
         }
         self.canvas.clip(self.layout.tabs);
@@ -1226,20 +1346,12 @@ impl View {
                 continue;
             }
             let active = highlight && button.command == Command::Group(data.active);
-            self.paint_button(4 + i, r, Hit::Button(i), data, active, radius);
+            self.paint_button(4 + i, r, Hit::Button(i), data, active);
         }
         self.canvas.restore();
     }
 
-    fn paint_button(
-        &mut self,
-        slot: usize,
-        r: Area,
-        hit: Hit,
-        data: &Model,
-        active: bool,
-        radius: i32,
-    ) {
+    fn paint_button(&mut self, slot: usize, r: Area, hit: Hit, data: &Model, active: bool) {
         let s = &self.style;
         let c = &mut self.canvas;
         let (text, flags) = match hit {
@@ -1255,38 +1367,16 @@ impl View {
         let disabled = hit == Hit::ActivePath && !self.has_active_path;
         let path = hit == Hit::ActivePath && !disabled;
         let hot = self.hover == hit && !disabled;
-        let (bg, ink) = if s.fluent() {
-            let bg = c.fluent_button(s, r, active, hot, hit == Hit::ActivePath);
-            (bg, if disabled { s.subtle } else { s.fg })
-        } else {
-            let bg = if active {
-                s.accent
-            } else if hot {
-                s.hover
-            } else {
-                s.surface
-            };
-            if path && s.rounded() {
-                c.fill(r, s.accent, radius);
-            } else if !s.rounded() {
-                c.fill(r, s.border, 0);
-            }
-            c.fill(r.inset(1, 1), bg, radius);
-            let ink = if active {
-                contrast(s.accent)
-            } else if disabled {
-                s.subtle
-            } else if path && s.rounded() {
-                s.accent
-            } else {
-                s.fg
-            };
-            (bg, ink)
-        };
+        let (bg, ink) = c.button(s, r, hit, active, hot, disabled);
         // With a null pen GDI's RoundRect leaves its final column and
         // row untouched. Center on the painted button, not the hit box.
-        let mut area = r.inset(s.px(3), 1);
-        if s.rounded() {
+        let inset = if hit == Hit::Overflow {
+            3
+        } else {
+            s.button_padding()
+        };
+        let mut area = r.inset(s.px(inset), 1);
+        if s.radius() > 0 {
             area.w -= 1;
             area.h -= 1;
         }
@@ -1345,27 +1435,33 @@ impl View {
             } else {
                 s.surface
             };
-            if s.fluent() {
-                c.fluent_card(s, r, bg, selected, hot);
-            } else if selected || hot {
-                c.fill(r, bg, radius);
-            }
+            c.path_row(s, r, bg, selected, hot);
             let ink = match s.interface {
-                Interface::Classic if selected => contrast(s.accent),
+                Interface::Classic | Interface::Metro if selected => s.on_accent,
                 Interface::Modern if selected => s.accent,
                 _ => s.fg,
             };
             let (text, flags) = self.labels.get(i as usize, entry, s);
             let heading = if s.names { entry.heading() } else { None };
-            if s.rounded() {
-                let start = px(if s.fluent() { 13 } else { 10 });
+            if s.modern_layout() {
+                let start = px(match s.interface {
+                    Interface::Fluent | Interface::WinUI => 13,
+                    Interface::Rubyer => 22,
+                    _ => 10,
+                });
                 if s.icons && !s.fluent() {
                     c.folder(s, r.x + start, r, ink, bg);
                 }
                 let left = start + s.icon_space();
                 let a = Area {
                     x: r.x + left,
-                    w: r.w - left - px(if s.fluent() { 25 } else { 7 }),
+                    w: r.w
+                        - left
+                        - px(match s.interface {
+                            Interface::Fluent => 25,
+                            Interface::Rubyer => 15,
+                            _ => 7,
+                        }),
                     ..r
                 };
                 if let Some(name) = heading {
@@ -1388,7 +1484,12 @@ impl View {
                     unsafe {
                         SelectObject(c.dc, self.body.0);
                     }
-                    c.label(path, &entry.path, s.subtle, flags);
+                    let path_ink = if selected && s.interface == Interface::Metro {
+                        ink
+                    } else {
+                        s.subtle
+                    };
+                    c.label(path, &entry.path, path_ink, flags);
                 } else {
                     let glyphs = self.ink.measure(slot, a, self.body.0, text, flags);
                     c.label(glyphs.center(a, false), text, ink, flags);
@@ -1425,7 +1526,7 @@ impl View {
             let Some(bar) = bar else { continue };
             let active = self.drag.is_some_and(|(axis, _)| axis == (i == 1))
                 || self.hover == Hit::Scroll(i == 1);
-            if !s.rounded() {
+            if !s.modern_layout() {
                 c.fill(bar.track, s.hover, 0);
             }
             let thumb = if i == 1 {
@@ -1461,8 +1562,32 @@ impl View {
             } else {
                 "回车 / 中键跳转   右键更多   Esc 关闭"
             };
-            c.label(l.foot.inset(px(10), 0), hint, s.subtle, DT_END_ELLIPSIS);
+            let color = if self.mode == Mode::Dropdown {
+                s.subtle
+            } else {
+                s.hint
+            };
+            c.label(l.foot.inset(px(10), 0), hint, color, DT_END_ELLIPSIS);
         }
+    }
+}
+
+fn readable(bg: u32, preferred: u32) -> u32 {
+    if palette::contrast(bg, preferred) >= 4.5 {
+        preferred
+    } else if palette::contrast(bg, 0) >= 4.5 {
+        0
+    } else {
+        0xffffff
+    }
+}
+
+fn muted(bg: u32, fg: u32) -> u32 {
+    let color = mix(bg, fg, 12);
+    if palette::contrast(bg, color) >= 4.5 {
+        color
+    } else {
+        fg
     }
 }
 
@@ -1500,29 +1625,58 @@ mod tests {
                 assert!(style.custom_frame());
             }
         }
+        // Set every key before switching: accidentally sharing one opacity
+        // between two styles must be observable when we return to the first.
+        for (i, interface) in Interface::ALL.into_iter().enumerate() {
+            cfg.set(interface.opacity().0, &(201 + i).to_string());
+        }
+        for (i, name) in palette::STYLES.into_iter().enumerate() {
+            cfg.set("界面风格", name);
+            assert_eq!(Style::read(&cfg, 96).alpha, (201 + i) as u8, "{name}");
+        }
     }
 
     #[test]
-    fn fluent_search_keeps_icon_edit_and_clear_targets_separate() {
-        let cfg = Config::from_text("[基础配置]\n界面风格=WPF UI");
-        for dpi in [96, 144, 192] {
-            let mut v = View::toolbar(Style::read(&cfg, dpi));
-            let (w, h) = v.minimum();
-            v.resize(w, h);
-            let edit = v.edit();
-            assert!(edit.w > 0 && edit.x + edit.w <= v.layout.clear.x);
-            assert!(
-                v.hit(POINT {
-                    x: edit.x - v.style.px(12),
-                    y: h / 2
-                }) == Hit::Edit
-            );
-            assert!(
-                v.hit(POINT {
-                    x: v.layout.clear.x,
-                    y: h / 2
-                }) == Hit::Clear
-            );
+    fn toolbar_search_keeps_icon_edit_clear_and_overflow_targets_separate() {
+        let mut cfg = Config::from_text("[基础配置]");
+        for name in palette::STYLES {
+            cfg.set("界面风格", name);
+            for dpi in [96, 120, 144, 192] {
+                let mut v = View::toolbar(Style::read(&cfg, dpi));
+                let (w, h) = v.minimum();
+                v.tabs.push(Area::new(0, 0, v.style.px(64), 0));
+                v.resize(w, h);
+                let edit = v.edit();
+                let l = &v.layout;
+                let at = |x| v.hit(POINT { x, y: h / 2 });
+                assert!(edit.w > 0 && edit.x + edit.w <= l.clear.x);
+                let inset = if v.style.search_icon() { 12 } else { 4 };
+                assert!(at(edit.x - v.style.px(inset)) == Hit::Edit);
+                assert!(at(l.clear.x) == Hit::Clear);
+                assert!(at(v.anchor_x(Some(0))) == Hit::Overflow);
+                assert!(l.active_path.x + l.active_path.w <= l.overflow.x);
+            }
+        }
+    }
+
+    #[test]
+    fn custom_surface_caption_and_solid_selection_do_not_share_unreadable_ink() {
+        let mut cfg = Config::from_text(
+            "[基础配置]\n窗口背景颜色=151515\n窗口列表底色=FFFFFF\n窗口字体颜色=FFFFFF\n现代UI强调色=FFEEAA",
+        );
+        for name in ["WinUI 3", "MahApps.Metro", "WPFDevelopers", "Rubyer WPF"] {
+            cfg.set("界面风格", name);
+            let s = Style::read(&cfg, 144);
+            for (bg, ink) in [
+                (s.bg, s.on_bg),
+                (s.bg, s.hint),
+                (s.surface, s.fg),
+                (s.surface, s.subtle),
+                (s.hover, s.subtle),
+                (s.accent, s.on_accent),
+            ] {
+                assert!(palette::contrast(bg, ink) >= 4.5, "{name}");
+            }
         }
     }
 

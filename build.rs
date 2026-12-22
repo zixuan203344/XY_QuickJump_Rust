@@ -2,6 +2,15 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=assets");
+    // Local-only PNGs are included by the GUI, never by the background core.
+    let codes = PathBuf::from("赞赏码、捐赠码");
+    println!("cargo:rerun-if-changed={}", codes.display());
+    for (flag, name) in [("wechat_code", "微信.png"), ("alipay_code", "支付宝.png")] {
+        println!("cargo:rustc-check-cfg=cfg({flag})");
+        if codes.join(name).is_file() {
+            println!("cargo:rustc-cfg={flag}");
+        }
+    }
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg-bins=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());

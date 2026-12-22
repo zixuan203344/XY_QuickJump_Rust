@@ -1,6 +1,6 @@
 [package]
 name = "xyjump"
-version = "0.2.33"
+version = "0.2.34"
 repository = "https://github.com/zixuan203344/XY_QuickJump_Rust"
 authors = ["zixuan203344"]
 edition = "2021"
@@ -24,7 +24,7 @@ semver = "1"
 sha2 = "0.10"
 zip = { version = "6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 windows = { version = "0.62.2", features = [
-    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com",
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_System_Com",
     "Win32_System_Ole", "Win32_System_Variant", "Win32_System_SystemServices",
     "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_LibraryLoader",
     "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse",

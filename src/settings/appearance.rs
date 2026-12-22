@@ -12,8 +12,8 @@ pub(super) struct Controls {
 
 fn hint(scope: Scope) -> &'static str {
     match scope {
-        Scope::Panel => "只调整左侧跳转窗口，右侧快捷菜单保留独立外观。",
-        Scope::Menu => "只调整右侧 Ctrl+G 快捷菜单，左侧跳转窗口保持不变。",
+        Scope::Panel => "只调整右侧跳转窗口，左侧快捷菜单保留独立外观。",
+        Scope::Menu => "只调整左侧 Ctrl+G 快捷菜单，右侧跳转窗口保持不变。",
         Scope::Linked => "菜单跟随跳转窗口的风格、明暗、配色与字体。退出联动会恢复菜单独立方案。",
     }
 }
@@ -51,17 +51,19 @@ pub(super) const FILLING: *const u16 = w!("XYJump.FillingAppearance");
 // controls. Never copy shortcuts, menu contents or other pages from the draft.
 pub(super) fn project(saved: &Config, draft: &Config) -> Config {
     let mut out = saved.clone();
-    for key in PANEL.keys().chain(MENU.keys()).chain([
-        palette::SCOPE,
-        "现代UI透明度",
-        "窗口透明度",
-        "WPF UI透明度",
-        "彩虹外框",
-        "彩虹外框速度",
-        "彩虹外框粗细",
-        "菜单行内留白",
-        "菜单名称列宽",
-    ]) {
+    for key in PANEL
+        .keys()
+        .chain(MENU.keys())
+        .chain(palette::Interface::ALL.map(|style| style.opacity().0))
+        .chain([
+            palette::SCOPE,
+            "彩虹外框",
+            "彩虹外框速度",
+            "彩虹外框粗细",
+            "菜单行内留白",
+            "菜单名称列宽",
+        ])
+    {
         out.copy_setting(draft, key, false);
     }
     out
@@ -332,7 +334,7 @@ impl Form {
             self.section("跳转窗口 · 透明度与边框", 275)?;
             self.opacity_fields(cfg)?;
             self.label(
-                "现代和 WPF UI：200–255，经典：0–255。列表底色、透明度与边框仅用于跳转窗口。",
+                "透明度按风格单独保存。列表底色、透明度和彩虹外框仅用于跳转窗口。",
                 [176, 342, 551, 23],
             )?;
             self.marquee_fields(cfg)?;
@@ -364,6 +366,9 @@ mod tests {
         let mut draft = old.clone();
         Scope::Panel.select(&mut draft);
         draft.set("窗口字体大小", "12");
+        draft.set("界面风格", "MahApps.Metro");
+        draft.set("MahApps.Metro透明度", "234");
+        draft.set("Rubyer WPF透明度", "245");
         Scope::Menu.select(&mut draft);
         draft.set("菜单字体大小", "16");
         draft.set("菜单行内留白", "14");
@@ -371,6 +376,8 @@ mod tests {
         draft.set_lines(quick_menu::SECTION, &["0|1|关闭|Q|0|".to_owned()]);
         let applied = project(&old, &draft);
         assert_eq!(applied.num("窗口字体大小", 0), 12);
+        assert_eq!(applied.num("MahApps.Metro透明度", 0), 234);
+        assert_eq!(applied.num("Rubyer WPF透明度", 0), 245);
         assert_eq!(palette::menu_appearance(&applied).points, 16);
         assert_eq!(palette::menu_appearance(&applied).spacing, 14);
         assert_eq!(applied.get("热键", ""), "^g");

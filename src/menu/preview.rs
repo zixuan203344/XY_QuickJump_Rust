@@ -3,7 +3,9 @@ use super::{outline, paint::Page, Row};
 use crate::{
     config::{Config, Entry},
     items::custom_slots,
-    panel::preview::{layout, split_layout, DOCK, INSET, MENU, PROPERTY},
+    panel::preview::{
+        layout, menu_layout, split_layout, Surface, DOCK, INSET, LEFT_INSET, MENU, PROPERTY,
+    },
     Groups,
 };
 use anyhow::{ensure, Result};
@@ -213,22 +215,35 @@ impl State {
         let paired = !panel.is_null()
             && IsWindowVisible(panel) != 0
             && GetWindowRect(panel, &mut other) != 0;
+        let maximized = IsZoomed(owner) != 0;
         let place = |size| {
-            if paired {
-                if let Some(pair) = split_layout(work, window, client, size, dpi, scale, false) {
-                    return Some(pair);
-                }
+            if !paired {
+                return menu_layout(work, window, client, size, dpi, scale, maximized);
             }
-            layout(work, window, client, size, dpi, scale, IsZoomed(owner) != 0)
+            if let Some(pair) = split_layout(work, window, client, size, dpi, scale, Surface::Menu)
+            {
+                return Some(pair);
+            }
+            // A stacked menu may use only the width already reserved by the panel.
+            if GetPropW(owner, INSET) as i32 > 0 {
+                let width = size.cx.min(other.right - other.left);
+                return Some((
+                    RECT {
+                        left: other.right - width,
+                        bottom: other.top + size.cy,
+                        ..other
+                    },
+                    0,
+                ));
+            }
+            layout(work, window, client, size, dpi, scale, maximized).map(|(r, _)| (r, 0))
         };
         let limit = ((dpi as i32 * 570 + 48) / 96).min(work.right - work.left);
         let Some((bounds, _)) = place(SIZE {
             cx: limit,
             cy: window.bottom - window.top,
         }) else {
-            if !paired {
-                RemovePropW(owner, INSET);
-            }
+            RemovePropW(owner, LEFT_INSET);
             ShowWindow(hwnd, SW_HIDE);
             return;
         };
@@ -237,11 +252,14 @@ impl State {
         };
         let size = content.measure(dpi, bounds.right - bounds.left);
         let Some((r, inset)) = place(size) else {
+            RemovePropW(owner, LEFT_INSET);
+            ShowWindow(hwnd, SW_HIDE);
             return;
         };
         let r = if paired {
             let Some(r) = companion(work, window, other, r, (dpi as i32 * 8 + 48) / 96) else {
                 drop(content);
+                RemovePropW(owner, LEFT_INSET);
                 ShowWindow(hwnd, SW_HIDE);
                 return;
             };
@@ -257,15 +275,10 @@ impl State {
             .unwrap_or(0);
         content.scroll = (focus - height / 2).clamp(0, max);
         drop(content);
-        let inset = if paired {
-            inset.max(GetPropW(owner, INSET) as i32)
+        if inset > 0 {
+            SetPropW(owner, LEFT_INSET, inset as _);
         } else {
-            inset
-        };
-        if inset == 0 {
-            RemovePropW(owner, INSET);
-        } else {
-            SetPropW(owner, INSET, inset as _);
+            RemovePropW(owner, LEFT_INSET);
         }
         SetWindowPos(
             hwnd,
@@ -375,7 +388,7 @@ impl Drop for MenuPreview {
     fn drop(&mut self) {
         unsafe {
             RemovePropW(self.state.owner, MENU);
-            RemovePropW(self.state.owner, INSET);
+            RemovePropW(self.state.owner, LEFT_INSET);
             RemoveWindowSubclass(self.hwnd, Some(proc), 1);
             DestroyWindow(self.hwnd);
         }

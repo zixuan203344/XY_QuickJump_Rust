@@ -2,7 +2,7 @@
 
 **在「打开」「另存为」或「选择文件夹」时，直接跳到文件管理器里已经打开的目录。** 不用复制路径，也不用从盘符重新逐级展开。支持 Windows x64，无需安装 AutoHotkey、.NET 或 Rust。
 
-[下载 Windows x64 便携版](https://github.com/zixuan203344/XY_QuickJump_Rust/releases/latest) · [版本记录](https://github.com/zixuan203344/XY_QuickJump_Rust/releases) · [反馈问题](https://github.com/zixuan203344/XY_QuickJump_Rust/issues) · [编译与打包](#构建与发布)
+[下载 Windows x64 便携版](https://github.com/zixuan203344/XY_QuickJump_Rust/releases/latest) · [版本记录](https://github.com/zixuan203344/XY_QuickJump_Rust/releases) · [反馈问题](https://github.com/zixuan203344/XY_QuickJump_Rust/issues) · [捐赠](#捐赠) · [编译与打包](#构建与发布)
 
 ## 特点介绍
 
@@ -36,11 +36,20 @@
 
 ![WPF UI 风格：浅色与深色下的路径卡片](docs/screenshots/fluent.png)
 
+**更多界面风格** · 跳转窗口和 `Ctrl+G` 菜单可以选同一种风格，也可以各自设置。以下四种风格参考对应项目的控件设计，由 XYJump 原生绘制，无需额外安装界面框架。
+
+- [WinUI 3](https://github.com/microsoft/microsoft-ui-xaml) · 参考 [WinUI Gallery](https://github.com/microsoft/WinUI-Gallery)，分层底色和细选中条。
+- [MahApps.Metro](https://github.com/MahApps/MahApps.Metro) · 直角轮廓和高对比实色选中行。
+- [WPFDevelopers](https://github.com/WPFDevelopersOrg/WPFDevelopers) · 细线描边，浅色高亮。
+- [Rubyer WPF](https://gitee.com/wuyanxin1028/rubyer-wpf) · 胶囊式分组与柔和圆角。
+
+![四种新风格：上排为 WinUI 3 与 MahApps.Metro，下排为 WPFDevelopers 与 Rubyer WPF](docs/screenshots/styles.png)
+
 | 现代 · 深色 | 经典 · 浅色 |
 | :---: | :---: |
 | ![现代跟随窗口，常用目录与多行分组](docs/screenshots/modern.png) | ![经典跟随窗口，名称与路径分列](docs/screenshots/classic.png) |
 
-**外观和实时预览** · 「外观」顶部三个开关互斥，点击或用方向键切换。关闭 Windows 动画后直接切换。左边预览快速跳转，右边预览快捷菜单，修改时立即更新。[查看开关动画](docs/screenshots/appearance-switches.gif)
+**外观和实时预览** · 「外观」顶部三个开关互斥，点击或用方向键切换。关闭 Windows 动画后直接切换。左边预览快捷菜单，右边预览快速跳转，修改时立即更新。[查看开关动画](docs/screenshots/appearance-switches.gif)
 
 ![外观设置与停靠的实时预览](docs/screenshots/appearance.png)
 
@@ -283,9 +292,9 @@
 - 调整窗口大小时，常用路径、窗口规则和高级配置等编辑区会随之扩展。底栏左侧支持跨页搜索，按 `Ctrl+F` 进入搜索框；输入关键词后单击结果或按回车定位。
 - 「外观」顶部选「跳转窗口」或「快捷菜单」后，两套外观可以分别编辑。第一次分开时，菜单从当前外观初始化；旧版已有的独立菜单主题和明暗设置会保留。切换编辑对象不会丢失另一边的草稿，「应用」保存整页的两套外观。
 - 「联动设置」以跳转窗口为准，同时调整两者的风格、明暗、主题、字体、字号和自定义背景色、文字色、强调色。切回独立模式恢复原菜单方案。列表底色、透明度、彩虹外框只作用于跳转窗口。
-- 「外观」与「菜单与来源」页在当前显示器左侧预览快速跳转、右侧预览快捷菜单。窗口最大化时使用内部两侧的空余空间；靠近屏幕边缘或空间不足时自动避让。预览不会执行跳转。「跟随窗口」和「顶部按钮」仍按实际停靠模式预览。
-- 「外观 → 界面风格」提供现代（默认）、经典和 WPF UI。三种风格分别保存透明度，只启用当前风格的输入框和调节箭头。现代、WPF UI 可选 200–255，经典可选 0–255，255 为完全不透明。「切换界面风格」按上述顺序循环。
-- WPF UI 支持跟随系统、浅色、深色，可配合默认和下方六种命名主题。两侧面板、上下工具栏和展开的路径列表使用同一套配色。与现代风格共用「界面强调色」，点击「应用」即可更新已打开的跟随窗口。
+- 「外观」与「菜单与来源」页在设置窗口左侧预览快捷菜单、右侧预览快速跳转。窗口最大化时使用内部两侧的空余空间；靠近屏幕边缘或空间不足时自动避让。预览不会执行跳转。「跟随窗口」和「顶部按钮」仍按实际停靠模式预览。
+- 「外观 → 界面风格」依次提供现代（默认）、经典、WPF UI、WinUI 3、MahApps.Metro、WPFDevelopers、Rubyer WPF。托盘「切换界面风格」按上述顺序循环。各风格都支持跟随系统、浅色、深色及六种命名主题。两侧面板、上下工具栏和展开的路径列表使用同一套配色。
+- 「外观 → 窗口透明度」只显示当前跳转窗口风格的数值，各自独立保存。经典为 0–255，其他风格为 200–255；255 为完全不透明。
 - 「外观 → 彩虹外框」默认关闭。勾选后，在右侧调节**速度**（1–20 档，默认 5 档，8 秒一圈）和**粗细**（1–5 像素，默认 2 像素），旁边的预览即时变化。支持键入、上下箭头、滚轮和 `Ctrl` + 滚轮。彩虹颜色随主题和背景明暗调整，适用于两侧面板、上下工具栏和展开的路径列表，仅核心后台模式也可用。[查看动态效果](docs/screenshots/marquee.gif)
 - 「外观 → 配色主题」可选择晴海、松石、紫藤、琥珀、蔷薇或青苔，也可以直接点击色块。六种主题默认字号均为 **9 磅**。切换主题会填入配套颜色、字体和字号；仍可手动修改，清空后恢复主题值。切换明暗模式时，未手动修改的颜色自动调整。
 - **本页默认 / 全部默认**：前者只重置当前页或当前路径分组；后者需确认，会同时重置常用路径和窗口规则，保留跳转历史和使用统计。重置后可以撤销。
@@ -327,6 +336,14 @@ ahk_exe QQ.exe=D:\接收文件
 - 「设置 → 搜索」默认自动识别正在运行的 Everything，在其安装目录和 SDK 子目录查找 `Everything64.dll`，找不到时使用程序旁的 `plugin\Everything64.dll`。自动模式显示实际路径，但不把本机路径写死在配置中。
 - 可点击「浏览」或填写本机 `Everything64.dll` 的绝对路径，保存后优先使用该文件。点击「自动识别」或清空路径可恢复自动模式。DLL 是 SDK，不是 Everything 主程序；仍需启动 Everything。1.5a 可将 `alpha_instance` 设为 `false`。SDK、实例或查询不可用时保留本地过滤结果。
 - 标准、旧式、目录树和 WPS 自绘对话框采用不同导航策略。特殊窗口可通过规则补充，实际支持取决于应用暴露的控件、目录可访问性及双方权限。跳转异常时检查权限和路径，或切换跳转方式。自定义窗口规则不保证每种私有控件都能操作。
+
+## 捐赠
+
+如果 XYJump 帮你节省了时间，欢迎自愿支持项目的维护与更新。捐赠不影响任何功能的使用。
+
+在 [Windows 便携版](https://github.com/zixuan203344/XY_QuickJump_Rust/releases/latest) 中，右键托盘图标选择 **捐赠**，或打开 **设置 → 捐赠**。点击微信赞赏码或支付宝捐赠码可放大查看，再次点击或按 `Esc` 返回。
+
+自行构建时，图片从项目根目录的 `赞赏码、捐赠码/微信.png` 和 `赞赏码、捐赠码/支付宝.png` 读取并嵌入 `XYJump.exe`。原图目录不纳入 Git；未提供图片时仍可正常构建，不显示捐赠入口。
 
 ## 作者与致谢
 

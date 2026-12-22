@@ -4,7 +4,7 @@ use position::{fit, outer_size, scale};
 pub(crate) const PROPERTY: *const u16 = w!("XYJump.AppearancePreview");
 pub(crate) const MENU: *const u16 = w!("XYJump.MenuPreview");
 pub(crate) const INSET: *const u16 = w!("XYJump.PreviewInset");
-const LEFT_INSET: *const u16 = w!("XYJump.PreviewLeftInset");
+pub(crate) const LEFT_INSET: *const u16 = w!("XYJump.PreviewLeftInset");
 pub(crate) const DOCK: u32 = WM_APP + 50;
 
 pub(super) struct Dock {
@@ -18,7 +18,7 @@ fn placement(work: RECT, owner: RECT, width: i32, height: i32, gap: i32) -> Opti
     let mut side = work;
     let left = owner.left - work.left;
     let right = work.right - owner.right;
-    let x = if right >= left {
+    let x = if right >= left || right >= width + gap {
         side.left = (owner.right + gap).max(work.left);
         side.left
     } else {
@@ -75,6 +75,39 @@ pub(crate) fn layout(
     outside.map(|r| (r, 0))
 }
 
+// The standalone menu uses the panel layout reflected about the vertical axis,
+// including its reserved column when the settings window is maximized.
+pub(crate) fn menu_layout(
+    work: RECT,
+    owner: RECT,
+    client: RECT,
+    size: SIZE,
+    dpi: u32,
+    settings_scale: u32,
+    maximized: bool,
+) -> Option<(RECT, i32)> {
+    let mirror = |r: RECT| RECT {
+        left: -r.right,
+        right: -r.left,
+        ..r
+    };
+    layout(
+        mirror(work),
+        mirror(owner),
+        mirror(client),
+        size,
+        dpi,
+        settings_scale,
+        maximized,
+    )
+    .map(|(r, inset)| (mirror(r), inset))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Surface {
+    Menu,
+    Panel,
+}
 // Both preview hosts use the same decision about which sides have room.
 // When maximized, split only the surplus width, never the form's minimum.
 pub(crate) fn split_layout(
@@ -84,8 +117,9 @@ pub(crate) fn split_layout(
     size: SIZE,
     dpi: u32,
     scale_form: u32,
-    left: bool,
+    surface: Surface,
 ) -> Option<(RECT, i32)> {
+    let left = matches!(surface, Surface::Menu);
     let px = |n| scale(n, 96, dpi);
     let gap = px(6);
     let outside = [owner.left - work.left - gap, work.right - owner.right - gap];
@@ -154,7 +188,6 @@ impl Dock {
         owner: RECT,
         dpi: u32,
     ) -> Option<(RECT, i32)> {
-        RemovePropW(self.owner, LEFT_INSET);
         let mut client = RECT::default();
         let mut p = POINT::default();
         if GetClientRect(self.owner, &mut client) == 0 || ClientToScreen(self.owner, &mut p) == 0 {
@@ -172,13 +205,16 @@ impl Dock {
             dpi,
         );
         if !GetPropW(self.owner, MENU).is_null() {
-            if let Some((r, left)) =
-                split_layout(work, owner, client, size, dpi, settings_scale, true)
-            {
-                if left > 0 {
-                    SetPropW(self.owner, LEFT_INSET, left as _);
-                }
-                return Some((r, 0));
+            if let Some(pair) = split_layout(
+                work,
+                owner,
+                client,
+                size,
+                dpi,
+                settings_scale,
+                Surface::Panel,
+            ) {
+                return Some(pair);
             }
         }
         layout(
@@ -405,7 +441,6 @@ impl Drop for Preview {
         unsafe {
             RemovePropW(self.owner, PROPERTY);
             RemovePropW(self.owner, INSET);
-            RemovePropW(self.owner, LEFT_INSET);
         }
     }
 }
@@ -462,16 +497,65 @@ mod tests {
         };
         for dpi in [96, 144] {
             let size = SIZE { cx: 510, cy: 500 };
-            let (left, l) = split_layout(work, centered, centered, size, dpi, dpi, true).unwrap();
-            let (right, r) = split_layout(work, centered, centered, size, dpi, dpi, false).unwrap();
+            let (left, l) =
+                split_layout(work, centered, centered, size, dpi, dpi, Surface::Menu).unwrap();
+            let (right, r) =
+                split_layout(work, centered, centered, size, dpi, dpi, Surface::Panel).unwrap();
             assert!(left.left >= work.left && left.right < centered.left);
             assert!(right.left > centered.right && right.right <= work.right);
             assert_eq!(l + r, 0);
-            let (left, l) = split_layout(work, work, work, size, dpi, dpi, true).unwrap();
-            let (right, r) = split_layout(work, work, work, size, dpi, dpi, false).unwrap();
+            let (left, l) = split_layout(work, work, work, size, dpi, dpi, Surface::Menu).unwrap();
+            let (right, r) =
+                split_layout(work, work, work, size, dpi, dpi, Surface::Panel).unwrap();
             assert!(l > 0 && r > 0 && left.right <= work.left + l && right.left >= work.right - r);
             assert!(work.right - work.left - l - r >= scale(crate::popup::SETTINGS_WIDTH, 96, dpi));
         }
+    }
+
+    #[test]
+    fn single_previews_prefer_their_side_and_fall_back_at_the_screen_edge() {
+        let work = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let size = SIZE { cx: 300, cy: 430 };
+        for x in [-1500, -1200] {
+            let owner = RECT {
+                left: x,
+                right: x + 800,
+                top: 150,
+                bottom: 750,
+            };
+            assert!(
+                menu_layout(work, owner, owner, size, 96, 96, false)
+                    .unwrap()
+                    .0
+                    .right
+                    < owner.left
+            );
+            assert!(
+                layout(work, owner, owner, size, 96, 96, false)
+                    .unwrap()
+                    .0
+                    .left
+                    > owner.right
+            );
+        }
+        let edge = RECT {
+            right: -1100,
+            ..work
+        };
+        assert!(
+            menu_layout(work, edge, edge, size, 96, 96, false)
+                .unwrap()
+                .0
+                .left
+                > edge.right
+        );
+        let (r, inset) = menu_layout(work, work, work, size, 96, 96, true).unwrap();
+        assert!(r.left >= work.left && r.right == work.left + inset && inset > 0);
     }
 
     #[test]

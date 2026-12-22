@@ -24,6 +24,7 @@ pub enum Command {
     Settings,
     Probe,
     Style,
+    Donate,
     About,
     Home,
     Reload,
@@ -147,9 +148,13 @@ pub fn tray(owner: HWND, suspended: bool) -> Command {
         ("设置(&D)", Settings),
         ("探测(&P)", Probe),
         ("切换界面风格(&U)", Style),
+        ("捐赠(&J)", Donate),
         ("关于(&G)", About),
         ("程序目录(&F)", Home),
     ] {
+        if matches!(cmd, Donate) && !cfg!(any(wechat_code, alipay_code)) {
+            continue;
+        }
         m.add(m.root, label, cmd);
     }
     m.divider();
