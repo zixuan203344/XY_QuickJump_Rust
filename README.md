@@ -2,7 +2,7 @@
 
 **在「打开」「另存为」或「选择文件夹」时，直接跳到文件管理器里已经打开的目录。** 不用复制路径，也不用从盘符重新逐级展开。支持 Windows x64，无需安装 AutoHotkey、.NET 或 Rust。
 
-[下载 Windows x64 便携版](https://github.com/zixuan203344/XY_QuickJump_Rust/releases/latest) · [版本记录](https://github.com/zixuan203344/XY_QuickJump_Rust/releases) · [反馈问题](https://github.com/zixuan203344/XY_QuickJump_Rust/issues) · [捐赠](#捐赠) · [编译与打包](#构建与发布)
+[下载 Windows x64 便携版](https://github.com/zixuan203344/xyjump/releases/latest) · [版本记录](https://github.com/zixuan203344/xyjump/releases) · [反馈问题](https://github.com/zixuan203344/xyjump/issues) · [捐赠](#捐赠) · [编译与打包](#构建与发布)
 
 ## 特点介绍
 
@@ -64,6 +64,8 @@
 
 ## 升级与更新提示
 
+**v0.2.35 及更早版本需手动升级一次。** 仓库已更名为 [xyjump](https://github.com/zixuan203344/xyjump)，旧版更新器无法识别更名后的重定向。请[下载最新版 ZIP](https://github.com/zixuan203344/xyjump/releases/latest)，退出旧版后解压到原目录，保留 `个人配置.ini` 和 `ICO/历史跳转.ini`。从 v0.2.36 起可继续使用内置更新。v0.2.11 及更早版本请按下方迁移步骤操作。
+
 在 **设置 → 关于** 点击两位作者左侧的 GitHub 图标，可以分别打开本仓库和原版仓库。程序不会在启动时自动联网检查更新。
 
 - **检查更新**：只在关于页显示 GitHub 最新正式版的比较结果或检查失败提示。不下载文件、不退出程序。
@@ -71,7 +73,7 @@
 - **核心独立更新**：再次运行核心打开「后台控制」菜单，选择「检查更新」或「立即更新」。不依赖图形程序；若图形程序正在运行，请关闭它或从「关于」更新。单文件部署只替换核心和已有的随附插件，不额外安装 GUI；完整部署会同步升级两个 EXE 和随附插件。
 - **保留数据**：只替换两个 EXE、`plugin/Everything64.dll` 和 `plugin/get_tabs.lua`，不覆盖个人配置、历史或其他插件。旧版文件保存在程序旁的 `backups/upgrade-时间戳-进程号/`。下载或校验失败不退出；替换或启动失败时尝试回滚并重启旧版。
 
-**从 v0.2.11 或更早版本迁移**：从 v0.2.12 起，程序和发布包都改用短名称。旧版更新器只识别原文件名，这次需[手动下载](https://github.com/zixuan203344/XY_QuickJump_Rust/releases/latest)。
+**从 v0.2.11 或更早版本迁移**：从 v0.2.12 起，程序和发布包都改用短名称。旧版更新器只识别原文件名，这次需[手动下载](https://github.com/zixuan203344/xyjump/releases/latest)。
 
 1. 从托盘退出旧版；如果只运行后台，在旧目录执行 `.\xy-quickjump-core.exe --stop`。
 2. 备份原目录，将旧的 `xy-quickjump.exe` 和 `xy-quickjump-core.exe` 移出该目录，保留 `个人配置.ini`、`ICO` 和自定义插件。
@@ -343,7 +345,7 @@ ahk_exe QQ.exe=D:\接收文件
 
 如果 XYJump 帮你节省了时间，欢迎自愿支持项目的维护与更新。捐赠不影响任何功能的使用。
 
-在 [Windows 便携版](https://github.com/zixuan203344/XY_QuickJump_Rust/releases/latest) 中，右键托盘图标选择 **捐赠**，或打开 **设置 → 捐赠**。点击微信赞赏码或支付宝捐赠码可放大查看，再次点击或按 `Esc` 返回。
+在 [Windows 便携版](https://github.com/zixuan203344/xyjump/releases/latest) 中，右键托盘图标选择 **捐赠**，或打开 **设置 → 捐赠**。点击微信赞赏码或支付宝捐赠码可放大查看，再次点击或按 `Esc` 返回。
 
 自行构建时，图片从项目根目录的 `赞赏码、捐赠码/微信.png` 和 `赞赏码、捐赠码/支付宝.png` 读取并嵌入 `XYJump.exe`。原图目录不纳入 Git；未提供图片时仍可正常构建，不显示捐赠入口。
 
