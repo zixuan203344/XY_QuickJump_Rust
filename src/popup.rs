@@ -38,6 +38,9 @@ use windows_sys::Win32::{
 pub(super) type Groups = Vec<(String, Vec<Entry>)>;
 pub use panel::Preview;
 pub const SETTINGS_WIDTH: i32 = 748;
+// A non-activating panel is independent of navigation and the modal menu.
+pub const AUTO_PANEL: usize = 6;
+pub const FOLDERS_READY: u32 = WM_APP + 24;
 
 pub enum SettingsExit {
     Cancelled,
@@ -75,12 +78,9 @@ impl Host {
     }
 }
 
-fn catalog(cfg: &Config, exe: &str, opened: Vec<String>) -> Groups {
+fn catalog(cfg: &Config, exe: &str, opened: Vec<Entry>) -> Groups {
     let mut groups = vec![
-        (
-            "当前打开".into(),
-            unique(opened.into_iter().map(Entry::plain)),
-        ),
+        ("当前打开".into(), opened),
         ("常用路径".into(), cfg.common("常用路径", exe)),
         ("历史打开".into(), config::visible_history(cfg)),
         ("全部路径".into(), Vec::new()),
@@ -122,6 +122,7 @@ fn filter_catalog(
 struct WaitingMenu {
     target: Target,
     global: bool,
+    automatic: bool,
     groups: Groups,
     started: Instant,
 }
@@ -130,6 +131,15 @@ struct PendingAction {
     target: Option<Target>,
     focus: HWND,
 }
+fn rearm(hwnd: HWND, event: usize) {
+    let monitor = window(&CORE_CLASS);
+    if !monitor.is_null() {
+        unsafe {
+            PostMessageW(monitor, crate::REARM, hwnd as usize, event as isize);
+        }
+    }
+}
+
 fn control(msg: u32, value: usize) {
     let hwnd = window(&CORE_CLASS);
     if !hwnd.is_null() {
@@ -160,6 +170,7 @@ struct Session {
     target: Target,
     global: bool,
     automatic: bool,
+    first_scan: bool,
     view: Panel,
     pending: Option<Groups>,
 }
@@ -219,6 +230,8 @@ pub struct PopupHost {
     stored: bool,
     panels: Vec<Session>,
     folders: Option<sources::Watch>,
+    opened: Option<Vec<Entry>>,
+    deferred_menu: Option<Target>,
     availability: Option<availability::Availability>,
     waiting_menu: Option<WaitingMenu>,
     pending_action: Option<PendingAction>,
@@ -245,7 +258,11 @@ impl PopupHost {
     }
 
     pub fn apply_config(&mut self, cfg: &Config, modified: Option<SystemTime>) -> Result<()> {
+        let restart_watch = ["列表自动刷新", "DirectoryOpus全标签路径", "给dc发送热键"]
+            .iter()
+            .any(|key| self.cfg.value(key) != cfg.value(key));
         self.cfg.clone_from(cfg);
+        self.deferred_menu = None;
         self.modified = modified;
         self.stored = false;
         self.waiting_menu = None;
@@ -259,7 +276,12 @@ impl PopupHost {
                         && !p.target.auto_blocked(cfg)
                         && p.target.supported(cfg)))
         });
-        self.refresh();
+        if restart_watch && !self.panels.is_empty() {
+            self.folders = Some(sources::Watch::start(&self.cfg, self.host.hwnd())?);
+            self.rebuild();
+        } else {
+            self.refresh();
+        }
         if self.panels.len() != previous {
             self.remember()?;
         }
@@ -287,6 +309,8 @@ impl PopupHost {
             stored: false,
             panels: vec![],
             folders: None,
+            opened: None,
+            deferred_menu: None,
             availability: None,
             waiting_menu: None,
             pending_action: None,
@@ -297,39 +321,58 @@ impl PopupHost {
             quit: false,
         }
     }
-    fn update_current(&mut self, opened: &[String]) {
-        if self.panels.is_empty() {
+    // Ready messages carry no pointers. Results of an old watcher disappear
+    // with its receiver when settings change or the last panel closes.
+    pub fn folders_ready(&mut self) {
+        let Some(paths) = self.folders.as_ref().and_then(sources::Watch::changed) else {
             return;
-        }
-        let entries = unique(opened.iter().cloned().map(Entry::plain));
+        };
+        let entries = unique(paths.into_iter().map(Entry::plain));
         for session in &mut self.panels {
             // A late availability result must not restore the old manager list.
             if let Some(pending) = &mut session.pending {
                 pending[0].1.clone_from(&entries);
             }
-            session.view.update_current(&entries);
+            if std::mem::take(&mut session.first_scan) {
+                session.view.finish_initial(&entries);
+            } else {
+                session.view.update_current(&entries);
+            }
+        }
+        self.opened = Some(entries);
+        if let Some(t) = self.deferred_menu.take() {
+            if let Err(e) = self.auto_menu(&t) {
+                self.host.notify(&format!("{e:#}"));
+            }
         }
     }
 
-    fn panel_paths(&mut self) -> Vec<String> {
-        let opened = sources::Watch::open(&self.cfg, &mut self.folders);
-        if self.folders.is_some() {
-            self.update_current(&opened);
-        }
-        opened
+    fn clear_folders(&mut self) {
+        self.folders = None;
+        self.opened = None;
+        self.deferred_menu = None;
     }
 
     fn refresh(&mut self) {
-        self.folders = None;
         if self.panels.is_empty() {
             return;
         }
-        let opened = sources::Watch::open(&self.cfg, &mut self.folders);
+        if let Some(watch) = &self.folders {
+            watch.rescan();
+        }
+        self.rebuild();
+    }
+
+    fn rebuild(&mut self) {
         for p in &mut self.panels {
             let (rows, pending) = filter_catalog(
                 &mut self.availability,
                 &self.cfg,
-                catalog(&self.cfg, &p.target.exe, opened.clone()),
+                catalog(
+                    &self.cfg,
+                    &p.target.exe,
+                    self.opened.clone().unwrap_or_default(),
+                ),
             );
             p.pending = pending;
             p.view.update(&self.cfg, rows);
@@ -352,7 +395,7 @@ impl PopupHost {
                 // Keep the editor alive, not a second set of panels. The
                 // monitor can restore the saved owners immediately.
                 self.panels.clear();
-                self.folders = None;
+                self.clear_folders();
                 self.pending_action = None;
                 self.waiting_menu = None;
                 self.quit = self.editor.is_none();
@@ -415,7 +458,7 @@ impl PopupHost {
             };
             if t.pid != gui_pid && !t.auto_blocked(&self.cfg) && t.supported(&self.cfg) && t.valid()
             {
-                self.panel(&t, false, false, None)?;
+                self.panel(&t, false, false)?;
             }
         }
         Ok(())
@@ -495,17 +538,11 @@ impl PopupHost {
             if !global && !t.supported(&self.cfg) {
                 continue;
             }
-            self.panel(&t, global, false, None)?;
+            self.panel(&t, global, false)?;
         }
         self.remember()
     }
-    fn panel(
-        &mut self,
-        t: &Target,
-        global: bool,
-        focus: bool,
-        opened: Option<Vec<String>>,
-    ) -> Result<()> {
+    fn panel(&mut self, t: &Target, global: bool, focus: bool) -> Result<()> {
         if let Some(p) = self
             .panels
             .iter_mut()
@@ -517,8 +554,14 @@ impl PopupHost {
             }
             return Ok(());
         }
-        let opened = opened.unwrap_or_else(|| self.panel_paths());
-        let rows = catalog(&self.cfg, &t.exe, opened);
+        if let Some(watch) = &self.folders {
+            if self.opened.is_some() {
+                watch.rescan();
+            }
+        } else {
+            self.folders = Some(sources::Watch::start(&self.cfg, self.host.hwnd())?);
+        }
+        let rows = catalog(&self.cfg, &t.exe, self.opened.clone().unwrap_or_default());
         let (rows, pending) = filter_catalog(&mut self.availability, &self.cfg, rows);
         let view = Panel::new(t.hwnd, global, &self.cfg, rows)?;
         if focus {
@@ -528,6 +571,7 @@ impl PopupHost {
             target: t.clone(),
             global,
             automatic: !focus && !global && self.cfg.on("自动弹出常驻窗口", true),
+            first_scan: true,
             view,
             pending,
         });
@@ -626,7 +670,7 @@ impl PopupHost {
                 if self.paused {
                     self.pending_action = None;
                     self.waiting_menu = None;
-                    self.folders = None;
+                    self.clear_folders();
                     self.panels.clear();
                 } else {
                     self.restore()?;
@@ -682,29 +726,58 @@ impl PopupHost {
         }
         Ok(())
     }
-    fn show_menu(&mut self, t: &Target, global: bool, opened: Vec<String>) -> Result<()> {
+    fn auto_menu(&mut self, t: &Target) -> Result<()> {
+        if !t.valid() || unsafe { GetForegroundWindow() } != t.hwnd {
+            rearm(t.hwnd, 0);
+            return Ok(());
+        }
+        let opened = match &self.opened {
+            Some(entries) => entries.clone(),
+            None if self.folders.is_some() => {
+                self.deferred_menu = Some(t.clone());
+                return Ok(());
+            }
+            None => unique(sources::opened(&self.cfg).into_iter().map(Entry::plain)),
+        };
+        self.show_menu(t, false, true, opened)
+    }
+
+    fn show_menu(
+        &mut self,
+        t: &Target,
+        global: bool,
+        automatic: bool,
+        opened: Vec<Entry>,
+    ) -> Result<()> {
         let groups = catalog(&self.cfg, &t.exe, opened);
         let (visible, pending) = filter_catalog(&mut self.availability, &self.cfg, groups);
         if let Some(groups) = pending {
             self.waiting_menu = Some(WaitingMenu {
                 target: t.clone(),
                 global,
+                automatic,
                 groups,
                 started: Instant::now(),
             });
             return Ok(());
         }
-        self.display_menu(t, global, &visible)
+        self.display_menu(t, global, automatic, &visible)
     }
-    fn display_menu(&mut self, t: &Target, global: bool, groups: &Groups) -> Result<()> {
+    fn display_menu(
+        &mut self,
+        t: &Target,
+        global: bool,
+        automatic: bool,
+        groups: &Groups,
+    ) -> Result<()> {
         if !t.valid() || unsafe { GetForegroundWindow() } != t.hwnd {
-            if !global
-                && self.cfg.on("自动弹出菜单", false)
-                && !self.cfg.on("自动弹出常驻窗口", true)
-            {
-                control(crate::REARM, t.hwnd as usize);
+            if automatic {
+                rearm(t.hwnd, 0);
             }
             return Ok(());
+        }
+        if automatic {
+            self.count("自动弹出菜单计数")?;
         }
         let cmd = menu::paths(self.host.hwnd(), &self.cfg, t, global, groups);
         if t.valid() {
@@ -721,42 +794,33 @@ impl PopupHost {
         let Some(t) = Target::read(hwnd) else {
             return Ok(());
         };
-        if self.cfg.blocked(&t.exe) || (id == 0 && t.auto_blocked(&self.cfg)) {
+        let automatic = matches!(id, 0 | AUTO_PANEL);
+        if self.cfg.blocked(&t.exe) || (automatic && t.auto_blocked(&self.cfg)) {
             return Ok(());
         }
-        if id != 0 {
+        if !automatic {
             self.count("手动弹出计数")?;
         }
         match id {
-            0 => {
-                let menu = self.cfg.on("自动弹出菜单", false);
-                let panel = self.cfg.on("自动弹出常驻窗口", true);
-                let opened = if panel {
-                    self.panel_paths()
-                } else {
-                    sources::opened(&self.cfg)
-                };
+            AUTO_PANEL if self.cfg.on("自动弹出常驻窗口", true) => {
                 if !t.valid() || unsafe { GetForegroundWindow() } != hwnd {
-                    // The GUI may have lost focus while reading a file manager.
-                    // Release only this window's automatic notification.
-                    control(crate::REARM, hwnd as usize);
+                    rearm(hwnd, AUTO_PANEL);
                     return Ok(());
                 }
-                let menu_paths = if panel {
-                    let paths = menu.then(|| opened.clone());
-                    self.panel(&t, false, false, Some(opened))?;
-                    self.count("自动弹出常驻窗口次数")?;
-                    paths
-                } else {
-                    menu.then_some(opened)
-                };
-                if let Some(paths) = menu_paths {
-                    self.count("自动弹出菜单计数")?;
-                    self.show_menu(&t, false, paths)?;
-                }
+                self.panel(&t, false, false)?;
+                self.count("自动弹出常驻窗口次数")?;
             }
-            1 | 4 => self.show_menu(&t, id == 4, sources::opened(&self.cfg))?,
-            3 | 5 => self.panel(&t, id == 5, true, None)?,
+            0 if self.cfg.on("自动弹出菜单", false) => self.auto_menu(&t)?,
+            1 | 4 => {
+                self.deferred_menu = None;
+                self.show_menu(
+                    &t,
+                    id == 4,
+                    false,
+                    unique(sources::opened(&self.cfg).into_iter().map(Entry::plain)),
+                )?;
+            }
+            3 | 5 => self.panel(&t, id == 5, true)?,
             _ => {}
         }
         Ok(())
@@ -944,7 +1008,7 @@ impl PopupHost {
                 let (visible, pending) = cache.filtered(&menu.groups);
                 if !pending || expired {
                     let menu = self.waiting_menu.take().unwrap();
-                    self.display_menu(&menu.target, menu.global, &visible)?;
+                    self.display_menu(&menu.target, menu.global, menu.automatic, &visible)?;
                 }
             }
         }
@@ -1001,9 +1065,9 @@ impl PopupHost {
         }
         self.poll_paths()?;
         if self.panels.is_empty() {
-            self.folders = None;
-        } else if let Some(opened) = self.folders.as_ref().and_then(sources::Watch::changed) {
-            self.update_current(&opened);
+            self.clear_folders();
+        } else {
+            self.folders_ready();
         }
         for SearchResponse {
             id,
@@ -1040,6 +1104,10 @@ impl PopupHost {
         if msg.hwnd == desk.hwnd {
             match msg.message {
                 WM_TIMER => return self.tick(),
+                FOLDERS_READY => {
+                    self.folders_ready();
+                    return Ok(());
+                }
                 editor::APPLIED => return self.reload(),
                 EVENT => return self.event(msg.wParam, msg.lParam as HWND),
                 FAILED => {

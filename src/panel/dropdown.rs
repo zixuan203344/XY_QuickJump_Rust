@@ -129,7 +129,7 @@ impl Ui {
         self.view.borrow_mut().expanded = true;
     }
 
-    pub(super) fn place_list(&self) {
+    pub(super) fn place_list(&self, new_group: bool) {
         let Some(list) = self.visible_list() else {
             return;
         };
@@ -163,22 +163,53 @@ impl Ui {
                 self.collapse();
                 return;
             };
-            if list
+            let changed = list
                 .view
                 .borrow_mut()
-                .set_callout(r, bar.left + x, r.bottom <= bar.top)
-            {
-                InvalidateRect(list.hwnd, null(), 0);
+                .set_callout(r, bar.left + x, r.bottom <= bar.top);
+            let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_NOSENDCHANGING;
+            if new_group {
+                // Move and replace the layered bitmap in one operation. Showing
+                // the old bitmap at the new anchor first flashes the wrong rows.
+                list.leave.set(None);
+                if !list
+                    .view
+                    .borrow_mut()
+                    .render(&self.data.borrow(), false, self.global, false)
+                {
+                    return;
+                }
+                let at = POINT {
+                    x: r.left,
+                    y: r.top,
+                };
+                ValidateRect(list.hwnd, null());
+                self.present(list.hwnd, null_mut(), true, &at);
+                if IsWindowVisible(list.hwnd) == 0 {
+                    SetWindowPos(
+                        list.hwnd,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        flags | SWP_NOMOVE | SWP_NOSIZE | SWP_NOREDRAW,
+                    );
+                }
+            } else {
+                if changed {
+                    InvalidateRect(list.hwnd, null(), 0);
+                }
+                SetWindowPos(
+                    list.hwnd,
+                    HWND_TOP,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    flags,
+                );
             }
-            SetWindowPos(
-                list.hwnd,
-                HWND_TOP,
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_NOSENDCHANGING,
-            );
             list.bind_escape(self.hwnd, GetForegroundWindow() == self.target);
         }
     }
@@ -201,50 +232,73 @@ impl Ui {
         self.redraw();
     }
 
-    // WM_MOUSELEAVE can also be sent when the picker changes capture or a
-    // tooltip appears. Sample the actual hit using the existing host timer.
-    // Latch the last button so closing a menu under the cursor stays closed.
-    fn hover_tick(&self, fg: HWND) {
-        let hit = if fg == self.hwnd || fg == self.target {
-            self.cursor_hit()
-        } else {
-            Hit::Empty
-        };
-        if self.hover_button.replace(hit) != hit {
-            let opens = match hit {
-                Hit::Button(i) => self
-                    .data
-                    .borrow()
-                    .buttons
-                    .get(i)
-                    .is_some_and(|b| b.command != Command::Paste),
-                Hit::Overflow => true,
-                _ => false,
-            };
-            self.pending_hover
-                .set(opens.then(|| Instant::now() + Duration::from_millis(125)));
-        } else if self
-            .pending_hover
-            .get()
-            .is_some_and(|due| Instant::now() >= due)
-        {
-            self.pending_hover.set(None);
-            match hit {
-                Hit::Button(i) => self.button(i, true),
-                Hit::Overflow => self.overflow(),
-                _ => {}
+    // Latch the button independently of the painted hover. Layout and menu
+    // dismissal can both generate mouse messages without any physical move.
+    pub(super) fn hover_move(&self, hit: Hit) {
+        if self.hover_button.replace(hit) == hit {
+            return;
+        }
+        self.pending_hover.set(None);
+        if !matches!(hit, Hit::Button(_) | Hit::Overflow) {
+            return;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if fg != self.hwnd && fg != self.target {
+            return;
+        }
+        if self.cursor_hit() != hit {
+            // A queued move is already obsolete. Do not latch a button we
+            // didn't open, even if the next move comes back to this button.
+            self.hover_button.set(Hit::Empty);
+            return;
+        }
+        if let Hit::Button(i) = hit {
+            let command = self.data.borrow().buttons.get(i).map(|b| b.command);
+            match command {
+                Some(Command::Group(g)) => return self.group(g, false),
+                Some(Command::More) => {}
+                _ => return,
             }
+        }
+        // Only native menus steal input; let the pointer pass over them.
+        self.pending_hover
+            .set(Some(Instant::now() + Duration::from_millis(125)));
+    }
+
+    pub(super) fn hover_leave(&self) {
+        // A tooltip or menu can take capture while the pointer is still on
+        // the button. Only re-arm it after actually leaving its bounds.
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) } == 0
+            || self.view.borrow().hit(client(self.hwnd, p)) != self.hover_button.get()
+        {
+            self.hover_button.set(Hit::Empty);
+            self.pending_hover.set(None);
         }
     }
 
     pub(super) fn tick_list(&self) {
         let hover = self.hover_enabled.get();
-        if !hover && !self.expanded() {
+        let pending = self.pending_hover.get();
+        if pending.is_none() && !self.expanded() {
             return;
         }
         let fg = unsafe { GetForegroundWindow() };
-        if hover {
-            self.hover_tick(fg);
+        if pending.is_some_and(|due| Instant::now() >= due) {
+            self.pending_hover.set(None);
+            let hit = self.hover_button.get();
+            if (fg == self.hwnd || fg == self.target) && self.cursor_hit() == hit {
+                match hit {
+                    Hit::Overflow => self.overflow(),
+                    Hit::Button(i) => {
+                        let command = self.data.borrow().buttons.get(i).map(|b| b.command);
+                        if command == Some(Command::More) {
+                            self.push(Action::More);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         let Some(list) = self.visible_list() else {
             return;
@@ -292,7 +346,7 @@ impl Ui {
         }
     }
 
-    pub(super) fn button(&self, i: usize, hover: bool) {
+    pub(super) fn button(&self, i: usize) {
         self.pending_hover.set(None);
         let Some(cmd) = self.data.borrow().buttons.get(i).map(|b| b.command) else {
             return;
@@ -303,22 +357,15 @@ impl Ui {
                     let data = self.data.borrow();
                     data.active == g && data.query.is_empty()
                 };
-                // A side panel already shows its active group. Hovering it
-                // again must not clear the selection or reset its scroll.
-                if current && hover && !self.view.borrow().is_toolbar() {
-                    return;
-                }
                 if current && self.expanded() {
-                    if !hover {
-                        self.collapse();
-                    }
+                    self.data.borrow_mut().cancel_initial();
+                    self.collapse();
                 } else {
-                    self.group(g, !hover);
+                    self.group(g, true);
                 }
             }
-            Command::Paste if !hover => self.with_path(Action::Paste),
+            Command::Paste => self.with_path(Action::Paste),
             Command::More => self.push(Action::More),
-            _ => {}
         }
     }
 
@@ -355,7 +402,7 @@ impl Ui {
             );
             DestroyMenu(menu);
             if chosen > 0 {
-                self.button(chosen as usize - 1, false);
+                self.button(chosen as usize - 1);
             }
         }
     }

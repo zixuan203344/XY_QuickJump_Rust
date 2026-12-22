@@ -79,6 +79,7 @@ pub(super) struct Model {
     pub query: String,
     pub deadline: Option<Instant>,
     pub awaiting: bool,
+    pub(super) loading_current: bool,
     pub status: Option<String>,
     // Rows borrow their data by index. The group immediately after the configured
     // groups holds the current Everything response and is never a selectable tab.
@@ -106,9 +107,32 @@ impl Model {
     }
 
     pub fn new(cfg: &Config, groups: Groups) -> Self {
+        Self::with_sources(cfg, groups, false)
+    }
+
+    pub(super) fn loading(cfg: &Config, groups: Groups) -> Self {
+        Self::with_sources(cfg, groups, true)
+    }
+
+    fn with_sources(cfg: &Config, groups: Groups, pending: bool) -> Self {
         let overrides = Overrides::load(cfg, &groups, &[]);
         let buttons = buttons(cfg, &groups);
-        let active = visible_group(&buttons, Self::initial_group(cfg, &groups, &overrides));
+        // A scan in flight is not evidence that no manager is open. Avoid
+        // flashing Favorites and then replacing the row under the pointer.
+        let waiting = pending
+            && groups.first().is_some_and(|(name, items)| {
+                items.is_empty()
+                    && cfg
+                        .get("初始文本框内容", "当前打开")
+                        .eq_ignore_ascii_case(name)
+            })
+            && overrides.added(0).is_empty();
+        let initial = if waiting {
+            0
+        } else {
+            Self::initial_group(cfg, &groups, &overrides)
+        };
+        let active = visible_group(&buttons, initial);
         let mut model = Self {
             overrides,
             cfg: cfg.clone(),
@@ -119,6 +143,7 @@ impl Model {
             query: String::new(),
             deadline: None,
             awaiting: false,
+            loading_current: waiting && active == 0,
             status: None,
             rows: Vec::new(),
             seen: HashMap::new(),
@@ -194,6 +219,23 @@ impl Model {
             .map(|entry| entry.path.as_str())
     }
 
+    pub(super) fn cancel_initial(&mut self) {
+        self.loading_current = false;
+    }
+
+    pub(super) fn finish_initial(&mut self, entries: &[Entry]) -> bool {
+        let waiting = std::mem::take(&mut self.loading_current);
+        if waiting && entries.is_empty() {
+            self.active = visible_group(
+                &self.buttons,
+                Self::initial_group(&self.cfg, &self.groups, &self.overrides),
+            );
+            self.filter(None);
+            return true;
+        }
+        self.update_current(entries)
+    }
+
     // Update only the dynamic group and its derived union. Do not reset the
     // active tab, pending search, Everything response or keyboard selection.
     pub(super) fn update_current(&mut self, entries: &[Entry]) -> bool {
@@ -238,6 +280,7 @@ impl Model {
         let initial_changed =
             self.cfg.get("初始文本框内容", "当前打开") != cfg.get("初始文本框内容", "当前打开");
         if initial_changed {
+            self.cancel_initial();
             self.active = Self::initial_group(cfg, &groups, &self.overrides);
         }
         self.cfg.clone_from(cfg);
@@ -255,6 +298,7 @@ impl Model {
         if self.query == query {
             return;
         }
+        self.cancel_initial();
         self.query = query;
         self.awaiting = false;
         self.status = None;
@@ -383,6 +427,32 @@ mod tests {
             path: path.into(),
             alias: alias.into(),
         }
+    }
+
+    #[test]
+    fn first_scan_waits_for_current_and_falls_back_only_when_really_empty() {
+        let cfg = Config::from_text("[基础配置]\n启用ev进行搜索=关闭");
+        let mut groups = vec![(String::new(), Vec::new()); 5];
+        groups[0].0 = "当前打开".into();
+        groups[1] = ("常用路径".into(), vec![entry(r"C:\favorite", "")]);
+        let make = || Model::loading(&cfg, groups.clone());
+        let mut empty = make();
+        assert_eq!(empty.path(), None);
+        assert!(empty.finish_initial(&[]));
+        assert_eq!(empty.path(), Some(r"C:\favorite"));
+        let mut current = make();
+        current.finish_initial(&[entry(r"D:\manager", "")]);
+        assert_eq!(current.path(), Some(r"D:\manager"));
+        let mut manual = make();
+        manual.cancel_initial();
+        manual.finish_initial(&[]);
+        assert_eq!(manual.active, 0);
+        let mut searching = make();
+        searching.changed("manager".into());
+        searching.search();
+        searching.finish_initial(&[entry(r"D:\manager", "")]);
+        assert_eq!(searching.query, "manager");
+        assert_eq!(searching.path(), Some(r"D:\manager"));
     }
 
     #[test]

@@ -45,7 +45,7 @@ impl Ui {
         }
     }
 
-    pub(super) unsafe fn present(&self, hwnd: HWND, target: HDC, fresh: bool) {
+    pub(super) unsafe fn present(&self, hwnd: HWND, target: HDC, fresh: bool, at: *const POINT) {
         // No RefCell borrow across UpdateLayeredWindow: it can send position
         // notifications synchronously, including during an interactive resize.
         let surface = self.surface(hwnd);
@@ -66,7 +66,7 @@ impl Ui {
             if UpdateLayeredWindow(
                 hwnd,
                 null_mut(),
-                null(),
+                at,
                 &size,
                 src,
                 &POINT::default(),

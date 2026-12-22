@@ -2,7 +2,7 @@
 use super::*;
 use std::{
     sync::{
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
         Arc,
     },
     thread,
@@ -123,47 +123,62 @@ pub(super) fn collect_paths(cfg: &Config, first_only: bool) -> Vec<String> {
 
 pub(crate) struct Watch {
     changes: Receiver<Vec<String>>,
-    _stop: Sender<()>,
+    refresh: SyncSender<()>,
 }
 
 impl Watch {
-    pub(crate) fn open(cfg: &Config, slot: &mut Option<Self>) -> Vec<String> {
-        *slot = None;
-        if !cfg.on("列表自动刷新", true) {
-            return opened(cfg);
-        }
-        let mut buffer = vec![0; 32768];
-        let mut previous = read(cfg, false, None, &mut buffer);
-        let opened = paths(&previous).cloned().collect();
+    // The first Shell/Opus enumeration can be the slowest. Never wait for it
+    // in the thread that paints the picker, even in one-shot refresh mode.
+    pub(crate) fn start(cfg: &Config, host: HWND) -> std::io::Result<Self> {
         let (tx, changes) = mpsc::sync_channel(1);
-        let (stop, wait) = mpsc::channel();
+        let (refresh, wait) = mpsc::sync_channel(1);
         let cfg = cfg.clone();
-        let worker = thread::Builder::new()
+        let host = host as usize;
+        thread::Builder::new()
             .name("live-folders".into())
             .spawn(move || {
-                if unsafe { OleInitialize(null()) } < 0 {
-                    return;
-                }
-                while let Err(RecvTimeoutError::Timeout) =
-                    wait.recv_timeout(Duration::from_millis(600))
-                {
-                    let next = read(&cfg, false, Some(&previous), &mut buffer);
-                    if paths(&next).ne(paths(&previous))
-                        && tx.send(paths(&next).cloned().collect()).is_err()
-                    {
-                        break;
+                let ole = unsafe { OleInitialize(null()) } >= 0;
+                let mut buffer = vec![0; 32768];
+                let auto = cfg.on("列表自动刷新", true);
+                let mut previous = Vec::new();
+                let mut explicit = true;
+                loop {
+                    // Only an explicit request may use clipboard/export hotkeys.
+                    let next = read(
+                        &cfg,
+                        false,
+                        (!explicit).then_some(previous.as_slice()),
+                        &mut buffer,
+                    );
+                    if explicit || paths(&next).ne(paths(&previous)) {
+                        if tx.send(paths(&next).cloned().collect()).is_err() {
+                            break;
+                        }
+                        unsafe {
+                            PostMessageW(host as HWND, crate::popup::FOLDERS_READY, 0, 0);
+                        }
                     }
                     previous = next;
+                    if auto {
+                        explicit = match wait.recv_timeout(Duration::from_millis(600)) {
+                            Ok(()) => true,
+                            Err(RecvTimeoutError::Timeout) => false,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        };
+                    } else if wait.recv().is_err() {
+                        break;
+                    }
                 }
-                unsafe { OleUninitialize() };
-            });
-        if worker.is_ok() {
-            *slot = Some(Self {
-                changes,
-                _stop: stop,
-            });
-        }
-        opened
+                if ole {
+                    unsafe { OleUninitialize() };
+                }
+            })?;
+        Ok(Self { changes, refresh })
+    }
+
+    pub(crate) fn rescan(&self) {
+        // At most one outstanding explicit refresh behind a slow manager.
+        let _ = self.refresh.try_send(());
     }
 
     pub(crate) fn changed(&self) -> Option<Vec<String>> {

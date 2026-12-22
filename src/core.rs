@@ -2,6 +2,7 @@
 
 use anyhow::{ensure, Result};
 use std::{
+    cell::Cell,
     collections::HashMap,
     env, fs,
     io::Write,
@@ -22,7 +23,12 @@ use windows_sys::Win32::{
         },
         Threading::CreateMutexW,
     },
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{
+        Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
+        HiDpi::*,
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
 };
 use xyjump::{
     config::{hotkey, Config},
@@ -54,6 +60,58 @@ fn lifecycle(event: &str) {
     }
 }
 
+const CHECK_FOREGROUND: u32 = WM_APP + 25;
+
+// Out-of-context hooks run on this thread, including during nested message
+// loops. Never inspect the picker or re-enter the monitor from a callback.
+thread_local! {
+    static WAKE_TARGET: Cell<HWND> = const { Cell::new(null_mut()) };
+}
+
+unsafe extern "system" fn wake_monitor(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    // An empty slot coalesces both events until the monitor runs again.
+    let hwnd = WAKE_TARGET.take();
+    if !hwnd.is_null() && PostMessageW(hwnd, CHECK_FOREGROUND, 0, 0) == 0 {
+        WAKE_TARGET.set(hwnd);
+    }
+}
+
+#[derive(Default, PartialEq)]
+enum AutoPopup {
+    #[default]
+    Pending,
+    Sent,
+    Suppressed,
+}
+
+impl AutoPopup {
+    fn request(&mut self, enabled: bool) -> bool {
+        if *self != Self::Pending {
+            return false;
+        }
+        *self = if enabled {
+            Self::Sent
+        } else {
+            Self::Suppressed
+        };
+        enabled
+    }
+
+    fn rearm(&mut self) {
+        if *self == Self::Sent {
+            *self = Self::Pending;
+        }
+    }
+}
+
 // Opening the panel/menu is a once-per-picker action. Following a new
 // manager visit is independent, and must never re-open a dismissed panel.
 #[derive(Default)]
@@ -61,11 +119,36 @@ struct Picker {
     pid: u32,
     visit: Option<Instant>,
     directory: Option<String>,
+    panel: AutoPopup,
+    menu: AutoPopup,
+    finished: bool,
 }
 
 impl Picker {
-    fn follow(&self, visit: Option<Instant>, enabled: bool) -> bool {
-        enabled && visit.is_some() && visit != self.visit
+    fn navigation_due(&self, visit: Option<Instant>, follow: bool) -> bool {
+        !self.finished || (follow && visit.is_some() && visit != self.visit)
+    }
+
+    fn finish(&mut self, visit: Option<Instant>, directory: Option<String>) {
+        self.finished = true;
+        self.visit = visit;
+        if directory.is_some() {
+            self.directory = directory;
+        }
+    }
+
+    fn suppress(&mut self, visit: Option<Instant>) {
+        self.panel = AutoPopup::Suppressed;
+        self.menu = AutoPopup::Suppressed;
+        self.finish(visit, None);
+    }
+
+    fn rearm(&mut self, event: usize) {
+        match event {
+            popup::AUTO_PANEL => self.panel.rearm(),
+            0 => self.menu.rearm(),
+            _ => {}
+        }
     }
 
     fn same_folder(&self, path: &str) -> bool {
@@ -312,8 +395,7 @@ impl Monitor {
             notice::show(why, true);
         }
     }
-    fn manual_choice(&mut self, hwnd: HWND, pid: u32) {
-        let visit = self.recent.as_ref().and_then(sources::RecentManager::visit);
+    fn picker(&mut self, hwnd: HWND, pid: u32) -> &mut Picker {
         let picker = self.seen.entry(hwnd).or_default();
         if picker.pid != pid {
             *picker = Picker {
@@ -321,7 +403,11 @@ impl Monitor {
                 ..Default::default()
             };
         }
-        picker.visit = visit;
+        picker
+    }
+    fn manual_choice(&mut self, hwnd: HWND, pid: u32) {
+        let visit = self.recent.as_ref().and_then(sources::RecentManager::visit);
+        self.picker(hwnd, pid).suppress(visit);
         if self.foreground == hwnd {
             self.pending.take_if(|(automatic, _)| *automatic);
         }
@@ -355,14 +441,34 @@ impl Monitor {
             self.popup().restore()?;
             let visit = self.recent.as_ref().and_then(sources::RecentManager::visit);
             for (hwnd, pid) in self.popup.as_ref().unwrap().restored_targets() {
-                self.seen.entry(hwnd).or_insert(Picker {
-                    pid,
-                    visit,
-                    directory: None,
+                // Preserve unfinished navigation when switching hosts after
+                // the panel appeared, but never replay a restored session.
+                self.seen.entry(hwnd).or_insert_with(|| {
+                    let mut picker = Picker {
+                        pid,
+                        ..Default::default()
+                    };
+                    picker.suppress(visit);
+                    picker
                 });
             }
         }
         Ok(())
+    }
+
+    // The background host can have posted a selection during this very
+    // tick. Let the pump consume it before starting or committing a jump.
+    fn choice_queued(&self) -> bool {
+        unsafe {
+            let mut msg = zeroed();
+            PeekMessageW(
+                &mut msg,
+                self.hwnd,
+                MANUAL_CHOICE,
+                MANUAL_CHOICE,
+                PM_NOREMOVE,
+            ) != 0
+        }
     }
 
     fn tick(&mut self) -> Result<()> {
@@ -427,11 +533,14 @@ impl Monitor {
         let Some(t) = self.active.as_ref() else {
             return Ok(());
         };
-        // Dialog controls may appear shortly after their top-level window.
+        // Give newly opening dialogs every wake/timer tick while their
+        // controls appear, then back off. Never speed up the idle timer.
+        let age = self.since.elapsed();
         if changed
             || (!self.local
-                && self.since.elapsed() < Duration::from_secs(2)
-                && self.checked.elapsed() >= Duration::from_millis(150))
+                && age < Duration::from_secs(2)
+                && (age < Duration::from_millis(250)
+                    || self.checked.elapsed() >= Duration::from_millis(150)))
         {
             self.checked = Instant::now();
             let local = t.supported(&self.cfg);
@@ -458,6 +567,9 @@ impl Monitor {
             return Ok(());
         }
         if let Some((automatic, task)) = &self.pending {
+            if *automatic && self.choice_queued() {
+                return Ok(());
+            }
             let Some(result) = task.poll() else {
                 return Ok(());
             };
@@ -492,12 +604,37 @@ impl Monitor {
         }
         let visit = self.recent.as_ref().and_then(sources::RecentManager::visit);
         let previous = self.seen.get(&hwnd).filter(|s| s.pid == t.pid);
-        if previous.is_some_and(|s| !s.follow(visit, self.cfg.on("自动跳转目录", true)))
-            || self.since.elapsed()
-                < Duration::from_millis(self.cfg.num("延迟自动弹出时间", 100).clamp(0, 60000) as u64)
+        let navigate =
+            previous.is_none_or(|s| s.navigation_due(visit, self.cfg.on("自动跳转目录", true)));
+        let has_host = !self.gui.is_null() || self.background();
+        if !navigate
+            && (!has_host
+                || previous
+                    .is_some_and(|s| s.panel != AutoPopup::Pending && s.menu != AutoPopup::Pending))
         {
             return Ok(());
         }
+        if self.since.elapsed()
+            < Duration::from_millis(self.cfg.num("延迟自动弹出时间", 0).clamp(0, 60000) as u64)
+            || self.choice_queued()
+            || !t.valid()
+            || unsafe { GetForegroundWindow() } != hwnd
+        {
+            return Ok(());
+        }
+
+        // The non-activating panel doesn't need keyboard focus, a manager
+        // result or a resolved directory. A menu must wait for navigation.
+        let pid = t.pid;
+        let panel = self.cfg.on("自动弹出常驻窗口", true);
+        let picker = self.picker(hwnd, pid);
+        if has_host && picker.panel.request(panel) {
+            self.send(popup::AUTO_PANEL, hwnd)?;
+        }
+        if !navigate {
+            return self.finish_auto(hwnd, pid, None);
+        }
+        let t = self.active.as_ref().unwrap();
         let path = if let Some(recent) = &mut self.recent {
             if t.class == "#32770" && !dialog::ready_to_follow(hwnd) {
                 return Ok(());
@@ -517,7 +654,7 @@ impl Monitor {
             return Ok(());
         }
         if let Some(path) = path {
-            if previous.is_some_and(|s| s.same_folder(&path)) {
+            if self.seen[&hwnd].same_folder(&path) {
                 return self.finish_auto(hwnd, t.pid, None);
             }
             // A remembered folder can disappear; it is never a creation request.
@@ -540,23 +677,11 @@ impl Monitor {
             return Ok(());
         }
         let visit = self.recent.as_ref().and_then(sources::RecentManager::visit);
-        if let Some(prev) = self.seen.get_mut(&hwnd).filter(|s| s.pid == pid) {
-            prev.visit = visit;
-            if directory.is_some() {
-                prev.directory = directory;
-            }
-            return Ok(());
-        }
-        self.seen.insert(
-            hwnd,
-            Picker {
-                pid,
-                visit,
-                directory,
-            },
-        );
-        if self.cfg.on("自动弹出常驻窗口", true) || self.cfg.on("自动弹出菜单", false)
-        {
+        let menu = self.cfg.on("自动弹出菜单", false);
+        let has_host = !self.gui.is_null() || self.background();
+        let picker = self.picker(hwnd, pid);
+        picker.finish(visit, directory);
+        if has_host && picker.menu.request(menu) {
             self.send(0, hwnd)?;
         }
         Ok(())
@@ -625,7 +750,19 @@ impl Monitor {
                     }
                     continue;
                 }
+                // A modal loop may have swallowed a wake. The ordinary
+                // 50 ms tick also releases the coalescing latch.
+                if matches!(msg.message, CHECK_FOREGROUND | WM_TIMER) {
+                    WAKE_TARGET.set(self.hwnd);
+                }
                 let result = match msg.message {
+                    CHECK_FOREGROUND => self.tick(),
+                    popup::FOLDERS_READY => {
+                        if let Some(host) = &mut self.popup {
+                            host.folders_ready();
+                        }
+                        Ok(())
+                    }
                     WM_TIMER => match self.poll_update() {
                         Ok(true) => return Ok("已交接更新助手"),
                         Ok(false) => self.tick(),
@@ -657,7 +794,11 @@ impl Monitor {
                         Ok(())
                     }
                     REARM => {
-                        self.seen.remove(&(msg.wParam as HWND));
+                        // Losing focus before display releases only that
+                        // notification, not a completed jump or its sibling.
+                        if let Some(picker) = self.seen.get_mut(&(msg.wParam as HWND)) {
+                            picker.rearm(msg.lParam as usize);
+                        }
                         Ok(())
                     }
                     WM_CLOSE => return Ok("收到关闭请求 WM_CLOSE"),
@@ -814,7 +955,27 @@ fn run() -> Result<()> {
         if recovered {
             monitor.error("Windows 已在异常后重新启动快速跳转核心。");
         }
+        // Subscribe separately: a range would include unrelated menu,
+        // capture and scrolling events. Either hook can fail independently.
+        WAKE_TARGET.set(hwnd);
+        let hooks = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_DIALOGSTART].map(|event| {
+            SetWinEventHook(
+                event,
+                event,
+                null_mut(),
+                Some(wake_monitor),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        });
         let result = monitor.run();
+        WAKE_TARGET.set(null_mut());
+        for hook in hooks {
+            if !hook.is_null() {
+                UnhookWinEvent(hook);
+            }
+        }
         if hr >= 0 {
             UnregisterApplicationRestart();
         }
@@ -840,19 +1001,45 @@ mod tests {
     fn reactivation_requires_a_new_manager_visit_for_this_picker() {
         let first = Instant::now();
         let next = first + Duration::from_secs(1);
-        let mut picker = Picker {
-            pid: 1,
-            visit: Some(first),
-            directory: Some(config::identity(r"D:\Source\")),
-        };
-        assert!(!picker.follow(None, true));
-        assert!(!picker.follow(Some(first), true));
-        assert!(!picker.follow(Some(next), false));
-        assert!(picker.follow(Some(next), true));
+        let mut picker = Picker::default();
+        assert!(picker.panel.request(true));
+        assert!(picker.navigation_due(None, false));
+        assert!(!picker.panel.request(true));
+        picker.finish(Some(first), Some(config::identity(r"D:\Source\")));
+        assert!(picker.menu.request(true));
+        assert!(!picker.navigation_due(None, true));
+        assert!(!picker.navigation_due(Some(first), true));
+        assert!(!picker.navigation_due(Some(next), false));
+        assert!(picker.navigation_due(Some(next), true));
         assert!(picker.same_folder("d:/source"));
         assert!(!picker.same_folder(r"D:\Source\child"));
-        picker.visit = Some(next);
-        assert!(!picker.follow(Some(next), true));
+        picker.finish(Some(next), None);
+        assert!(!picker.navigation_due(Some(next), true));
+        assert!(!picker.panel.request(true));
+        assert!(!picker.menu.request(true));
+    }
+
+    #[test]
+    fn rearm_retries_only_the_missed_popup_and_never_overrides_a_choice() {
+        let mut picker = Picker::default();
+        assert!(picker.panel.request(true));
+        picker.finish(None, None);
+        assert!(picker.menu.request(true));
+        picker.rearm(0);
+        assert!(!picker.panel.request(true));
+        assert!(picker.menu.request(true));
+        assert!(!picker.navigation_due(None, true));
+        picker.rearm(popup::AUTO_PANEL);
+        assert!(picker.panel.request(true));
+        assert!(!picker.menu.request(true));
+
+        picker.suppress(None);
+        picker.rearm(popup::AUTO_PANEL);
+        picker.rearm(0);
+        assert!(!picker.panel.request(true));
+        assert!(!picker.menu.request(true));
+        assert!(!picker.navigation_due(None, true));
+        assert!(picker.navigation_due(Some(Instant::now()), true));
     }
 }
 

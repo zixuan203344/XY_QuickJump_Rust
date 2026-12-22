@@ -96,6 +96,7 @@ struct Ui {
     hover_enabled: Cell<bool>,
     hover_button: Cell<Hit>,
     pending_hover: Cell<Option<Instant>>,
+    hover_refresh: Cell<bool>,
     open_search: Cell<bool>,
     events: RefCell<VecDeque<Action>>,
     closed: Cell<bool>,
@@ -225,7 +226,11 @@ impl Panel {
                         cy: follow.height,
                     }),
                 }),
-                data: RefCell::new(Model::new(cfg, groups)),
+                data: RefCell::new(if preview {
+                    Model::new(cfg, groups)
+                } else {
+                    Model::loading(cfg, groups)
+                }),
                 view: RefCell::new(main_view(
                     style,
                     !global && cfg.get("窗口位置", "两侧") == "上下",
@@ -234,6 +239,7 @@ impl Panel {
                 hover_enabled: Cell::new(!global && !preview && hover_mode(cfg)),
                 hover_button: Cell::new(Hit::Empty),
                 pending_hover: Cell::new(None),
+                hover_refresh: Cell::new(false),
                 open_search: Cell::new(false),
                 events: RefCell::new(VecDeque::new()),
                 closed: Cell::new(false),
@@ -271,6 +277,9 @@ impl Panel {
                 panel.place();
             }
             panel.ui.refresh(true);
+            if !preview {
+                UpdateWindow(hwnd);
+            }
             Ok(panel)
         }
     }
@@ -295,6 +304,12 @@ impl Panel {
         self.ui.manual_layout.set(false);
         self.ui.sync_position(false);
         self.ui.resize();
+    }
+
+    pub(crate) fn finish_initial(&mut self, entries: &[Entry]) {
+        if self.ui.data.borrow_mut().finish_initial(entries) {
+            self.ui.refresh(true);
+        }
     }
 
     pub(crate) fn update_current(&mut self, entries: &[Entry]) {
@@ -375,7 +390,13 @@ impl Panel {
         if let Some(tip) = &mut self.tip {
             tip.tick(&self.ui);
         }
-        self.ui.events.borrow_mut().pop_front()
+        // A sweep requests at most the last group's refresh. Never discard
+        // an explicit F5 or click when crossing another button before this tick.
+        let action = self.ui.events.borrow_mut().pop_front();
+        if matches!(action, None | Some(Action::Refresh)) && self.ui.hover_refresh.replace(false) {
+            return Some(Action::Refresh);
+        }
+        action
     }
 
     pub fn results(
@@ -532,16 +553,16 @@ impl Ui {
             return;
         }
         if self.per_pixel.get() {
-            self.present(self.hwnd, null_mut(), false);
+            self.present(self.hwnd, null_mut(), false, null());
         } else {
             let dc = GetDC(self.hwnd);
             if !dc.is_null() {
-                self.present(self.hwnd, dc, false);
+                self.present(self.hwnd, dc, false, null());
                 ReleaseDC(self.hwnd, dc);
             }
         }
         if let Some(list) = self.visible_list() {
-            self.present(list.hwnd, null_mut(), false);
+            self.present(list.hwnd, null_mut(), false, null());
         }
     }
 
@@ -565,7 +586,7 @@ impl Ui {
                     .borrow()
                     .print_edit(self.edit, editing && self.caret.get());
             }
-            self.present(hwnd, dc, true);
+            self.present(hwnd, dc, true, null());
         });
         EndPaint(hwnd, &ps);
     }
@@ -717,7 +738,7 @@ impl Ui {
         }
         self.view.borrow_mut().resize(r.right, r.bottom);
         self.position_edit();
-        self.place_list();
+        self.place_list(false);
         self.tip_changed.set(true);
         self.redraw();
     }
@@ -744,7 +765,7 @@ impl Ui {
         self.position_edit();
         if let Some(list) = self.visible_list() {
             list.view.borrow_mut().measure(&self.data.borrow(), reset);
-            self.place_list();
+            self.place_list(false);
         }
         if hovered {
             let hit = self.cursor_hit();
@@ -756,6 +777,7 @@ impl Ui {
     }
 
     fn input(&self) {
+        self.data.borrow_mut().cancel_initial();
         let text = unsafe {
             let length = GetWindowTextLengthW(self.edit) + 1;
             let mut buf = vec![0u16; length as usize];
@@ -891,6 +913,7 @@ impl Ui {
     }
 
     fn navigate(&self, key: u16) {
+        self.data.borrow_mut().cancel_initial();
         self.search(true);
         if self.view.borrow().is_toolbar() && !self.expanded() {
             self.expand();
@@ -929,7 +952,11 @@ impl Ui {
     }
 
     fn select(&self, index: usize) {
-        self.data.borrow_mut().selected = Some(index);
+        {
+            let mut data = self.data.borrow_mut();
+            data.cancel_initial();
+            data.selected = Some(index);
+        }
         let mut view = self.rows().borrow_mut();
         view.reveal(index);
         view.hover = Hit::Empty;
@@ -966,27 +993,66 @@ impl Ui {
     }
 
     fn group(&self, group: usize, focus: bool) {
-        self.open_search.set(false);
-        self.keyboard_cursor.set(None);
-        {
+        let toolbar = self.view.borrow().is_toolbar();
+        let (changed, hover_refresh) = {
             let mut data = self.data.borrow_mut();
-            data.active = group;
-            data.query.clear();
-            data.search();
-        }
-        self.events
-            .borrow_mut()
-            .retain(|a| !matches!(a, Action::Search(_) | Action::Refresh));
+            data.cancel_initial();
+            let changed = data.active != group || !data.query.is_empty();
+            // Re-entering a visible group must not disturb a selection or scroll.
+            if !changed && !focus && (!toolbar || self.expanded()) {
+                return;
+            }
+            if changed {
+                data.active = group;
+                data.query.clear();
+                data.search();
+            }
+            // The folder watcher already maintains Current and its union.
+            let hover_refresh = !focus
+                && (group == 4 || (matches!(group, 0 | 3) && !data.cfg.on("列表自动刷新", true)));
+            (changed, hover_refresh)
+        };
+        self.open_search.set(false);
+        self.pending_hover.set(None);
+        self.keyboard_cursor.set(None);
+        self.hover_refresh.set(hover_refresh);
+        self.events.borrow_mut().retain(|a| match a {
+            Action::Search(_) => false,
+            Action::Refresh => !focus,
+            _ => true,
+        });
         unsafe {
-            SetWindowTextW(self.edit, w!(""));
+            if GetWindowTextLengthW(self.edit) != 0 {
+                SetWindowTextW(self.edit, w!(""));
+            }
             if focus {
                 SetFocus(self.edit);
             }
         }
-        self.expand();
-        self.refresh(true);
-        // Crossing static groups should not query every external manager.
-        if focus || matches!(group, 0 | 3 | 4) {
+        // Group changes don't alter the toolbar's controls or the edit bounds.
+        // Only measure the surface that actually displays the new rows.
+        if toolbar {
+            self.expand();
+            if let Some(list) = self.visible_list() {
+                list.view.borrow_mut().measure(&self.data.borrow(), changed);
+                self.place_list(true);
+            }
+        } else if changed {
+            self.view.borrow_mut().measure(&self.data.borrow(), true);
+            if !focus {
+                let hit = self.cursor_hit();
+                self.view.borrow_mut().hover = hit;
+            }
+        }
+        self.sync_hover_enter();
+        self.tip_changed.set(true);
+        unsafe {
+            InvalidateRect(self.hwnd, null(), 0);
+            if !focus {
+                UpdateWindow(self.hwnd);
+            }
+        }
+        if focus {
             self.push(Action::Refresh);
         }
     }
@@ -994,6 +1060,9 @@ impl Ui {
     fn click(&self, hwnd: HWND, p: POINT, double: bool) {
         let hit = self.surface(hwnd).borrow().hit(p);
         self.pending_hover.set(None);
+        if self.hover_enabled.get() && hwnd == self.hwnd {
+            self.hover_button.set(hit);
+        }
         self.tip_changed.set(true);
         match hit {
             Hit::Close => self.closed.set(true),
@@ -1014,7 +1083,7 @@ impl Ui {
             }
             Hit::ActivePath => self.jump_active(),
             Hit::Overflow => self.overflow(),
-            Hit::Button(i) => self.button(i, false),
+            Hit::Button(i) => self.button(i),
             Hit::Empty => self.collapse(),
             Hit::Scroll(horizontal) => {
                 self.surface(hwnd)
@@ -1076,18 +1145,21 @@ impl Ui {
             }
             self.keyboard_cursor.set(None);
         }
-        {
+        let hover = self.hover_enabled.get() && hwnd == self.hwnd;
+        let hit = {
             let mut v = self.surface(hwnd).borrow_mut();
             if let Some((horizontal, _)) = v.drag {
                 v.drag_bar(horizontal, p, false);
+                Hit::Empty
             } else {
                 let hit = v.hit(p);
-                if v.hover == hit {
+                if v.hover == hit && (!hover || self.hover_button.get() == hit) {
                     return;
                 }
                 v.hover = hit;
+                hit
             }
-        }
+        };
         self.sync_hover_enter();
         unsafe {
             TrackMouseEvent(&mut TRACKMOUSEEVENT {
@@ -1096,9 +1168,12 @@ impl Ui {
                 hwndTrack: hwnd,
                 dwHoverTime: 0,
             });
+            InvalidateRect(hwnd, null(), 0);
         }
         self.tip_changed.set(true);
-        self.redraw();
+        if hover {
+            self.hover_move(hit);
+        }
     }
 
     fn wheel(&self, message: u32, w: WPARAM, l: LPARAM) {
@@ -1132,10 +1207,17 @@ impl Ui {
             WM_MOUSEMOVE => self.mouse_move(hwnd, point(l)),
             WM_MOUSELEAVE => {
                 self.keyboard_cursor.set(None);
-                self.surface(hwnd).borrow_mut().hover = Hit::Empty;
-                self.sync_hover_enter();
-                self.tip_changed.set(true);
-                self.redraw();
+                if self.hover_enabled.get() && hwnd == self.hwnd {
+                    self.hover_leave();
+                }
+                let mut view = self.surface(hwnd).borrow_mut();
+                if view.hover != Hit::Empty {
+                    view.hover = Hit::Empty;
+                    drop(view);
+                    self.sync_hover_enter();
+                    self.tip_changed.set(true);
+                    InvalidateRect(hwnd, null(), 0);
+                }
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => self.wheel(msg, w, l),
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
@@ -1410,7 +1492,7 @@ unsafe fn panel_message(ui: &Ui, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         WM_ERASEBKGND => return 1,
         WM_PRINTCLIENT => ui.view.borrow().print(w as HDC),
         WM_SIZE => ui.resize(),
-        WM_MOVE => ui.place_list(),
+        WM_MOVE => ui.place_list(false),
         WM_SHOWWINDOW => {
             if w == 0 {
                 ui.collapse();

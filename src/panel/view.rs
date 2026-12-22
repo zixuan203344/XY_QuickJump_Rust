@@ -1482,6 +1482,8 @@ impl View {
         if self.count == 0 {
             let text = if data.awaiting || data.deadline.is_some() {
                 "搜索中…"
+            } else if data.loading_current && data.active == 0 {
+                "正在读取打开的目录…"
             } else if data.query.is_empty() {
                 "没有可显示的路径"
             } else {
