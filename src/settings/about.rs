@@ -40,7 +40,7 @@ impl Form {
                 REPO,
                 120,
             ),
-            (ORIGINAL, ORIGINAL_LINK, "原版项目：逍遥", ORIGINAL_URL, 158),
+            (ORIGINAL, ORIGINAL_LINK, "参考项目：逍遥", ORIGINAL_URL, 158),
         ] {
             // Keep the full URL as the accessible name of the icon-only button.
             self.button(url, id, [176, y, 34, 34])?;
