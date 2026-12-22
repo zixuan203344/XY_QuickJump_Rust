@@ -1446,25 +1446,6 @@ impl View {
                 radius,
             );
         }
-        if preview {
-            if let Some(bg) = palette::menu_color(&data.cfg) {
-                let row = Area::new(
-                    l.list.x,
-                    l.list.y + l.list.h - self.line - px(10),
-                    l.list.w,
-                    self.line + px(10),
-                );
-                if row.y >= l.list.y {
-                    c.fill(row, bg, radius);
-                    c.label(
-                        row.inset(px(8), 0),
-                        "路径菜单预览",
-                        contrast(bg),
-                        DT_END_ELLIPSIS,
-                    );
-                }
-            }
-        }
         if l.foot.h > 0 {
             c.fill(Area { h: 1, ..l.foot }, s.border, 0);
             let hint = if preview {

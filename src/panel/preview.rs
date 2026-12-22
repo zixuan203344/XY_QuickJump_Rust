@@ -1,9 +1,10 @@
 use super::*;
 use position::{fit, outer_size, scale};
 
-const PROPERTY: *const u16 = w!("XYJump.AppearancePreview");
-const INSET: *const u16 = w!("XYJump.PreviewInset");
-pub(super) const DOCK: u32 = WM_APP + 50;
+pub(crate) const PROPERTY: *const u16 = w!("XYJump.AppearancePreview");
+pub(crate) const MENU: *const u16 = w!("XYJump.MenuPreview");
+pub(crate) const INSET: *const u16 = w!("XYJump.PreviewInset");
+pub(crate) const DOCK: u32 = WM_APP + 50;
 
 pub(super) struct Dock {
     pub owner: HWND,
@@ -35,7 +36,7 @@ fn placement(work: RECT, owner: RECT, width: i32, height: i32, gap: i32) -> Opti
 
 // The settings layout can use a smaller scale than the monitor on narrow screens.
 // Only the settings' surplus client width belongs to an inset preview.
-fn layout(
+pub(crate) fn layout(
     work: RECT,
     owner: RECT,
     client: RECT,
@@ -200,16 +201,19 @@ impl Preview {
     }
 
     pub unsafe fn attached(owner: HWND) -> bool {
-        !GetPropW(owner, PROPERTY).is_null()
+        !GetPropW(owner, PROPERTY).is_null() || !GetPropW(owner, MENU).is_null()
     }
     pub unsafe fn inset(owner: HWND) -> i32 {
         GetPropW(owner, INSET) as i32
     }
 
     pub unsafe fn dock(owner: HWND) {
-        let preview = GetPropW(owner, PROPERTY);
-        if !preview.is_null() {
-            SendMessageW(preview, DOCK, 0, 0);
+        // The menu uses the panel's final rectangle when both previews are open.
+        for property in [PROPERTY, MENU] {
+            let preview = GetPropW(owner, property);
+            if !preview.is_null() {
+                SendMessageW(preview, DOCK, 0, 0);
+            }
         }
     }
 

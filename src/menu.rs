@@ -1,3 +1,8 @@
+mod outline;
+mod paint;
+pub(crate) mod preview;
+use outline::Row;
+
 use crate::{
     config::{folder, Config, Entry},
     panel::coordinate,
@@ -38,16 +43,12 @@ use Command::*;
 struct Menu {
     root: HMENU,
     items: Vec<Command>,
-    icons: Vec<windows_sys::Win32::Graphics::Gdi::HBITMAP>,
-    background: windows_sys::Win32::Graphics::Gdi::HBRUSH,
 }
 impl Menu {
     fn new() -> Self {
         Self {
             root: unsafe { CreatePopupMenu() },
             items: vec![],
-            icons: vec![],
-            background: std::ptr::null_mut(),
         }
     }
     fn add(&mut self, parent: HMENU, label: &str, action: Command) {
@@ -56,121 +57,9 @@ impl Menu {
             AppendMenuW(parent, MF_STRING, self.items.len(), wide(label).as_ptr());
         }
     }
-    fn sub(&self, label: &str) -> HMENU {
-        unsafe {
-            let sub = CreatePopupMenu();
-            AppendMenuW(self.root, MF_POPUP, sub as usize, wide(label).as_ptr());
-            sub
-        }
-    }
     fn divider(&self) {
         unsafe {
             AppendMenuW(self.root, MF_SEPARATOR, 0, null());
-        }
-    }
-    fn rows<'a>(
-        &mut self,
-        parent: HMENU,
-        rows: &'a [Entry],
-        cfg: &Config,
-        keys: &mut impl Iterator<Item = char>,
-        names: &mut std::collections::HashMap<&'a str, usize>,
-    ) {
-        let only = cfg.on("只显示文件夹名", false);
-        let first = cfg.on("文件夹名显示在前", false);
-        let icons = cfg.on("是否加载图标", true);
-        for row in rows {
-            let label = row.label(only, first, names);
-            let label = if label.contains('&') {
-                std::borrow::Cow::Owned(label.replace('&', "&&"))
-            } else {
-                label
-            };
-            let command = Choose(row.path.clone());
-            if let Some(c) = keys.next() {
-                self.add(parent, &format!("(&{c}) {label}"), command);
-            } else {
-                self.add(parent, &label, command);
-            }
-            if icons {
-                self.icon(parent);
-            }
-        }
-    }
-    fn icon(&mut self, parent: HMENU) {
-        unsafe {
-            use windows_sys::Win32::{
-                Graphics::Gdi::*,
-                UI::Shell::{
-                    SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON,
-                    SHGFI_USEFILEATTRIBUTES,
-                },
-            };
-            if self.icons.is_empty() {
-                let mut info: SHFILEINFOW = zeroed();
-                if SHGetFileInfoW(
-                    wide("folder").as_ptr(),
-                    16,
-                    &mut info,
-                    std::mem::size_of::<SHFILEINFOW>() as u32,
-                    SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
-                ) == 0
-                {
-                    return;
-                }
-                let screen = GetDC(std::ptr::null_mut());
-                let dc = CreateCompatibleDC(screen);
-                let size = GetSystemMetrics(SM_CXSMICON);
-                let mut bmi: BITMAPINFO = zeroed();
-                bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                bmi.bmiHeader.biWidth = size;
-                bmi.bmiHeader.biHeight = -size;
-                bmi.bmiHeader.biPlanes = 1;
-                bmi.bmiHeader.biBitCount = 32;
-                let mut bits = std::ptr::null_mut();
-                let bitmap =
-                    CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-                if !bitmap.is_null() {
-                    let old = SelectObject(dc, bitmap);
-                    DrawIconEx(
-                        dc,
-                        0,
-                        0,
-                        info.hIcon,
-                        size,
-                        size,
-                        0,
-                        std::ptr::null_mut(),
-                        DI_NORMAL,
-                    );
-                    SelectObject(dc, old);
-                    self.icons.push(bitmap);
-                }
-                DestroyIcon(info.hIcon);
-                DeleteDC(dc);
-                ReleaseDC(std::ptr::null_mut(), screen);
-            }
-            if let Some(&bitmap) = self.icons.first() {
-                let data = MENUITEMINFOW {
-                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                    fMask: MIIM_BITMAP,
-                    hbmpItem: bitmap,
-                    ..zeroed()
-                };
-                SetMenuItemInfoW(parent, self.items.len() as u32, 0, &data);
-            }
-        }
-    }
-    fn group(&mut self, label: &str, rows: &[Entry], cfg: &Config) {
-        if !rows.is_empty() {
-            let sub = self.sub(label);
-            self.rows(
-                sub,
-                rows,
-                cfg,
-                &mut "1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars(),
-                &mut Default::default(),
-            );
         }
     }
     fn settings(&mut self, parent: HMENU, cfg: &Config, local: bool) {
@@ -226,11 +115,7 @@ impl Menu {
             if id <= 0 {
                 return Close;
             }
-            match self.items.swap_remove(id as usize - 1) {
-                Choose(s) if GetAsyncKeyState(VK_SHIFT as i32) < 0 => Copy(s),
-                Choose(s) if GetAsyncKeyState(VK_CONTROL as i32) < 0 => Open(s),
-                cmd => cmd,
-            }
+            self.items.swap_remove(id as usize - 1)
         }
     }
 }
@@ -238,15 +123,17 @@ impl Drop for Menu {
     fn drop(&mut self) {
         unsafe {
             DestroyMenu(self.root);
-            if !self.background.is_null() {
-                windows_sys::Win32::Graphics::Gdi::DeleteObject(self.background);
-            }
-            for icon in self.icons.drain(..) {
-                windows_sys::Win32::Graphics::Gdi::DeleteObject(icon);
-            }
         }
     }
 }
+fn modified(command: Command) -> Command {
+    match command {
+        Choose(s) if unsafe { GetAsyncKeyState(VK_SHIFT as i32) } < 0 => Copy(s),
+        Choose(s) if unsafe { GetAsyncKeyState(VK_CONTROL as i32) } < 0 => Open(s),
+        cmd => cmd,
+    }
+}
+
 fn mouse() -> POINT {
     unsafe {
         let mut p = zeroed();
@@ -338,55 +225,7 @@ fn computer() -> Vec<Entry> {
     entries
 }
 pub fn paths(owner: HWND, cfg: &Config, target: &Target, global: bool, groups: &Groups) -> Command {
-    let mut m = Menu::new();
-    let hint = if global {
-        cfg.get("全局性菜单项功能", "复制到剪切板")
-    } else {
-        "跳转"
-    };
-    unsafe {
-        AppendMenuW(
-            m.root,
-            MF_DISABLED | MF_GRAYED,
-            0,
-            wide(&format!("{hint}   ·   Shift 复制   Ctrl 打开")).as_ptr(),
-        );
-    }
-    let mut keys = "1234567890IJKLNQRUVWXYZ".chars();
-    let mut names = std::collections::HashMap::new();
-    if let Some(active) = groups[0].1.first() {
-        m.rows(
-            m.root,
-            &groups[0].1,
-            cfg,
-            &mut std::iter::once('A').chain(&mut keys),
-            &mut names,
-        );
-        m.add(m.root, "(&T) 将当前路径加入常用", Add(active.path.clone()));
-    } else if !global {
-        if let Some(path) = crate::dialog::current(target.hwnd) {
-            m.add(m.root, "(&T) 将当前路径加入常用", Add(path));
-        }
-    }
-    m.divider();
-    let common = &groups[1].1;
-    let count = common
-        .len()
-        .min(cfg.num("常用路径最多显示数量", 9).max(0) as usize);
-    m.rows(m.root, &common[..count], cfg, &mut keys, &mut names);
-    m.group("(&M) 更多常用", &common[count..], cfg);
-    for ((name, rows), c) in groups.iter().skip(5).zip("BDEFG".chars()) {
-        m.group(&format!("(&{c}) {}", name.replace('&', "&&")), rows, cfg);
-    }
-    if cfg.on("显示此电脑子菜单", true) {
-        m.group("(&P) 此电脑", &computer(), cfg);
-    }
-    m.group("(&H) 历史打开", &groups[2].1, cfg);
-    m.group("(&O) DO 收藏夹", &groups[4].1, cfg);
-    m.divider();
-    let sub = m.sub("(&S) 更多设置");
-    m.settings(sub, cfg, !global);
-    m.add(m.root, "(&C) 关闭菜单", Close);
+    let rows = outline::build(cfg, groups, global, Some(target));
     let mut p = mouse();
     if !global {
         let mut rect = RECT::default();
@@ -412,62 +251,5 @@ pub fn paths(owner: HWND, cfg: &Config, target: &Target, global: bool, groups: &
         p.x = at("弹出位置X坐标", rect.left, p.x);
         p.y = at("弹出位置Y坐标", rect.top, p.y);
     }
-    if let Some(color) = crate::palette::menu_color(cfg) {
-        unsafe {
-            m.background = windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(color);
-            let info = MENUINFO {
-                cbSize: std::mem::size_of::<MENUINFO>() as u32,
-                fMask: MIM_BACKGROUND | MIM_APPLYTOSUBMENUS,
-                hbrBack: m.background,
-                ..Default::default()
-            };
-            SetMenuInfo(m.root, &info);
-        }
-    }
-    m.run(owner, p)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_submenu_can_hide_icons_and_shorten_duplicate_names_without_changing_targets() {
-        let rows = [
-            Entry::plain(r"C:\one\A&B".into()),
-            Entry::plain(r"D:\two\A&B".into()),
-        ];
-        for compact in [false, true] {
-            let mut cfg = Config::from_text("[基础配置]\n文件夹名显示在前=开启");
-            cfg.set("只显示文件夹名", if compact { "开启" } else { "关闭" });
-            cfg.set("是否加载图标", if compact { "关闭" } else { "开启" });
-            let mut menu = Menu::new();
-            menu.group("常用", &rows, &cfg);
-            let submenu = unsafe { GetSubMenu(menu.root, 0) };
-            for (index, entry) in rows.iter().enumerate() {
-                let mut text = [0u16; 128];
-                let mut info = MENUITEMINFOW {
-                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                    fMask: MIIM_STRING | MIIM_BITMAP | MIIM_ID,
-                    dwTypeData: text.as_mut_ptr(),
-                    cch: text.len() as u32,
-                    ..Default::default()
-                };
-                assert_ne!(
-                    unsafe { GetMenuItemInfoW(submenu, index as u32, 1, &mut info) },
-                    0
-                );
-                let label = String::from_utf16_lossy(&text[..info.cch as usize]);
-                assert!(label.contains("A&&B"));
-                assert_eq!(label.contains('\\'), !compact);
-                assert_eq!(info.hbmpItem.is_null(), compact);
-                if compact && index == 1 {
-                    assert!(label.contains("(2)"));
-                }
-                assert!(
-                    matches!(&menu.items[info.wID as usize - 1], Choose(path) if path == &entry.path)
-                );
-            }
-        }
-    }
+    paint::track(owner, p, cfg, rows)
 }

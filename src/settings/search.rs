@@ -332,7 +332,6 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
         ],
         Page::Menu => &[
             ("是否加载图标", "显示图标", "菜单显示"),
-            ("显示此电脑子菜单", "显示「此电脑」子菜单", "我的电脑"),
             ("只显示文件夹名", "只显示文件夹名", ""),
             ("文件夹名显示在前", "文件夹名显示在前", ""),
             ("失效路径显示设置", "显示失效路径", "无效路径"),
@@ -359,6 +358,12 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
                 "发送给 DC 的键",
                 "文件管理器 Double Commander 导出标签路径 录制 快捷键 组合键",
             ),
+        ],
+        Page::Quick => &[
+            (quick_menu::SECTION,"菜单项与顺序","Ctrl+G 勾选 显示 拖动 排序 名称 快捷字母 分隔线 子菜单 缩进 路径来源 直接展开 更多常用 显示此电脑子菜单 我的电脑 历史打开 关闭菜单"),
+            (quick_menu::ALIGN,"两段式对齐","文件夹名 路径名 两列 左对齐"),
+            (quick_menu::THEME,"快捷菜单主题","配色 默认 晴海 松石 紫藤 琥珀 蔷薇 青苔 跟随外观"),
+            (quick_menu::MODE,"快捷菜单明暗","明暗模式 深色 浅色 跟随系统 跟随外观"),
         ],
         Page::Panel => &[
             (

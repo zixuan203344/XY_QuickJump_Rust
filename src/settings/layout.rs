@@ -116,6 +116,9 @@ impl Space {
                 (Page::General, 41 | 74 | 78) => &[287, 435, 600],
                 (Page::Jump, 42..=46) => &[320, 520, 680],
                 (Page::Appearance, 307 | 311) => &[312, 500, 688],
+                (Page::Quick, 12..=16) => &[435, 655],
+                (Page::Quick, 317) => &[207, 276, 345, 414, 499, 600, 690],
+                (Page::Quick, _) => &[350],
                 _ => &[370, 615],
             };
             stretch(&mut left, &mut width, x, w, dx, columns);
@@ -124,6 +127,7 @@ impl Space {
             // editor follow its lower edge; regular forms get bounded spacing.
             let editors: &[i32] = match self.page {
                 Page::Rules => &[100, 250],
+                Page::Quick => &[270],
                 Page::Favorites | Page::Advanced => &[210],
                 Page::Search => &[270],
                 _ => &[],
@@ -188,6 +192,9 @@ pub(super) unsafe fn resize(hwnd: HWND) {
     }
     if !batch.is_null() {
         EndDeferWindowPos(batch);
+        if page == Page::Quick && !GetDlgItem(hwnd, quick::LIST).is_null() {
+            quick::resize(hwnd, space.dpi);
+        }
         if page == Page::Jump {
             let list = GetDlgItem(hwnd, jump::LIST);
             if !list.is_null() {

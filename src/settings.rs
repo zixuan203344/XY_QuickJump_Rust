@@ -7,6 +7,7 @@ mod jump_editor;
 mod layout;
 mod pages;
 mod persistence;
+mod quick;
 mod search;
 mod theme;
 mod widgets;
@@ -46,6 +47,7 @@ use xyjump::popup::{
     Preview, SettingsEntry, SettingsExit as Exit, SettingsLink, SETTINGS_REQUEST,
     SETTINGS_WIDTH as WIDTH,
 };
+use xyjump::{quick_menu, MenuPreview};
 
 const TITLE: &str = "XYJump · 快速跳转设置";
 unsafe fn preview_inset(hwnd: HWND) -> i32 {
@@ -220,6 +222,9 @@ unsafe fn child(
 
 // Keep state in the modal loop, never behind a pointer borrowed by reentrant Win32 callbacks.
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if let Some(result) = quick::dialog(hwnd, msg, wp, lp) {
+        return result;
+    }
     let code = wp >> 16;
     let control = wp as u16 as i32;
     let field_changed = msg == WM_COMMAND
@@ -344,6 +349,8 @@ pub fn show(cfg: Config, entry: SettingsEntry, link: &SettingsLink) -> Result<Ex
             permanent: 0,
             widgets: widgets::Widgets::default(),
             preview: None,
+            menu_preview: None,
+            quick: quick::Editor::default(),
             search: search::Search::default(),
             edits: edits::History::default(),
             update: about::Update::default(),
@@ -379,6 +386,8 @@ struct Form {
     permanent: usize,
     widgets: widgets::Widgets,
     preview: Option<Preview>,
+    menu_preview: Option<MenuPreview>,
+    quick: quick::Editor,
     layout: Rc<layout::Layout>,
     search: search::Search,
     edits: edits::History,
@@ -389,6 +398,7 @@ impl Drop for Form {
     fn drop(&mut self) {
         unsafe {
             self.preview.take();
+            self.menu_preview.take();
             layout::detach(self.hwnd);
             theme::select(self.hwnd, palette::DEFAULT);
             DestroyWindow(self.hwnd);
@@ -555,7 +565,7 @@ impl Form {
                 name,
                 NAV + i as i32,
                 i == 0,
-                [10, 51 + i as i32 * 32, 134, 30],
+                [10, 46 + i as i32 * 30, 134, 28],
             )?;
         }
         let search = self.control(
@@ -777,6 +787,7 @@ impl Form {
             SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0);
         }
         self.preview.take();
+        self.menu_preview.take();
         self.layout.page(self.page, self.permanent);
         for child in self.children.drain(self.permanent..) {
             DestroyWindow(child);
@@ -801,6 +812,10 @@ impl Form {
         result?;
         if !self.search.active() {
             match self.page {
+                Page::Quick => {
+                    self.menu_preview =
+                        Some(MenuPreview::new(self.hwnd, cfg, self.quick.selected())?);
+                }
                 Page::Menu => {
                     // A collapsed toolbar would hide the rows whose labels are being edited.
                     let mut sample = cfg.clone();
@@ -811,6 +826,9 @@ impl Form {
                     self.preview = Some(Preview::new(self.hwnd, cfg)?);
                 }
                 _ => {}
+            }
+            if matches!(self.page, Page::Appearance | Page::Menu) {
+                self.menu_preview = Some(MenuPreview::new(self.hwnd, cfg, None)?);
             }
         }
         layout::resize(self.hwnd);
@@ -824,6 +842,23 @@ impl Form {
         }
         Ok(())
     }
+    unsafe fn update_menu_preview(&self, draft: &Config) {
+        if let Some(preview) = &self.menu_preview {
+            let old = preview_inset(self.hwnd);
+            preview.update(
+                draft,
+                if self.page == Page::Quick {
+                    self.quick.selected()
+                } else {
+                    None
+                },
+            );
+            if old != preview_inset(self.hwnd) {
+                layout::resize(self.hwnd);
+            }
+        }
+    }
+
     unsafe fn sync_tabs(&self) {
         for (i, &(page, _)) in PAGES.iter().enumerate() {
             SendMessageW(
@@ -888,6 +923,9 @@ impl Form {
             for field in &self.fields {
                 let key = field.key;
                 match field.kind {
+                    Kind::Lines if key == quick_menu::SECTION => {
+                        quick_menu::Layout::defaults(&defaults).save(draft)
+                    }
                     Kind::Lines => draft.set_lines(
                         key,
                         &defaults.lines(key).map(str::to_owned).collect::<Vec<_>>(),
@@ -907,6 +945,14 @@ impl Form {
     // Do not round-trip untouched values through their controls: missing keys, legacy
     // switch spellings, section comments and unknown options must survive editing.
     unsafe fn collect(&self, draft: &mut Config) -> bool {
+        if self.page == Page::Quick && !self.search.active() {
+            if let Err(err) = quick_menu::Layout::checked(draft) {
+                self.error(&format!("{err:#}"));
+                self.sync_tabs();
+                SetFocus(self.input(quick_menu::SECTION));
+                return false;
+            }
+        }
         for field in &self.fields {
             if let Err(e) = field.apply(draft, &self.widgets) {
                 self.sync_tabs();
@@ -969,6 +1015,19 @@ impl Form {
                 }
                 _ => {}
             }
+            if self.page == Page::Quick && !self.search.active() {
+                match self.quick_event(&msg, &mut draft) {
+                    Ok(true) => {
+                        self.update_menu_preview(&draft);
+                        continue;
+                    }
+                    Err(error) => {
+                        self.error(&format!("{error:#}"));
+                        continue;
+                    }
+                    Ok(false) => {}
+                }
+            }
             if diagnostics::dispatch(&mut report, &msg) {
                 if standalone && report.is_none() && msg.wParam as i32 == IDCANCEL {
                     return Ok(Exit::Cancelled);
@@ -1026,6 +1085,9 @@ impl Form {
                     }
                     if let Some(i) = changed {
                         self.record_field(&mut draft, i, msg.wParam);
+                    }
+                    if self.menu_preview.is_some() && (changed.is_some() || msg.lParam == 0) {
+                        self.update_menu_preview(&draft);
                     }
                     if let Some(preview) = &self.preview {
                         match key {
@@ -1184,6 +1246,7 @@ impl Form {
                     && self.fields.iter().any(|f| {
                         f.hwnd == msg.hwnd
                             && f.key != xyjump::target::JUMP_RULES
+                            && f.key != quick_menu::SECTION
                             && matches!(f.kind, Kind::Value(..) | Kind::Lines | Kind::Ini)
                     })
                 {
@@ -1433,7 +1496,7 @@ impl Field {
             Kind::Lines | Kind::Ini => {
                 // The native rule list projects the draft; accepted row operations
                 // already update the section and history together.
-                if key == xyjump::target::JUMP_RULES
+                if matches!(key, xyjump::target::JUMP_RULES | quick_menu::SECTION)
                     || SendMessageW(self.hwnd, EM_GETMODIFY, 0, 0) == 0
                 {
                     return Ok(());
@@ -1449,6 +1512,7 @@ impl Field {
                         validate_rules(section, edited.lines(section))?;
                     }
                     jump::validate(&edited, &text)?;
+                    quick_menu::Layout::checked(&edited).map_err(|e| anyhow::anyhow!("{e:#}"))?;
                     *cfg = edited;
                 } else {
                     let mut lines = Vec::new();

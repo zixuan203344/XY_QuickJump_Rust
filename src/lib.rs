@@ -6,6 +6,8 @@ pub mod icon;
 mod item_editor;
 mod items;
 mod menu;
+pub mod quick_menu;
+pub use menu::preview::MenuPreview;
 pub mod notice;
 pub mod palette;
 mod panel;

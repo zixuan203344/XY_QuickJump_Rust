@@ -11,6 +11,7 @@ pub(super) enum Page {
     Favorites,
     Rules,
     Menu,
+    Quick,
     Panel,
     Appearance,
     Buttons,
@@ -25,6 +26,7 @@ pub(super) const PAGES: &[(Page, &str)] = &[
     (Page::Favorites, "常用路径"),
     (Page::Rules, "窗口规则"),
     (Page::Menu, "菜单与来源"),
+    (Page::Quick, "快捷菜单"),
     (Page::Panel, "跟随窗口"),
     (Page::Appearance, "外观"),
     (Page::Buttons, "顶部按钮"),
@@ -267,13 +269,7 @@ impl Form {
                     [176, 107, 551],
                 )?;
                 self.section("快捷菜单 · 不影响跟随窗口", 144)?;
-                self.check(
-                    cfg,
-                    "显示此电脑子菜单",
-                    "显示「此电脑」子菜单",
-                    true,
-                    [176, 173, 266],
-                )?;
+                self.label("在「快捷菜单」中配置菜单项与次序。", [176, 177, 280, 22])?;
                 self.field(
                     cfg,
                     "常用路径最多显示数量",
@@ -319,6 +315,7 @@ impl Form {
                     [176, 379, 551, 23],
                 )?;
             }
+            Page::Quick => self.quick_page(cfg)?,
             Page::Panel => {
                 self.section("窗口位置与大小", 12)?;
                 self.choice(

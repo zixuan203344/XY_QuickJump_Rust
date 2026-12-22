@@ -87,7 +87,7 @@ impl Form {
         theme::swatches(self.hwnd, dark, style);
         let hex = |c: u32| format!("{:06X}", c.swap_bytes() >> 8);
         let values = [
-            hex(theme.menu()),
+            hex(theme.menu(dark)),
             hex(colors.accent),
             hex(colors.background),
             hex(colors.text),

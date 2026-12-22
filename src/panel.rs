@@ -1,7 +1,7 @@
 mod dropdown;
 mod model;
 mod position;
-mod preview;
+pub(crate) mod preview;
 mod view;
 pub use preview::Preview;
 

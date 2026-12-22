@@ -19,7 +19,7 @@ pub fn colorref(text: &str) -> Option<u32> {
 use windows_sys::{
     core::w,
     Win32::{
-        Graphics::Gdi::{GetSysColor, COLOR_MENU, COLOR_MENUTEXT, COLOR_WINDOW},
+        Graphics::Gdi::{GetSysColor, COLOR_WINDOW},
         System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
     },
 };
@@ -92,42 +92,42 @@ pub const PALETTES: [Palette; 7] = [
     Palette {
         name: "晴海",
         font: "Segoe UI",
-        points: 10,
+        points: 9,
         light: colors(0xddeffc, 0xf6fbff, 0x102e4d, 0x075799),
         dark: colors(0x0b1d33, 0x122e49, 0xe1f1ff, 0x73d5ff),
     },
     Palette {
         name: "松石",
         font: "Microsoft YaHei UI",
-        points: 10,
+        points: 9,
         light: colors(0xd9f1ed, 0xf4fdfa, 0x153934, 0x006459),
         dark: colors(0x0d2626, 0x153633, 0xe2faf4, 0x62e4c7),
     },
     Palette {
         name: "紫藤",
         font: "Microsoft JhengHei UI",
-        points: 10,
+        points: 9,
         light: colors(0xebe5fa, 0xfcf9ff, 0x342846, 0x6633a5),
         dark: colors(0x201a32, 0x2f2647, 0xf1e9ff, 0xd2b5ff),
     },
     Palette {
         name: "琥珀",
         font: "微软雅黑",
-        points: 10,
+        points: 9,
         light: colors(0xfaebd2, 0xfffbf1, 0x462f1b, 0x934209),
         dark: colors(0x291f19, 0x392a1f, 0xffefd9, 0xffc36c),
     },
     Palette {
         name: "蔷薇",
         font: "Microsoft YaHei UI",
-        points: 11,
+        points: 9,
         light: colors(0xfbe3eb, 0xfff8fa, 0x492532, 0xa32650),
         dark: colors(0x301c26, 0x422535, 0xffe9ef, 0xffabc4),
     },
     Palette {
         name: "青苔",
         font: "等线",
-        points: 11,
+        points: 9,
         light: colors(0xe8efd7, 0xfbfcf2, 0x29351b, 0x46621b),
         dark: colors(0x1b261a, 0x2a3623, 0xf0f7da, 0xb9e57d),
     },
@@ -201,25 +201,97 @@ impl Palette {
         colors
     }
 
-    pub fn menu(&self) -> u32 {
-        if self.name == DEFAULT {
-            return unsafe { GetSysColor(COLOR_MENU) };
-        }
-        // Windows owns native menu text; use the matching surface for its ink.
-        let ink = unsafe { GetSysColor(COLOR_MENUTEXT) };
-        if (ink & 255) + ((ink >> 8) & 255) + ((ink >> 16) & 255) > 382 {
-            self.dark.surface
-        } else {
-            self.light.surface
-        }
+    pub fn menu(&self, dark: bool) -> u32 {
+        let tones = if dark { self.dark } else { self.light };
+        mix(tones.surface, tones.background, 5)
     }
 }
 
-pub fn menu_color(cfg: &Config) -> Option<u32> {
-    colorref(cfg.get("菜单背景颜色", "")).or_else(|| {
-        let theme = selected(cfg);
-        (theme.name != DEFAULT).then(|| theme.menu())
-    })
+#[derive(Clone, Copy)]
+pub struct MenuColors {
+    pub bg: u32,
+    pub fg: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub hover: u32,
+    pub divider: u32,
+    pub key_bg: u32,
+}
+
+fn contrast(a: u32, b: u32) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+pub fn menu_colors(cfg: &Config) -> MenuColors {
+    use crate::quick_menu::{MODE, THEME};
+    let name = cfg.get(THEME, "跟随外观");
+    let mode = cfg.get(MODE, "跟随外观");
+    let theme = if name == "跟随外观" {
+        selected(cfg)
+    } else {
+        &PALETTES[index(name)]
+    };
+    let dark = dark(if mode == "跟随外观" {
+        cfg.get("深浅主题切换", "跟随系统")
+    } else {
+        mode
+    });
+    let c = if dark { theme.dark } else { theme.light };
+    // An explicitly picked menu scheme is independent of the panel's custom background.
+    let inherited = name == "跟随外观" && mode == "跟随外观";
+    let bg = if inherited {
+        colorref(cfg.get("菜单背景颜色", ""))
+    } else {
+        None
+    }
+    .unwrap_or_else(|| theme.menu(dark));
+    let fg = if contrast(c.text, bg) >= 4.5 {
+        c.text
+    } else if luminance(bg) > 0.179 {
+        0
+    } else {
+        0xffffff
+    };
+    let accent = if contrast(c.accent, bg) >= 4.5 {
+        c.accent
+    } else {
+        fg
+    };
+    let hover = mix(bg, accent, 3);
+    let hover = if contrast(fg, hover) >= 4.5 {
+        hover
+    } else {
+        // A mid-tone custom background can be just above the text threshold.
+        mix(
+            bg,
+            if luminance(fg) > luminance(bg) {
+                0
+            } else {
+                0xffffff
+            },
+            3,
+        )
+    };
+    let muted = mix(bg, fg, 12);
+    let key_bg = mix(bg, accent, 1);
+    MenuColors {
+        bg,
+        fg,
+        accent,
+        hover,
+        muted: if contrast(muted, bg) >= 4.5 && contrast(muted, hover) >= 4.5 {
+            muted
+        } else {
+            fg
+        },
+        divider: mix(bg, fg, 3),
+        key_bg: if contrast(accent, key_bg) >= 4.5 {
+            key_bg
+        } else {
+            bg
+        },
+    }
 }
 
 pub fn mix(base: u32, tint: u32, parts: u32) -> u32 {
@@ -227,20 +299,42 @@ pub fn mix(base: u32, tint: u32, parts: u32) -> u32 {
     channel(0xff) | channel(0xff00) | channel(0xff0000)
 }
 
+fn luminance(c: u32) -> f64 {
+    let linear = |v: u32| {
+        let s = f64::from(v & 255) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(c) + 0.7152 * linear(c >> 8) + 0.0722 * linear(c >> 16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn luminance(c: u32) -> f64 {
-        let linear = |v: u32| {
-            let s = f64::from(v & 255) / 255.0;
-            if s <= 0.04045 {
-                s / 12.92
-            } else {
-                ((s + 0.055) / 1.055).powf(2.4)
+    #[test]
+    fn menu_legibility_and_independent_theme() {
+        use crate::quick_menu::{MODE, THEME};
+        let mut cfg = Config::from_text("[基础配置]\n菜单背景颜色=171717");
+        for p in PALETTES {
+            cfg.set(THEME, p.name);
+            for dark in [false, true] {
+                cfg.set(MODE, if dark { "深色" } else { "浅色" });
+                let c = menu_colors(&cfg);
+                assert_eq!(c.bg, p.menu(dark));
+                for (fg, bg) in [
+                    (c.fg, c.bg),
+                    (c.muted, c.bg),
+                    (c.fg, c.hover),
+                    (c.muted, c.hover),
+                    (c.accent, c.key_bg),
+                ] {
+                    assert!(contrast(fg, bg) >= 4.5, "{}: {fg:x} on {bg:x}", p.name);
+                }
             }
-        };
-        0.2126 * linear(c) + 0.7152 * linear(c >> 8) + 0.0722 * linear(c >> 16)
+        }
     }
 
     #[test]

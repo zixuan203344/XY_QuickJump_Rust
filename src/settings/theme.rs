@@ -196,6 +196,7 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
     let swatch = SWATCHES.contains(&id);
     if !(nav
         || swatch
+        || quick::button(id)
         || group
         || foot
         || color
