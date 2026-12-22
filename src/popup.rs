@@ -947,7 +947,8 @@ impl PopupHost {
             Action::Include => Command::Include,
             Action::Exclude => Command::Exclude,
             Action::Settings => Command::Settings,
-            Action::More => menu::more(p.view.hwnd(), &self.cfg, !global),
+            Action::More => menu::more(p.view.hwnd(), &self.cfg, !global, None),
+            Action::HoverMore => p.view.hover_more(&self.cfg),
         };
         self.handle(cmd, Some(&t), global)
     }

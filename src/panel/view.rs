@@ -777,6 +777,22 @@ impl View {
         self.layout.visible
     }
 
+    pub(super) fn menu_button(&self, hit: Hit) -> Option<RECT> {
+        let l = &self.layout;
+        let r = match hit {
+            Hit::More => l.more,
+            Hit::Overflow => l.overflow,
+            Hit::Button(i) if i < l.visible => {
+                let mut rect = l.button(*self.tabs.get(i)?, self.tab_offset).rect();
+                rect.left = rect.left.max(l.tabs.x);
+                rect.right = rect.right.min(l.tabs.x + l.tabs.w);
+                return (rect.right > rect.left).then_some(rect);
+            }
+            _ => return None,
+        };
+        (r.w > 0 && r.h > 0).then(|| r.rect())
+    }
+
     pub fn anchor_x(&self, button: Option<usize>) -> i32 {
         let l = &self.layout;
         let Some(index) = button else {

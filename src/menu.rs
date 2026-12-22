@@ -1,3 +1,4 @@
+pub(crate) mod hover;
 mod outline;
 mod paint;
 pub(crate) mod preview;
@@ -92,26 +93,33 @@ impl Menu {
         self.add(parent, "退出(&E)", Quit);
     }
     fn run(self, owner: HWND, point: POINT) -> Command {
-        self.show(owner, point, None)
+        self.show(owner, point, None, None)
     }
-    fn show(mut self, owner: HWND, point: POINT, bar: Option<RECT>) -> Command {
+    fn show(
+        mut self,
+        owner: HWND,
+        point: POINT,
+        bar: Option<RECT>,
+        trigger: Option<RECT>,
+    ) -> Command {
         unsafe {
-            SetForegroundWindow(owner);
             let exclude = bar.map(|rect| TPMPARAMS {
                 cbSize: std::mem::size_of::<TPMPARAMS>() as u32,
                 rcExclude: rect,
             });
-            let id = TrackPopupMenuEx(
-                self.root,
-                TPM_RETURNCMD
-                    | TPM_RIGHTBUTTON
-                    | TPM_NONOTIFY
-                    | if exclude.is_some() { TPM_VERTICAL } else { 0 },
-                point.x,
-                point.y,
-                owner,
-                exclude.as_ref().map_or(null(), |params| params),
-            );
+            let id = hover::track(owner, self.root, trigger, || {
+                TrackPopupMenuEx(
+                    self.root,
+                    TPM_RETURNCMD
+                        | TPM_RIGHTBUTTON
+                        | TPM_NONOTIFY
+                        | if exclude.is_some() { TPM_VERTICAL } else { 0 },
+                    point.x,
+                    point.y,
+                    owner,
+                    exclude.as_ref().map_or(null(), |params| params),
+                )
+            });
             PostMessageW(owner, WM_NULL, 0, 0);
             if id <= 0 {
                 return Close;
@@ -188,7 +196,7 @@ pub fn background(owner: HWND, paused: bool) -> Command {
     m.run(owner, mouse())
 }
 
-pub fn more(owner: HWND, cfg: &Config, local: bool) -> Command {
+pub fn more(owner: HWND, cfg: &Config, local: bool, trigger: Option<RECT>) -> Command {
     let mut m = Menu::new();
     m.settings(m.root, cfg, local);
     let mut bar = RECT::default();
@@ -199,10 +207,21 @@ pub fn more(owner: HWND, cfg: &Config, local: bool) -> Command {
         m.show(
             owner,
             POINT {
-                x: mouse().x,
+                x: trigger.map_or_else(|| mouse().x, |r| r.left),
                 y: bar.bottom,
             },
             Some(bar),
+            trigger,
+        )
+    } else if let Some(r) = trigger {
+        m.show(
+            owner,
+            POINT {
+                x: r.left,
+                y: r.bottom,
+            },
+            Some(r),
+            trigger,
         )
     } else {
         m.run(owner, mouse())

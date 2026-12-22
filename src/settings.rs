@@ -37,7 +37,7 @@ use windows_sys::{
         UI::{
             Controls::{
                 EM_GETMODIFY, EM_LIMITTEXT, EM_REPLACESEL, EM_SCROLLCARET, EM_SETCUEBANNER,
-                EM_SETMARGINS, EM_SETMODIFY, EM_SETSEL,
+                EM_SETMARGINS, EM_SETMODIFY, EM_SETSEL, NMHDR, NM_CLICK, NM_RETURN,
             },
             HiDpi::*,
             Input::KeyboardAndMouse::*,
@@ -291,6 +291,16 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => return theme::colors(wp as _, lp as _),
         WM_NOTIFY if wp == jump::LIST as usize => return jump::notify(hwnd, lp),
+        WM_NOTIFY if matches!(wp as i32, about::REPO_LINK | about::ORIGINAL_LINK) => {
+            if !matches!((*(lp as *const NMHDR)).code, NM_CLICK | NM_RETURN) {
+                return 0;
+            }
+            if wp as i32 == about::REPO_LINK {
+                about::GITHUB
+            } else {
+                about::ORIGINAL
+            }
+        }
         WM_NOTIFY => return theme::button(hwnd, lp),
         WM_DRAWITEM if matches!(wp as i32, theme::BRAND | theme::SECTION) => {
             return theme::heading(hwnd, lp)

@@ -70,6 +70,7 @@ pub enum Action {
     Search(String),
     Refresh,
     More,
+    HoverMore,
 }
 
 pub struct Panel {
@@ -96,6 +97,7 @@ struct Ui {
     hover_enabled: Cell<bool>,
     hover_button: Cell<Hit>,
     pending_hover: Cell<Option<Instant>>,
+    pressed_paste: Cell<Option<usize>>,
     hover_refresh: Cell<bool>,
     open_search: Cell<bool>,
     events: RefCell<VecDeque<Action>>,
@@ -239,6 +241,7 @@ impl Panel {
                 hover_enabled: Cell::new(!global && !preview && hover_mode(cfg)),
                 hover_button: Cell::new(Hit::Empty),
                 pending_hover: Cell::new(None),
+                pressed_paste: Cell::new(None),
                 hover_refresh: Cell::new(false),
                 open_search: Cell::new(false),
                 events: RefCell::new(VecDeque::new()),
@@ -286,6 +289,20 @@ impl Panel {
 
     pub fn hwnd(&self) -> HWND {
         self.ui.hwnd
+    }
+
+    pub(crate) fn hover_more(&self, cfg: &Config) -> crate::menu::Command {
+        let ui = &self.ui;
+        let hit = ui.hover_button.get();
+        if !ui.hover_enabled.get() || ui.cursor_hit() != hit || !ui.is_more(hit) {
+            return crate::menu::Command::Close;
+        }
+        let Some(button) = ui.menu_anchor(hit) else {
+            return crate::menu::Command::Close;
+        };
+        let chosen = crate::menu::more(ui.hwnd, cfg, !ui.global, Some(button));
+        ui.menu_closed(hit);
+        chosen
     }
 
     pub fn contains_live(&self, source: Source, path: &str) -> bool {
@@ -608,6 +625,7 @@ impl Ui {
                 | Action::Paste(_)
                 | Action::Open(_)
                 | Action::More
+                | Action::HoverMore
                 | Action::Settings
                 | Action::Create(_)
                 | Action::Manage(_, Change::Edit)
@@ -832,6 +850,25 @@ impl Ui {
         }
     }
 
+    // Passive hit testing must never arm, highlight or display a tooltip for
+    // Paste in hover mode. Actual clicks use the unfiltered geometry.
+    fn passive_hit(&self, hit: Hit) -> Hit {
+        if self.hover_enabled.get() {
+            if let Hit::Button(i) = hit {
+                if self
+                    .data
+                    .borrow()
+                    .buttons
+                    .get(i)
+                    .is_some_and(|b| b.command == Command::Paste)
+                {
+                    return Hit::Empty;
+                }
+            }
+        }
+        hit
+    }
+
     fn cursor_hit(&self) -> Hit {
         let mut point = POINT::default();
         let hwnd = unsafe {
@@ -843,7 +880,7 @@ impl Ui {
         if hwnd != self.hwnd && !self.visible_list().is_some_and(|d| d.hwnd == hwnd) {
             return Hit::Empty;
         }
-        self.surface(hwnd).borrow().hit(client(hwnd, point))
+        self.passive_hit(self.surface(hwnd).borrow().hit(client(hwnd, point)))
     }
 
     // An automatically shown panel does not take focus from the dialog. Only
@@ -1082,7 +1119,15 @@ impl Ui {
                 self.redraw();
             }
             Hit::ActivePath => self.jump_active(),
-            Hit::Overflow => self.overflow(),
+            Hit::Overflow => self.overflow(false),
+            Hit::Button(i) if self.data.borrow().buttons[i].command == Command::Paste => {
+                if !double {
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    self.pressed_paste.set(Some(i));
+                }
+            }
             Hit::Button(i) => self.button(i),
             Hit::Empty => self.collapse(),
             Hit::Scroll(horizontal) => {
@@ -1135,6 +1180,9 @@ impl Ui {
     }
 
     fn mouse_move(&self, hwnd: HWND, p: POINT) {
+        if self.pressed_paste.get().is_some() {
+            return;
+        }
         if let Some(last) = self.keyboard_cursor.get() {
             let mut screen = p;
             unsafe {
@@ -1152,7 +1200,7 @@ impl Ui {
                 v.drag_bar(horizontal, p, false);
                 Hit::Empty
             } else {
-                let hit = v.hit(p);
+                let hit = self.passive_hit(v.hit(p));
                 if v.hover == hit && (!hover || self.hover_button.get() == hit) {
                     return;
                 }
@@ -1195,7 +1243,7 @@ impl Ui {
         } else {
             v.scroll(0, -3 * steps);
         }
-        v.hover = v.hit(p);
+        v.hover = self.passive_hit(v.hit(p));
         drop(v);
         self.sync_hover_enter();
         self.tip_changed.set(true);
@@ -1226,10 +1274,24 @@ impl Ui {
             WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => self.middle_click(hwnd, point(l)),
             WM_LBUTTONUP => {
                 if GetCapture() == hwnd {
+                    let paste = self.pressed_paste.take();
                     ReleaseCapture();
+                    if let Some(i) = paste {
+                        if self.view.borrow().hit(point(l)) == Hit::Button(i)
+                            && self
+                                .data
+                                .borrow()
+                                .buttons
+                                .get(i)
+                                .is_some_and(|b| b.command == Command::Paste)
+                        {
+                            self.with_path(Action::Paste);
+                        }
+                    }
                 }
             }
             WM_CAPTURECHANGED => {
+                self.pressed_paste.set(None);
                 self.surface(hwnd).borrow_mut().drag = None;
                 self.redraw();
             }
@@ -1489,6 +1551,14 @@ unsafe fn panel_message(ui: &Ui, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     }
     match msg {
         WM_CLOSE => ui.closed.set(true),
+        crate::menu::hover::RESUME if ui.hover_enabled.get() => {
+            // During the native loop USER32 can consume a fast re-entry move.
+            ui.hover_button.set(Hit::Empty);
+            let hit = ui.cursor_hit();
+            if !matches!(hit, Hit::Empty) {
+                ui.hover_move(hit);
+            }
+        }
         WM_ERASEBKGND => return 1,
         WM_PRINTCLIENT => ui.view.borrow().print(w as HDC),
         WM_SIZE => ui.resize(),
@@ -1595,6 +1665,45 @@ unsafe fn panel_message(ui: &Ui, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_requires_a_complete_click_on_the_same_button() {
+        let cfg = Config::from_text("[基础配置]\n按钮展开方式=划过展开\n初始文本框内容=常用路径");
+        let mut groups = vec![(String::new(), Vec::new()); 5];
+        groups[1] = ("常用路径".into(), vec![Entry::plain(r"C:\favorite".into())]);
+        let panel = Panel::create(null_mut(), false, &cfg, groups, true).unwrap();
+        let ui = &panel.ui;
+        ui.hover_enabled.set(true);
+        ui.view.borrow_mut().resize(640, 420);
+        let i = ui
+            .data
+            .borrow()
+            .buttons
+            .iter()
+            .position(|b| b.command == Command::Paste)
+            .unwrap();
+        let r = ui.view.borrow().menu_button(Hit::Button(i)).unwrap();
+        let point = POINT {
+            x: r.left + 2,
+            y: r.top + 2,
+        };
+        let pos = (point.y << 16 | point.x) as isize;
+        ui.mouse_move(ui.hwnd, point);
+        assert!(ui.view.borrow().hover == Hit::Empty);
+        assert!(ui.pending_hover.get().is_none());
+        unsafe {
+            ui.pointer_message(ui.hwnd, WM_LBUTTONUP, 0, pos);
+            ui.pointer_message(ui.hwnd, WM_LBUTTONDOWN, 1, pos);
+            ui.pointer_message(ui.hwnd, WM_LBUTTONUP, 0, 0);
+            ui.pointer_message(ui.hwnd, WM_LBUTTONDOWN, 1, pos);
+            assert!(ui.events.borrow().is_empty());
+            ui.pointer_message(ui.hwnd, WM_LBUTTONUP, 0, pos);
+        }
+        assert!(
+            matches!(ui.events.borrow_mut().pop_front(),Some(Action::Paste(path)) if path==r"C:\favorite")
+        );
+        assert!(ui.events.borrow().is_empty());
+    }
 
     #[test]
     fn reentrant_resize_retires_only_the_faulting_panel() {

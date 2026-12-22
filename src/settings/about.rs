@@ -11,6 +11,8 @@ pub(super) const ORIGINAL: i32 = 111;
 pub(super) const CHECK: i32 = 112;
 pub(super) const INSTALL: i32 = 113;
 const STATUS: i32 = 114;
+pub(super) const REPO_LINK: i32 = 117;
+pub(super) const ORIGINAL_LINK: i32 = 118;
 pub(super) const TIMER: usize = 1;
 
 impl Form {
@@ -30,19 +32,29 @@ impl Form {
             [176, 70, 551, 22],
         )?;
         self.section("项目与作者", 93)?;
-        for (id, author, url, y) in [
+        for (id, link, author, url, y) in [
             (
                 GITHUB,
+                REPO_LINK,
                 concat!("Rust 重构：", env!("CARGO_PKG_AUTHORS")),
                 REPO,
                 120,
             ),
-            (ORIGINAL, "原版项目：逍遥", ORIGINAL_URL, 158),
+            (ORIGINAL, ORIGINAL_LINK, "原版项目：逍遥", ORIGINAL_URL, 158),
         ] {
             // Keep the full URL as the accessible name of the icon-only button.
             self.button(url, id, [176, y, 34, 34])?;
             self.caption(author, 220, y + 4, 174)?;
-            self.label(url.trim_start_matches("https://"), [396, y + 8, 331, 22])?;
+            self.control(
+                windows_sys::Win32::UI::Controls::WC_LINK,
+                &format!(
+                    r#"<a href="{url}">{}</a>"#,
+                    url.trim_start_matches("https://")
+                ),
+                WS_TABSTOP,
+                link,
+                [396, y + 8, 331, 22],
+            )?;
         }
         self.section("版本更新", 196)?;
         self.label(

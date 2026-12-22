@@ -5,9 +5,9 @@ use windows_sys::Win32::{
     System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
     UI::Controls::{
         Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW},
-        InitCommonControlsEx, ICC_LISTVIEW_CLASSES, ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX,
-        UDM_GETBUDDY, UDM_SETBUDDY, UDM_SETPOS32, UDM_SETRANGE32, UDS_ALIGNRIGHT, UDS_ARROWKEYS,
-        UDS_NOTHOUSANDS, UDS_SETBUDDYINT,
+        InitCommonControlsEx, ICC_LINK_CLASS, ICC_LISTVIEW_CLASSES, ICC_UPDOWN_CLASS,
+        INITCOMMONCONTROLSEX, UDM_GETBUDDY, UDM_SETBUDDY, UDM_SETPOS32, UDM_SETRANGE32,
+        UDS_ALIGNRIGHT, UDS_ARROWKEYS, UDS_NOTHOUSANDS, UDS_SETBUDDYINT,
     },
 };
 
@@ -24,9 +24,9 @@ impl Controls {
         ensure!(
             InitCommonControlsEx(&INITCOMMONCONTROLSEX {
                 dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-                dwICC: ICC_UPDOWN_CLASS | ICC_LISTVIEW_CLASSES,
+                dwICC: ICC_UPDOWN_CLASS | ICC_LISTVIEW_CLASSES | ICC_LINK_CLASS,
             }) != 0,
-            "无法初始化微调和列表控件"
+            "无法初始化微调、列表和链接控件"
         );
         let lib = LoadLibraryExW(w!("Msftedit.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         ensure!(

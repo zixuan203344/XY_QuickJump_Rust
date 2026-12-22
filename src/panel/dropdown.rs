@@ -232,6 +232,31 @@ impl Ui {
         self.redraw();
     }
 
+    pub(super) fn menu_anchor(&self, hit: Hit) -> Option<RECT> {
+        let mut rect = self.view.borrow().menu_button(hit)?;
+        let mut origin = POINT::default();
+        unsafe {
+            if ClientToScreen(self.hwnd, &mut origin) == 0 {
+                return None;
+            }
+            OffsetRect(&mut rect, origin.x, origin.y);
+        }
+        Some(rect)
+    }
+
+    pub(super) fn is_more(&self, hit: Hit) -> bool {
+        match hit {
+            Hit::More => true,
+            Hit::Button(i) => self
+                .data
+                .borrow()
+                .buttons
+                .get(i)
+                .is_some_and(|b| b.command == Command::More),
+            _ => false,
+        }
+    }
+
     // Latch the button independently of the painted hover. Layout and menu
     // dismissal can both generate mouse messages without any physical move.
     pub(super) fn hover_move(&self, hit: Hit) {
@@ -239,7 +264,7 @@ impl Ui {
             return;
         }
         self.pending_hover.set(None);
-        if !matches!(hit, Hit::Button(_) | Hit::Overflow) {
+        if !matches!(hit, Hit::Button(_) | Hit::Overflow | Hit::More) {
             return;
         }
         let fg = unsafe { GetForegroundWindow() };
@@ -263,6 +288,15 @@ impl Ui {
         // Only native menus steal input; let the pointer pass over them.
         self.pending_hover
             .set(Some(Instant::now() + Duration::from_millis(125)));
+    }
+
+    pub(super) fn menu_closed(&self, trigger: Hit) {
+        // TrackPopupMenuEx consumes mouse moves. Reconcile the latch now:
+        // allow immediate re-entry, but never reopen under a stationary cursor.
+        self.pending_hover.set(None);
+        self.hover_button.set(trigger);
+        self.hover_leave();
+        self.tip_changed.set(true);
     }
 
     pub(super) fn hover_leave(&self) {
@@ -289,13 +323,8 @@ impl Ui {
             let hit = self.hover_button.get();
             if (fg == self.hwnd || fg == self.target) && self.cursor_hit() == hit {
                 match hit {
-                    Hit::Overflow => self.overflow(),
-                    Hit::Button(i) => {
-                        let command = self.data.borrow().buttons.get(i).map(|b| b.command);
-                        if command == Some(Command::More) {
-                            self.push(Action::More);
-                        }
-                    }
+                    Hit::Overflow => self.overflow(true),
+                    _ if self.is_more(hit) => self.push(Action::HoverMore),
                     _ => {}
                 }
             }
@@ -369,7 +398,12 @@ impl Ui {
         }
     }
 
-    pub(super) fn overflow(&self) {
+    pub(super) fn overflow(&self, hover: bool) {
+        let trigger = if hover {
+            self.menu_anchor(Hit::Overflow)
+        } else {
+            None
+        };
         self.collapse();
         unsafe {
             let menu = CreatePopupMenu();
@@ -387,20 +421,24 @@ impl Ui {
             }
             let mut bar = RECT::default();
             GetWindowRect(self.hwnd, &mut bar);
-            SetForegroundWindow(self.hwnd);
             let params = TPMPARAMS {
                 cbSize: size_of::<TPMPARAMS>() as u32,
                 rcExclude: bar,
             };
-            let chosen = TrackPopupMenuEx(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_VERTICAL,
-                bar.right,
-                bar.bottom,
-                self.hwnd,
-                &params,
-            );
+            let chosen = crate::menu::hover::track(self.hwnd, menu, trigger, || {
+                TrackPopupMenuEx(
+                    menu,
+                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_VERTICAL,
+                    bar.right,
+                    bar.bottom,
+                    self.hwnd,
+                    &params,
+                )
+            });
             DestroyMenu(menu);
+            if hover {
+                self.menu_closed(Hit::Overflow);
+            }
             if chosen > 0 {
                 self.button(chosen as usize - 1);
             }
