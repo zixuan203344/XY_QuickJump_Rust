@@ -1,3 +1,4 @@
+mod composite;
 mod dropdown;
 mod model;
 mod position;
@@ -106,6 +107,8 @@ struct Ui {
     target_drag: Cell<bool>,
     deferred_paint: Cell<bool>,
     animating: Cell<bool>,
+    per_pixel: Cell<bool>,
+    caret: Cell<bool>,
     follow: Cell<Option<Follow>>,
 }
 
@@ -161,7 +164,7 @@ impl Panel {
                 w!("常用路径跳转")
             };
             let ex = if preview {
-                WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED
+                WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
             } else {
                 0
             };
@@ -242,6 +245,8 @@ impl Panel {
                 target_drag: Cell::new(false),
                 deferred_paint: Cell::new(false),
                 animating: Cell::new(false),
+                per_pixel: Cell::new(false),
+                caret: Cell::new(false),
                 follow: Cell::new(Some(follow)),
             });
             let tip = (!preview).then(|| Tooltip::new(hwnd));
@@ -526,18 +531,17 @@ impl Ui {
             self.sync_animation(false);
             return;
         }
-        let draw = |hwnd, surface: &RefCell<View>| {
-            let dc = GetDC(hwnd);
+        if self.per_pixel.get() {
+            self.present(self.hwnd, null_mut(), false);
+        } else {
+            let dc = GetDC(self.hwnd);
             if !dc.is_null() {
-                if let Ok(view) = surface.try_borrow() {
-                    view.paint_border(dc);
-                }
-                ReleaseDC(hwnd, dc);
+                self.present(self.hwnd, dc, false);
+                ReleaseDC(self.hwnd, dc);
             }
-        };
-        draw(self.hwnd, &self.view);
+        }
         if let Some(list) = self.visible_list() {
-            draw(list.hwnd, &list.view);
+            self.present(list.hwnd, null_mut(), false);
         }
     }
 
@@ -546,13 +550,22 @@ impl Ui {
         let dc = BeginPaint(hwnd, &mut ps);
         // Pair BeginPaint/EndPaint even if rendering fails mid-frame.
         self.callback(|| {
-            self.surface(hwnd).borrow_mut().paint(
-                dc,
+            let surface = self.surface(hwnd);
+            let editing = hwnd == self.hwnd && GetFocus() == self.edit;
+            if !surface.borrow_mut().render(
                 &self.data.borrow(),
-                hwnd == self.hwnd && GetFocus() == self.edit,
+                editing,
                 self.global,
                 self.preview.is_some(),
-            );
+            ) {
+                return;
+            }
+            if hwnd == self.hwnd && self.per_pixel.get() {
+                surface
+                    .borrow()
+                    .print_edit(self.edit, editing && self.caret.get());
+            }
+            self.present(hwnd, dc, true);
         });
         EndPaint(hwnd, &ps);
     }
@@ -634,33 +647,18 @@ impl Ui {
         };
         unsafe {
             let old = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
-            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
             SetWindowLongW(
                 self.hwnd,
                 GWL_STYLE,
                 (flags | (old & (WS_VISIBLE | WS_DISABLED))) as i32,
             );
-            let layered = alpha < 255 || self.preview.is_some();
-            let new_ex = if layered {
-                ex | WS_EX_LAYERED
-            } else {
-                ex & !WS_EX_LAYERED
-            };
-            if new_ex != ex {
-                SetWindowLongW(self.hwnd, GWL_EXSTYLE, new_ex as i32);
-            }
-            if layered {
-                SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA);
-            }
+            self.configure_layer(rounded, alpha);
             DwmSetWindowAttribute(
                 self.hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
                 (&dark as *const i32).cast(),
                 4,
             );
-            if !rounded {
-                SetWindowRgn(self.hwnd, null_mut(), 0);
-            }
             SetWindowTheme(
                 self.edit,
                 if dark != 0 {
@@ -705,7 +703,6 @@ impl Ui {
         if let Some(list) = self.dropdown.get() {
             list.view
                 .replace(View::dropdown(Style::read(&self.data.borrow().cfg, dpi)));
-            list.apply_alpha();
         }
         self.apply_style();
         drop(old);
@@ -718,21 +715,9 @@ impl Ui {
         unsafe {
             GetClientRect(self.hwnd, &mut r);
         }
-        let radius = {
-            let mut v = self.view.borrow_mut();
-            v.resize(r.right, r.bottom);
-            v.style.frame_diameter()
-        };
+        self.view.borrow_mut().resize(r.right, r.bottom);
         self.position_edit();
         self.place_list();
-        unsafe {
-            if radius > 0 && r.right > 0 && r.bottom > 0 {
-                let region = CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, radius, radius);
-                if !region.is_null() && SetWindowRgn(self.hwnd, region, 0) == 0 {
-                    DeleteObject(region);
-                }
-            }
-        }
         self.tip_changed.set(true);
         self.redraw();
     }
@@ -1423,6 +1408,7 @@ unsafe fn panel_message(ui: &Ui, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     match msg {
         WM_CLOSE => ui.closed.set(true),
         WM_ERASEBKGND => return 1,
+        WM_PRINTCLIENT => ui.view.borrow().print(w as HDC),
         WM_SIZE => ui.resize(),
         WM_MOVE => ui.place_list(),
         WM_SHOWWINDOW => {
@@ -1436,10 +1422,15 @@ unsafe fn panel_message(ui: &Ui, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             let flags = (*(l as *const WINDOWPOS)).flags;
             if flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW) != 0 {
                 ui.sync_animation(flags & SWP_SHOWWINDOW != 0);
+                ui.sync_caret();
             }
             return DefWindowProcW(hwnd, msg, w, l);
         }
         WM_TIMER if w == BORDER_TIMER => ui.animate(),
+        WM_TIMER if w == composite::CARET_TIMER && ui.per_pixel.get() => {
+            ui.caret.set(!ui.caret.get());
+            InvalidateRect(hwnd, null(), 0);
+        }
         WM_ACTIVATE if w & 0xffff == WA_INACTIVE as usize => {
             ui.collapse();
             return DefWindowProcW(hwnd, msg, w, l);
@@ -1496,7 +1487,10 @@ unsafe fn panel_message(ui: &Ui, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         }
         WM_COMMAND if l as HWND == ui.edit => match (w >> 16) as u32 {
             EN_CHANGE => ui.input(),
-            EN_SETFOCUS | EN_KILLFOCUS => ui.redraw(),
+            EN_SETFOCUS | EN_KILLFOCUS => {
+                ui.sync_caret();
+                ui.redraw();
+            }
             _ => {}
         },
         // A Return already queued during activation still belongs to this

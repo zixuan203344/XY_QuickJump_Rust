@@ -26,7 +26,7 @@ impl Dropdown {
             io::Error::last_os_error()
         );
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             class.lpszClassName,
             w!("快速跳转 · 路径列表"),
             WS_POPUP,
@@ -45,27 +45,12 @@ impl Dropdown {
             io::Error::last_os_error()
         );
         let style = Style::read(&ui.data.borrow().cfg, ui.view.borrow().style.dpi);
-        let list = Self {
+        Ok(Self {
             hwnd,
             view: RefCell::new(View::dropdown(style)),
             escape: Cell::new(false),
             leave: Cell::new(None),
-        };
-        list.apply_alpha();
-        Ok(list)
-    }
-
-    pub fn apply_alpha(&self) {
-        let alpha = self.view.borrow().style.alpha;
-        unsafe {
-            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
-            if alpha < 255 {
-                SetWindowLongW(self.hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as i32);
-                SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA);
-            } else if ex & WS_EX_LAYERED != 0 {
-                SetWindowLongW(self.hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as i32);
-            }
-        }
+        })
     }
 
     pub(super) fn bind_escape(&self, owner: HWND, bind: bool) {
@@ -99,6 +84,7 @@ unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_ERASEBKGND => return 1,
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
         WM_PAINT => ui.paint(hwnd),
+        WM_PRINTCLIENT => ui.surface(hwnd).borrow().print(w as HDC),
         WM_CLOSE => ui.callback(|| ui.collapse()),
         _ => return ui.callback(|| ui.pointer_message(hwnd, msg, w, l)),
     }
@@ -177,14 +163,11 @@ impl Ui {
                 self.collapse();
                 return;
             };
-            let region =
-                list.view
-                    .borrow_mut()
-                    .callout_region(r, bar.left + x, r.bottom <= bar.top);
-            if let Some(region) = region {
-                if SetWindowRgn(list.hwnd, region, 0) == 0 {
-                    DeleteObject(region);
-                }
+            if list
+                .view
+                .borrow_mut()
+                .set_callout(r, bar.left + x, r.bottom <= bar.top)
+            {
                 InvalidateRect(list.hwnd, null(), 0);
             }
             SetWindowPos(

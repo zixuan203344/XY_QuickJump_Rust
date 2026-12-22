@@ -9,54 +9,47 @@ impl Canvas {
 
     pub(super) fn frame(&self, s: &Style, l: &Layout, mode: Mode) {
         let px = |n| s.px(n);
+        // The per-pixel mask clips the outer edge once, after painting. Use
+        // a concentric inner curve, including half-pixel radii at fractional DPI.
+        let width = px(1).max(1);
+        let edge = if s.interface == Interface::Metro {
+            s.accent
+        } else {
+            s.border
+        };
+        self.fill(l.screen, edge, 0);
+        unsafe {
+            crate::rounded::fill(
+                self.dc,
+                l.screen.inset(width, width).rect(),
+                s.bg,
+                (s.frame_diameter() - 2 * width).max(0),
+            );
+        }
         match s.interface {
-            Interface::Classic | Interface::Modern | Interface::Fluent => {
-                self.fill(l.screen, s.border, s.radius());
-                self.fill(l.screen.inset(1, 1), s.bg, s.radius());
-                if s.fluent() && mode == Mode::Panel {
-                    self.fluent_header(s, l);
-                }
-            }
-            Interface::Metro => {
-                self.outlined(l.screen, s.accent, s.bg, 0, px(1));
-                self.fill(
-                    Area {
-                        h: l.header.h.max(px(3)),
-                        ..l.screen
-                    },
-                    s.accent,
-                    0,
+            Interface::Fluent if mode == Mode::Panel => self.fluent_header(s, l),
+            Interface::Metro => self.fill(
+                Area {
+                    h: l.header.h.max(px(3)),
+                    ..l.screen
+                },
+                s.accent,
+                0,
+            ),
+            Interface::Developers => {
+                let line = Area::new(
+                    px(10),
+                    l.header.h.max(px(5)) - px(2),
+                    l.screen.w - px(20),
+                    px(2),
                 );
+                self.fill(line, s.accent, 0);
             }
-            _ => {
-                // The window region clips the outer fill. RoundRect with NULL_PEN
-                // omits the final pixel, so extend the inner fill on both axes.
-                let width = px(1);
-                let radius = s.frame_diameter() / 2;
-                let inner = l.screen.inset(width, width);
-                self.fill(l.screen, s.border, 0);
-                self.fill(
-                    Area {
-                        w: inner.w + 1,
-                        h: inner.h + 1,
-                        ..inner
-                    },
-                    s.bg,
-                    radius - width,
-                );
-                if s.interface == Interface::Developers {
-                    let line = Area::new(
-                        px(10),
-                        l.header.h.max(px(5)) - px(2),
-                        l.screen.w - px(20),
-                        px(2),
-                    );
-                    self.fill(line, s.accent, 0);
-                } else if s.interface == Interface::Rubyer && l.header.h > 0 {
-                    let badge = Area::new(px(7), (l.header.h - px(30)) / 2, px(30), px(30));
-                    self.fill(badge, mix(s.bg, s.accent, 3), px(15));
-                }
+            Interface::Rubyer if l.header.h > 0 => {
+                let badge = Area::new(px(7), (l.header.h - px(30)) / 2, px(30), px(30));
+                self.fill(badge, mix(s.bg, s.accent, 3), px(15));
             }
+            _ => {}
         }
     }
 
@@ -65,8 +58,7 @@ impl Canvas {
         let edge = if focus { s.accent } else { s.border };
         match s.interface {
             Interface::Classic | Interface::Modern => {
-                self.fill(r, edge, s.radius());
-                self.fill(r.inset(1, 1), s.surface, s.radius());
+                self.outlined(r, edge, s.surface, s.radius(), 1);
             }
             Interface::Fluent | Interface::WinUI => self.fluent_search(s, r, focus),
             Interface::Metro | Interface::Developers | Interface::Rubyer => {
@@ -123,7 +115,15 @@ impl Canvas {
                 } else if !s.modern_layout() {
                     self.fill(r, s.border, 0);
                 }
-                self.fill(r.inset(1, 1), bg, s.radius());
+                self.fill(
+                    r.inset(1, 1),
+                    bg,
+                    if accent_path {
+                        (s.radius() - 1).max(0)
+                    } else {
+                        s.radius()
+                    },
+                );
                 let ink = if active {
                     s.on_accent
                 } else if accent_path {

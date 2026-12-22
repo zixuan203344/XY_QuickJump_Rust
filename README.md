@@ -32,6 +32,8 @@
 
 ## 界面预览
 
+圆角窗口、分组按钮、选中行和快捷菜单默认采用抗锯齿绘制，跟随所在显示器的缩放比例。彩虹外框与展开列表的指示箭头也会平滑过渡。经典与 MahApps.Metro 保留方形主窗口。
+
 **WPF UI 风格** · 在「设置 → 外观 → 界面风格」选择 `WPF UI`。参考 [lepoco/wpfui](https://github.com/lepoco/wpfui) 的 Fluent 设计，当前分组有短下划线，选中路径左侧有指示条，搜索框获得焦点时底线变为强调色。由 Rust 原生绘制，不需要安装 WPF 或 .NET。
 
 ![WPF UI 风格：浅色与深色下的路径卡片](docs/screenshots/fluent.png)

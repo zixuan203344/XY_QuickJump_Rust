@@ -4,6 +4,7 @@ use super::{Command, Row};
 use crate::{
     config::Config,
     palette::{self, Interface},
+    rounded::fill,
     wide,
 };
 use std::{
@@ -387,7 +388,7 @@ impl Page {
                     c.divider
                 };
                 fill(dc, card, edge, px(12));
-                fill(dc, inset(card, 1, 1), bg, px(10));
+                fill(dc, inset(card, 1, 1), bg, px(12) - 2);
                 if selected {
                     self.style.rail(dc, card, px(17));
                 }
@@ -634,26 +635,6 @@ fn inset(r: RECT, dx: i32, dy: i32) -> RECT {
         right: r.right - dx,
         top: r.top + dy,
         bottom: r.bottom - dy,
-    }
-}
-
-unsafe fn fill(dc: HDC, r: RECT, color: u32, diameter: i32) {
-    if r.left >= r.right || r.top >= r.bottom {
-        return;
-    }
-    SetDCBrushColor(dc, color);
-    if diameter == 0 {
-        FillRect(dc, &r, GetStockObject(DC_BRUSH));
-    } else {
-        RoundRect(
-            dc,
-            r.left,
-            r.top,
-            r.right + 1,
-            r.bottom + 1,
-            diameter,
-            diameter,
-        );
     }
 }
 

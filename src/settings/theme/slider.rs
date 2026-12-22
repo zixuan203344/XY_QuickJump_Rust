@@ -1,5 +1,6 @@
 use super::*;
 use std::cell::RefCell;
+use xyjump::rounded::coverage;
 
 // Reuse the same top-down DIB pixels for the three buttons on this UI thread.
 thread_local! {
@@ -9,11 +10,6 @@ thread_local! {
 fn blend(a: u32, b: u32, weight: u32) -> u32 {
     let channel = |mask: u32| (((a & mask) * (256 - weight) + (b & mask) * weight) >> 8) & mask;
     channel(0x00ff00ff) | channel(0x0000ff00)
-}
-
-// Signed distance to the edge in physical pixels, sampled at pixel centers.
-fn coverage(distance: f32) -> u32 {
-    ((distance + 0.5).clamp(0.0, 1.0) * 256.0).round() as u32
 }
 
 fn frame(pixels: &mut [u32], w: usize, radius: usize, bg: u32, edge: u32) {

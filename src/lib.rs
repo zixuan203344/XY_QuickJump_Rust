@@ -12,6 +12,7 @@ pub mod notice;
 pub mod palette;
 mod panel;
 pub mod popup;
+pub mod rounded;
 pub mod update;
 use popup::Groups;
 use target::Target;

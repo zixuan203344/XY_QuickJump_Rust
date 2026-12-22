@@ -24,7 +24,6 @@ impl Insets {
 // current layout, not a growing map of paths from previous searches.
 pub(super) struct Probe {
     canvas: Canvas,
-    pixels: *mut u32,
     cache: Vec<Option<Insets>>,
 }
 
@@ -32,7 +31,6 @@ impl Probe {
     pub fn new() -> Self {
         Self {
             canvas: Canvas::new(),
-            pixels: null_mut(),
             cache: Vec::new(),
         }
     }
@@ -51,27 +49,9 @@ impl Probe {
         let c = &mut self.canvas;
         if r.w > c.size.0 || r.h > c.size.1 {
             let (w, h) = (c.size.0.max(r.w), c.size.1.max(r.h));
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut pixels = null_mut();
-            let bitmap = unsafe {
-                CreateDIBSection(c.dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0)
-            };
-            if bitmap.is_null() {
+            if !c.prepare(w, h) {
                 return Insets::default();
             }
-            c.select_bitmap(bitmap, w, h);
-            self.pixels = pixels.cast();
         }
         let region = Area::new(0, 0, r.w, r.h);
         c.fill(region, 0, 0);
@@ -79,12 +59,8 @@ impl Probe {
             SelectObject(c.dc, font);
         }
         c.label(region, text, 0xffffff, flags);
-        // GDI batches writes to a DIB; complete them before reading the bits.
         let stride = c.size.0 as usize;
-        let pixels = unsafe {
-            GdiFlush();
-            std::slice::from_raw_parts(self.pixels, stride * r.h as usize)
-        };
+        let pixels = &c.bits()[..stride * r.h as usize];
         let mut ink = Insets {
             top: r.h,
             bottom: r.h,

@@ -17,12 +17,19 @@ impl Canvas {
             Blue: ((color >> 8) & 0xff00) as u16,
             Alpha: 0,
         };
-        let vertices = [vertex(1, top, tint), vertex(l.screen.w - 2, bottom, s.bg)];
+        let vertices = [
+            vertex(s.px(1), top, tint),
+            vertex(l.screen.w - s.px(1), bottom, s.bg),
+        ];
         let mesh = GRADIENT_RECT {
             UpperLeft: 0,
             LowerRight: 1,
         };
-        self.fill(Area::new(1, 1, l.screen.w - 2, top * 2), tint, s.px(6));
+        let inset = s.px(1).max(1);
+        let header = Area::new(inset, inset, l.screen.w - 2 * inset, top * 2);
+        unsafe {
+            crate::rounded::fill(self.dc, header.rect(), tint, s.frame_diameter() - 2 * inset);
+        }
         unsafe {
             GdiGradientFill(
                 self.dc,
@@ -58,10 +65,11 @@ impl Canvas {
         let px = |n| s.px(n);
         let x = r.x + px(9);
         let y = r.centered(px(14)).y;
-        let ring = Area::new(x, y, px(11) + 1, px(11) + 1);
+        let ring = Area::new(x, y, px(11), px(11));
         self.fill(ring, ink, px(6));
         self.fill(ring.inset(px(1), px(1)), s.surface, px(5));
         self.stroke(
+            s,
             ink,
             &[
                 POINT {
@@ -94,7 +102,7 @@ impl Canvas {
         if active {
             let w = s.px(18).min(r.w);
             self.fill(
-                Area::new(r.x + (r.w - w) / 2, r.y + r.h - s.px(3), w, s.px(3) + 1),
+                Area::new(r.x + (r.w - w) / 2, r.y + r.h - s.px(3), w, s.px(3)),
                 s.accent,
                 s.px(2),
             );
@@ -130,6 +138,7 @@ impl Canvas {
         let x = row.x + row.w - px(16);
         let y = row.y + row.h / 2;
         self.stroke(
+            s,
             if hot || selected { s.accent } else { s.subtle },
             &[
                 POINT { x, y: y - px(4) },
@@ -139,12 +148,41 @@ impl Canvas {
         );
     }
 
-    fn stroke(&self, ink: u32, points: &[POINT]) {
+    // The magnifier handle and chevron consist only of 45-degree strokes.
+    // Blend the few pixels next to each centerline, respecting the row clip.
+    fn stroke(&self, s: &Style, ink: u32, points: &[POINT]) {
+        let mut clip = RECT::default();
         unsafe {
-            let old = SelectObject(self.dc, GetStockObject(DC_PEN));
-            SetDCPenColor(self.dc, ink);
-            Polyline(self.dc, points.as_ptr(), points.len() as i32);
-            SelectObject(self.dc, old);
+            if GetClipBox(self.dc, &mut clip) <= 1 {
+                return;
+            }
+            GdiFlush();
+        }
+        let (w, h) = self.size;
+        let ink = ink.swap_bytes() >> 8;
+        let radius = s.dpi as f32 / 192.0;
+        let bleed = (radius * std::f32::consts::SQRT_2 + 0.5).ceil() as i32;
+        for (i, segment) in points.windows(2).enumerate() {
+            let (a, b) = (segment[0], segment[1]);
+            let step = (b.x - a.x).signum();
+            for y in (a.y + i as i32).max(clip.top).max(0)..=(b.y).min(clip.bottom - 1).min(h - 1) {
+                let center = a.x + (y - a.y) * step;
+                for x in (center - bleed).max(clip.left).max(0)
+                    ..=(center + bleed).min(clip.right - 1).min(w - 1)
+                {
+                    let d = (x - center).abs() as f32 * std::f32::consts::FRAC_1_SQRT_2;
+                    let a = crate::rounded::coverage(radius - d);
+                    if a == 0 {
+                        continue;
+                    }
+                    unsafe {
+                        let p = self.pixels.add(y as usize * w as usize + x as usize);
+                        let channel =
+                            |mask| (((*p & mask) * (256 - a) + (ink & mask) * a) >> 8) & mask;
+                        *p = channel(0xff00ff) | channel(0xff00);
+                    }
+                }
+            }
         }
     }
 }

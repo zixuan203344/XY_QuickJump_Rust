@@ -6,6 +6,7 @@ use windows_sys::Win32::UI::Controls::{
     CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_SKIPDEFAULT,
     DRAWITEMSTRUCT, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW,
 };
+use xyjump::rounded;
 
 pub(super) const BRAND: i32 = 60;
 pub(super) const SECTION: i32 = 61;
@@ -72,6 +73,14 @@ unsafe fn px(hwnd: HWND, n: i32) -> i32 {
 unsafe fn fill(dc: HDC, rect: RECT, color: u32) {
     SetDCBrushColor(dc, color);
     FillRect(dc, &rect, GetStockObject(DC_BRUSH));
+}
+
+unsafe fn outlined(dc: HDC, mut rect: RECT, bg: u32, border: u32, diameter: i32) {
+    rounded::fill(dc, rect, border, diameter);
+    if bg != border {
+        InflateRect(&mut rect, -1, -1);
+        rounded::fill(dc, rect, bg, diameter - 2);
+    }
 }
 
 pub(super) unsafe fn background(hwnd: HWND, dc: HDC) {
@@ -293,12 +302,9 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
     let saved = SaveDC(dc);
     let mut r = draw.rc;
     fill(dc, r, base);
-    SelectObject(dc, GetStockObject(DC_PEN));
-    SelectObject(dc, GetStockObject(DC_BRUSH));
-    SetDCPenColor(dc, border);
-    SetDCBrushColor(dc, bg);
-    let d = px(hwnd, 10);
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, d, d);
+    if bg != base || border != base {
+        outlined(dc, r, bg, border, px(hwnd, 10));
+    }
     if nav {
         if selected {
             let marker = RECT {
@@ -314,16 +320,17 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
     if color {
         let edit = GetDlgItem(hwnd, id - widgets::PICK + widgets::COLOR);
         let sample = crate::colorref(&window_text(edit)).unwrap_or(WHITE);
-        SetDCBrushColor(dc, sample);
-        SetDCPenColor(dc, rgb(0xa2afbf));
-        RoundRect(
+        outlined(
             dc,
-            px(hwnd, 5),
-            px(hwnd, 6),
-            px(hwnd, 20),
-            px(hwnd, 21),
-            4,
-            4,
+            RECT {
+                left: px(hwnd, 5),
+                top: px(hwnd, 6),
+                right: px(hwnd, 20),
+                bottom: px(hwnd, 21),
+            },
+            sample,
+            rgb(0xa2afbf),
+            px(hwnd, 4),
         );
         r.left += px(hwnd, 19);
     }

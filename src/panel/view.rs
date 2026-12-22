@@ -344,6 +344,7 @@ impl Drop for Font {
 struct Canvas {
     dc: HDC,
     original: HGDIOBJ,
+    pixels: *mut u32,
     size: (i32, i32),
     text: Vec<u16>,
 }
@@ -359,37 +360,60 @@ impl Canvas {
         Self {
             dc,
             original: null_mut(),
+            pixels: null_mut(),
             size: (0, 0),
             text: Vec::new(),
         }
     }
 
-    fn prepare(&mut self, dest: HDC, w: i32, h: i32) -> bool {
+    fn prepare(&mut self, w: i32, h: i32) -> bool {
         if w <= 0 || h <= 0 {
             return false;
         }
-        if self.size != (w, h) {
-            unsafe {
-                let bitmap = CreateCompatibleBitmap(dest, w, h);
-                if bitmap.is_null() {
-                    return false;
-                }
-                self.select_bitmap(bitmap, w, h);
-            }
+        if self.size == (w, h) {
+            return true;
         }
-        true
-    }
-
-    fn select_bitmap(&mut self, bitmap: HBITMAP, w: i32, h: i32) {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         unsafe {
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(self.dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() {
+                return false;
+            }
             let old = SelectObject(self.dc, bitmap);
+            if old.is_null() {
+                DeleteObject(bitmap);
+                return false;
+            }
             if self.original.is_null() {
                 self.original = old;
             } else {
                 DeleteObject(old);
             }
+            self.pixels = bits.cast();
         }
         self.size = (w, h);
+        true
+    }
+
+    // Flush queued GDI commands before either inspecting or changing a DIB.
+    fn bits(&mut self) -> &mut [u32] {
+        let (w, h) = self.size;
+        unsafe {
+            GdiFlush();
+            std::slice::from_raw_parts_mut(self.pixels, w as usize * h as usize)
+        }
     }
 
     fn width(&mut self, text: &str) -> i32 {
@@ -421,24 +445,8 @@ impl Canvas {
     }
 
     fn fill(&self, rect: Area, color: u32, radius: i32) {
-        if rect.w <= 0 || rect.h <= 0 {
-            return;
-        }
         unsafe {
-            SetDCBrushColor(self.dc, color);
-            if radius == 0 {
-                FillRect(self.dc, &rect.rect(), GetStockObject(DC_BRUSH));
-            } else {
-                RoundRect(
-                    self.dc,
-                    rect.x,
-                    rect.y,
-                    rect.x + rect.w,
-                    rect.y + rect.h,
-                    radius * 2,
-                    radius * 2,
-                );
-            }
+            crate::rounded::fill(self.dc, rect.rect(), color, radius * 2);
         }
     }
 
@@ -993,7 +1001,10 @@ impl View {
 
     pub fn resize(&mut self, w: i32, h: i32) {
         let old = self.layout.screen;
-        if self.style.marquee && (self.marquee.is_none() || old.w != w || old.h != h) {
+        if old.w != w
+            || old.h != h
+            || self.marquee.is_none() && (self.style.marquee || self.per_pixel())
+        {
             self.marquee = marquee::Marquee::new(&self.style, w, h, self.callout.as_ref());
         }
         self.ink.invalidate(0);
@@ -1203,20 +1214,24 @@ impl View {
         None
     }
 
-    pub(super) fn paint_border(&self, dc: HDC) {
-        if let Some(border) = &self.marquee {
-            border.paint(dc, self.layout.screen);
-        }
+    pub(super) fn per_pixel(&self) -> bool {
+        self.mode == Mode::Dropdown || self.style.frame_diameter() > 0
     }
 
-    pub fn paint(&mut self, dc: HDC, data: &Model, edit_focus: bool, global: bool, preview: bool) {
+    pub(super) fn render(
+        &mut self,
+        data: &Model,
+        edit_focus: bool,
+        global: bool,
+        preview: bool,
+    ) -> bool {
         let s = &self.style;
         let l = &self.layout;
         let radius = s.radius();
         let (w, h) = (l.screen.w, l.screen.h);
         let c = &mut self.canvas;
-        if !c.prepare(dc, w, h) {
-            return;
+        if !c.prepare(w, h) {
+            return false;
         }
         if let Some(callout) = &self.callout {
             callout.paint(c, s);
@@ -1229,8 +1244,73 @@ impl View {
         if !self.is_toolbar() {
             self.paint_list(data, global, preview, radius);
         }
-        self.paint_border(self.canvas.dc);
-        unsafe {
+        true
+    }
+
+    // WM_PRINTCLIENT on the child asks the parent for its colors. Hold only
+    // a shared view borrow across this synchronous round-trip.
+    pub(super) unsafe fn print_edit(&self, edit: HWND, caret: bool) {
+        let r = self.edit();
+        let dc = self.canvas.dc;
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return;
+        }
+        SetViewportOrgEx(dc, r.x, r.y, null_mut());
+        IntersectClipRect(dc, 0, 0, r.w, r.h);
+        SendMessageW(
+            edit,
+            WM_PRINTCLIENT,
+            dc as usize,
+            (PRF_CLIENT | PRF_ERASEBKGND) as isize,
+        );
+        if caret {
+            let mut pos = POINT::default();
+            if GetCaretPos(&mut pos) != 0 {
+                let mut width = 1u32;
+                SystemParametersInfoW(
+                    SPI_GETCARETWIDTH,
+                    0,
+                    std::ptr::from_mut(&mut width).cast(),
+                    0,
+                );
+                let x = pos.x.min(r.w - 1);
+                self.canvas.fill(
+                    Area::new(x, pos.y, width as i32, self.line),
+                    self.style.fg,
+                    0,
+                );
+            }
+        }
+        RestoreDC(dc, saved);
+    }
+
+    pub(super) fn compose(&mut self, fresh: bool) -> Option<(HDC, SIZE, Option<u8>)> {
+        let (w, h) = self.canvas.size;
+        if w == 0 || h == 0 || w != self.layout.screen.w || h != self.layout.screen.h {
+            return None;
+        }
+        let alpha = self.per_pixel().then_some(self.style.alpha);
+        if let Some(border) = &mut self.marquee {
+            let pixels = self.canvas.bits();
+            if fresh && alpha.is_some() {
+                for pixel in pixels.iter_mut() {
+                    *pixel |= 0xff000000;
+                }
+            }
+            border.compose(pixels, fresh);
+        } else if alpha.is_some() {
+            // A transient surface can be smaller than its border during resize.
+            for pixel in self.canvas.bits() {
+                *pixel |= 0xff000000;
+            }
+        }
+        Some((self.canvas.dc, SIZE { cx: w, cy: h }, alpha))
+    }
+
+    pub(super) unsafe fn print(&self, dc: HDC) {
+        let (w, h) = self.canvas.size;
+        if w > 0 && h > 0 {
             BitBlt(dc, 0, 0, w, h, self.canvas.dc, 0, 0, SRCCOPY);
         }
     }
@@ -1368,18 +1448,12 @@ impl View {
         let path = hit == Hit::ActivePath && !disabled;
         let hot = self.hover == hit && !disabled;
         let (bg, ink) = c.button(s, r, hit, active, hot, disabled);
-        // With a null pen GDI's RoundRect leaves its final column and
-        // row untouched. Center on the painted button, not the hit box.
         let inset = if hit == Hit::Overflow {
             3
         } else {
             s.button_padding()
         };
         let mut area = r.inset(s.px(inset), 1);
-        if s.radius() > 0 {
-            area.w -= 1;
-            area.h -= 1;
-        }
         let flags = DT_CENTER | flags;
         if path && s.icons && area.w >= s.px(64) {
             c.folder(
@@ -1831,6 +1905,56 @@ mod tests {
     }
 
     #[test]
+    fn rounded_windows_blend_all_four_corners_at_fractional_scales() {
+        for name in palette::STYLES {
+            let cfg = Config::from_text(&format!(
+                "[基础配置]\n界面风格={name}\n配色主题=晴海\n深浅主题切换=浅色"
+            ));
+            let data = Model::new(&cfg, vec![]);
+            for dpi in [96, 120, 144, 168, 192] {
+                let mut view = View::new(Style::read(&cfg, dpi));
+                let (w, h) = (view.style.px(301), view.style.px(387));
+                view.measure(&data, true);
+                view.resize(w, h);
+                assert!(view.render(&data, false, false, true));
+                let (_, _, opacity) = view.compose(true).unwrap();
+                if matches!(name, "经典" | "MahApps.Metro") {
+                    assert!(opacity.is_none());
+                    continue;
+                }
+                let pixels = view.canvas.bits();
+                let alpha = |x: i32, y: i32| pixels[(x + y * w) as usize] >> 24;
+                assert_eq!(alpha(0, 0), 0, "{name} {dpi}");
+                assert_eq!(alpha(w / 2, h / 2), 255);
+                let mut partial = false;
+                for y in 0..dpi as i32 / 6 {
+                    for x in 0..dpi as i32 / 6 {
+                        let a = alpha(x, y);
+                        assert_eq!(
+                            [a; 3],
+                            [
+                                alpha(w - x - 1, y),
+                                alpha(x, h - y - 1),
+                                alpha(w - x - 1, h - y - 1)
+                            ],
+                            "{name} {dpi}"
+                        );
+                        if a > 0 && a < 255 {
+                            partial = true;
+                            let color = pixels[(x + y * w) as usize];
+                            assert!(
+                                [0, 8, 16].iter().all(|shift| ((color >> shift) & 255) <= a),
+                                "{name} non-premultiplied fringe"
+                            );
+                        }
+                    }
+                }
+                assert!(partial, "{name} {dpi}: binary window corner");
+            }
+        }
+    }
+
+    #[test]
     fn dropdown_uses_scaled_preferences_and_reserves_both_scrollbars_for_one_tall_row() {
         let mut cfg = Config::from_text("[基础配置]\n界面风格=经典\n窗口初始宽度=220\n窗口初始高度=160\n窗口文本行距=200\n启用ev进行搜索=关闭");
         let rows = (0..4)
@@ -1844,10 +1968,7 @@ mod tests {
         let size = v.dropdown_size();
         assert_eq!(size.cx, 330);
         let r = Area::new(0, 0, size.cx, size.cy);
-        let region = v.callout_region(r.rect(), 150, true).unwrap();
-        unsafe {
-            DeleteObject(region);
-        }
+        assert!(v.set_callout(r.rect(), 150, true));
         assert_eq!(v.page(), 1);
         assert_eq!(v.layout.list.h, 300);
         assert!(v.layout.bars.iter().all(Option::is_some));
@@ -1871,10 +1992,7 @@ mod tests {
             v.measure(&m, true);
             let empty = v.dropdown_size();
             let rect = |sz: SIZE| Area::new(0, 0, sz.cx, sz.cy).rect();
-            let region = v.callout_region(rect(empty), 100, false).unwrap();
-            unsafe {
-                DeleteObject(region);
-            }
+            assert!(v.set_callout(rect(empty), 100, false));
             let p = POINT {
                 x: empty.cx / 2,
                 y: empty.cy / 2,
@@ -1891,10 +2009,7 @@ mod tests {
             v.measure(&m, true);
             let size = v.dropdown_size();
             assert!(size.cy > empty.cy && size.cy <= 360);
-            let region = v.callout_region(rect(size), 100, false).unwrap();
-            unsafe {
-                DeleteObject(region);
-            }
+            assert!(v.set_callout(rect(size), 100, false));
             assert_eq!(v.layout.list.h, v.page() * v.layout.row);
             assert!(v.hit(p) == Hit::Row(0));
             v.reveal(99);
