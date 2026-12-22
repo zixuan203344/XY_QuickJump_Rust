@@ -1,3 +1,5 @@
+mod slider;
+
 use super::*;
 use windows_sys::Win32::Foundation::{RECT, SIZE};
 use windows_sys::Win32::UI::Controls::{
@@ -180,47 +182,6 @@ pub(super) unsafe fn heading(hwnd: HWND, l: LPARAM) -> isize {
     1
 }
 
-unsafe fn look_switch(hwnd: HWND, draw: &NMCUSTOMDRAW, checked: bool, accent: u32, ink: u32) {
-    let dc = draw.hdc;
-    let state = draw.uItemState;
-    let width = px(hwnd, 36);
-    let height = px(hwnd, 20);
-    let gap = px(hwnd, 10);
-    // Center the track and caption as one unit, even when the page stretches.
-    let mut label = draw.rc;
-    label.left += width + gap;
-    let caption = text(dc, draw.hdr.hwndFrom, label, ink, DT_CENTER);
-    let right = (label.left + label.right - caption) / 2 - gap;
-    let left = right - width;
-    let top = (label.top + label.bottom - height) / 2;
-
-    let track = if checked { accent } else { rgb(0x8998ab) };
-    let track = if state & CDIS_DISABLED != 0 {
-        palette::mix(track, WHITE, 8)
-    } else if state & CDIS_SELECTED != 0 {
-        palette::mix(track, 0, 4)
-    } else if state & CDIS_HOT != 0 {
-        palette::mix(track, 0, 2)
-    } else {
-        track
-    };
-    SetDCPenColor(dc, track);
-    SetDCBrushColor(dc, track);
-    RoundRect(dc, left, top, right, top + height, height, height);
-
-    let inset = px(hwnd, if state & CDIS_SELECTED != 0 { 2 } else { 3 });
-    let diameter = height - 2 * inset;
-    let x = if checked {
-        right - inset - diameter
-    } else {
-        left + inset
-    };
-    let y = top + inset;
-    SetDCPenColor(dc, WHITE);
-    SetDCBrushColor(dc, WHITE);
-    Ellipse(dc, x, y, x + diameter, y + diameter);
-}
-
 // Keep native button semantics (radio navigation, accelerators and focus).
 // Only replace their paint pass; checkboxes and input controls stay native.
 pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
@@ -238,9 +199,11 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
     let color = (widgets::PICK..widgets::PICK + 4).contains(&id);
     let swatch = SWATCHES.contains(&id);
     let look = LOOKS.contains(&id);
+    if look {
+        return slider::draw(hwnd, draw, accent(active(hwnd)));
+    }
     if !(nav
         || swatch
-        || look
         || quick::button(id)
         || id == appearance::EDIT_MENU
         || group
@@ -272,7 +235,7 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
     let dc = draw.hdc;
     let state = draw.uItemState;
     let child = draw.hdr.hwndFrom;
-    let selected = (nav || group || look) && SendMessageW(child, BM_GETCHECK, 0, 0) != 0;
+    let selected = (nav || group) && SendMessageW(child, BM_GETCHECK, 0, 0) != 0;
     let focused = state & CDIS_FOCUS != 0
         && SendMessageW(child, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0;
     let hot = state & CDIS_HOT != 0;
@@ -288,30 +251,6 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
     };
     let (bg, border, ink) = if state & CDIS_DISABLED != 0 {
         (base, LINE, rgb(0x96a2b1))
-    } else if look {
-        let tint = if pressed {
-            3
-        } else if selected {
-            2
-        } else if hot {
-            1
-        } else {
-            0
-        };
-        let border = if focused {
-            accent
-        } else if hot || pressed {
-            palette::mix(WHITE, accent, 6)
-        } else if selected {
-            palette::mix(WHITE, accent, 4)
-        } else {
-            LINE
-        };
-        (
-            palette::mix(WHITE, accent, tint),
-            border,
-            if selected { accent } else { TEXT },
-        )
     } else if swatch {
         let n = (id - SWATCH + 1) as usize;
         let mode = GetWindowLongPtrW(child, GWLP_USERDATA);
@@ -391,9 +330,7 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
         );
         r.left += px(hwnd, 19);
     }
-    if look {
-        look_switch(hwnd, draw, selected, accent, ink);
-    } else if matches!(id, about::GITHUB | about::ORIGINAL) {
+    if matches!(id, about::GITHUB | about::ORIGINAL) {
         let size = px(hwnd, 22);
         let icon = LoadImageW(
             GetModuleHandleW(null()),
@@ -417,7 +354,7 @@ pub(super) unsafe fn button(hwnd: HWND, l: LPARAM) -> isize {
     } else {
         text(dc, child, r, ink, if nav { DT_LEFT } else { DT_CENTER });
     }
-    if focused && !look {
+    if focused {
         let mut focus = draw.rc;
         InflateRect(&mut focus, -3, -3);
         DrawFocusRect(dc, &focus);

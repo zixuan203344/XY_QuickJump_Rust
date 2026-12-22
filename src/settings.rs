@@ -355,6 +355,7 @@ pub fn show(cfg: Config, entry: SettingsEntry, link: &SettingsLink) -> Result<Ex
             preview: None,
             menu_preview: None,
             quick: quick::Editor::default(),
+            slide: None,
             search: search::Search::default(),
             edits: edits::History::default(),
             update: about::Update::default(),
@@ -392,6 +393,7 @@ struct Form {
     preview: Option<Preview>,
     menu_preview: Option<MenuPreview>,
     quick: quick::Editor,
+    slide: Option<appearance::Slide>,
     layout: Rc<layout::Layout>,
     search: search::Search,
     edits: edits::History,
@@ -787,6 +789,7 @@ impl Form {
 
     unsafe fn render(&mut self, cfg: &Config) -> Result<()> {
         let visible = IsWindowVisible(self.hwnd) != 0;
+        let positions = self.take_switch_positions();
         if visible {
             SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0);
         }
@@ -836,6 +839,9 @@ impl Form {
             }
         }
         layout::resize(self.hwnd);
+        if self.page == Page::Appearance && !self.search.active() {
+            self.start_slide(positions);
+        }
         if visible {
             RedrawWindow(
                 self.hwnd,
@@ -1066,6 +1072,10 @@ impl Form {
                         self.page = Page::About;
                         self.render(&draft)?;
                     }
+                    continue;
+                }
+                if msg.message == WM_TIMER && msg.wParam == appearance::SLIDE_TIMER {
+                    self.tick_slide();
                     continue;
                 }
                 if msg.message == WM_TIMER && msg.wParam == about::TIMER {

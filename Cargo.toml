@@ -1,6 +1,6 @@
 [package]
 name = "xyjump"
-version = "0.2.32"
+version = "0.2.33"
 repository = "https://github.com/zixuan203344/XY_QuickJump_Rust"
 authors = ["zixuan203344"]
 edition = "2021"

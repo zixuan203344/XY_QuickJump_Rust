@@ -40,7 +40,7 @@
 | :---: | :---: |
 | ![现代跟随窗口，常用目录与多行分组](docs/screenshots/modern.png) | ![经典跟随窗口，名称与路径分列](docs/screenshots/classic.png) |
 
-**外观和实时预览** · 「外观」顶部三个开关互斥。左边预览快速跳转，右边预览快捷菜单，修改时立即更新。
+**外观和实时预览** · 「外观」顶部三个开关互斥，点击或用方向键切换。关闭 Windows 动画后直接切换。左边预览快速跳转，右边预览快捷菜单，修改时立即更新。[查看开关动画](docs/screenshots/appearance-switches.gif)
 
 ![外观设置与停靠的实时预览](docs/screenshots/appearance.png)
 

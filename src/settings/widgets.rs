@@ -48,6 +48,7 @@ impl Drop for Controls {
 #[derive(Default)]
 pub(super) struct Widgets {
     pub(super) scope: palette::Scope,
+    pub(super) look: appearance::Controls,
     custom: [u32; 16],
     fonts: OnceCell<Vec<String>>,
     opacity: [std::ops::Range<usize>; palette::STYLES.len()],
@@ -390,8 +391,8 @@ impl Form {
         label: &str,
         index: i32,
         [x, y, width]: [i32; 3],
-    ) -> Result<()> {
-        self.caption(label, x, y, 112)?;
+    ) -> Result<HWND> {
+        let caption = self.control(w!("STATIC"), label, 0, 0, [x, y + 4, 112, 22])?;
         self.edit(
             key,
             cfg.get(key, ""),
@@ -401,7 +402,7 @@ impl Form {
         let edit = self.input(key);
         SetWindowLongPtrW(edit, GWLP_ID, (COLOR + index) as isize);
         self.button("选色", PICK + index, [x + width - 56, y, 56, 26])?;
-        Ok(())
+        Ok(caption)
     }
 
     pub(super) unsafe fn pick_color(&mut self, id: i32) {
