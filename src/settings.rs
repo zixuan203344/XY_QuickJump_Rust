@@ -1,5 +1,6 @@
 //! One working copy shared by the structured pages and the complete INI editor.
 mod about;
+mod appearance;
 mod diagnostics;
 mod edits;
 mod jump;
@@ -61,6 +62,8 @@ const STYLE: u32 = WS_POPUP
     | WS_MAXIMIZEBOX
     | WS_THICKFRAME
     | DS_MODALFRAME as u32;
+const LOOK: i32 = 180;
+const LOOKS: std::ops::Range<i32> = LOOK..LOOK + 3;
 const SWATCH: i32 = 100;
 const SWATCHES: std::ops::Range<i32> = SWATCH..SWATCH + PALETTES.len() as i32 - 1;
 const SDK_EDIT: i32 = 80;
@@ -235,7 +238,8 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             || (code == BN_CLICKED as usize && control == 0));
     // Page construction runs hidden (WM_SETREDRAW). Its initial values are
     // not user edits. Process real notifications after the control has settled.
-    if field_changed && IsWindowVisible(hwnd) != 0 {
+    if field_changed && IsWindowVisible(hwnd) != 0 && GetPropW(hwnd, appearance::FILLING).is_null()
+    {
         PostMessageW(hwnd, FIELD_CHANGED, code, lp);
     } else if matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED) && Preview::attached(hwnd) {
         PostMessageW(hwnd, FIELD_CHANGED, 0, 0);
@@ -816,13 +820,13 @@ impl Form {
                     self.menu_preview =
                         Some(MenuPreview::new(self.hwnd, cfg, self.quick.selected())?);
                 }
-                Page::Menu => {
-                    // A collapsed toolbar would hide the rows whose labels are being edited.
+                Page::Menu | Page::Appearance => {
+                    // A collapsed toolbar would hide the rows whose appearance is being edited.
                     let mut sample = cfg.clone();
                     sample.set("窗口位置", "两侧");
                     self.preview = Some(Preview::new(self.hwnd, &sample)?);
                 }
-                Page::Appearance | Page::Buttons | Page::Panel => {
+                Page::Buttons | Page::Panel => {
                     self.preview = Some(Preview::new(self.hwnd, cfg)?);
                 }
                 _ => {}
@@ -919,7 +923,11 @@ impl Form {
                 }
             }
         } else {
-            let defaults = Config::from_text(include_str!("../assets/default.ini"));
+            let mut defaults = Config::from_text(include_str!("../assets/default.ini"));
+            if self.page == Page::Appearance {
+                self.widgets.scope.select(draft);
+                self.widgets.scope.select(&mut defaults);
+            }
             for field in &self.fields {
                 let key = field.key;
                 match field.kind {
@@ -945,6 +953,14 @@ impl Form {
     // Do not round-trip untouched values through their controls: missing keys, legacy
     // switch spellings, section comments and unknown options must survive editing.
     unsafe fn collect(&self, draft: &mut Config) -> bool {
+        // An untouched legacy menu is displayed through a resolved copy. The
+        // first edit materializes its independent values in record_field.
+        if self.page == Page::Appearance
+            && self.widgets.scope == palette::Scope::Menu
+            && draft.value(palette::SCOPE).is_none()
+        {
+            return true;
+        }
         if self.page == Page::Quick && !self.search.active() {
             if let Err(err) = quick_menu::Layout::checked(draft) {
                 self.error(&format!("{err:#}"));
@@ -1077,16 +1093,24 @@ impl Form {
                         .iter()
                         .position(|f| f.hwnd == msg.lParam as HWND);
                     let key = changed.map_or("", |i| self.fields[i].key);
+                    let look = self.widgets.scope.fields();
+                    if changed.is_none() && msg.lParam != 0 {
+                        // A notification from the previous page can still be queued.
+                        continue;
+                    }
                     if self.page == Page::Appearance
                         && self.preview.is_some()
-                        && matches!(key, palette::KEY | "深浅主题切换" | "界面风格" | "")
+                        && [look.theme, look.mode, look.style, ""].contains(&key)
                     {
                         self.fill_palette(Some(key));
                     }
                     if let Some(i) = changed {
                         self.record_field(&mut draft, i, msg.wParam);
                     }
-                    if self.menu_preview.is_some() && (changed.is_some() || msg.lParam == 0) {
+                    let visual_edit = self.page == Page::Appearance && changed.is_some();
+                    if self.menu_preview.is_some()
+                        && (!visual_edit || self.widgets.scope != palette::Scope::Panel)
+                    {
                         self.update_menu_preview(&draft);
                     }
                     if let Some(preview) = &self.preview {
@@ -1097,7 +1121,7 @@ impl Form {
                             "只显示文件夹名" => self.sync_path_labels(),
                             _ => {}
                         }
-                        if key == palette::KEY {
+                        if self.page == Page::Appearance && key == look.theme {
                             theme::select(self.hwnd, &window_text(msg.lParam as HWND));
                             RedrawWindow(
                                 self.hwnd,
@@ -1106,15 +1130,19 @@ impl Form {
                                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
                             );
                         }
+                        if visual_edit && self.widgets.scope == palette::Scope::Menu {
+                            continue;
+                        }
                         let old = preview_inset(self.hwnd);
                         preview.update(key, |cfg| {
                             // Incomplete values during typing keep the last valid preview.
-                            if key == palette::KEY {
-                                for name in widgets::THEMED_FIELDS {
-                                    cfg.set(name, "");
+                            if self.page == Page::Appearance
+                                && [look.theme, look.mode, look.style].contains(&key)
+                            {
+                                for name in look.keys() {
+                                    cfg.copy_setting(&draft, name, false);
                                 }
-                            }
-                            if let Some(i) = changed {
+                            } else if let Some(i) = changed {
                                 let _ = self.fields[i].apply(cfg, &self.widgets);
                             }
                         });
@@ -1263,7 +1291,11 @@ impl Form {
                 IDCANCEL => return Ok(Exit::Cancelled),
                 APPLY if !self.search.active() && self.page != Page::About => {
                     if self.collect(&mut draft) {
-                        let page = edits::project(original, &draft, &self.fields);
+                        let page = if self.page == Page::Appearance {
+                            appearance::project(original, &draft)
+                        } else {
+                            edits::project(original, &draft, &self.fields)
+                        };
                         match persistence::save(original, &page) {
                             Ok(()) => {
                                 *original = page;
@@ -1285,8 +1317,24 @@ impl Form {
                         }
                     }
                 }
+                _ if LOOKS.contains(&id) && self.page == Page::Appearance => {
+                    let scope = [
+                        palette::Scope::Panel,
+                        palette::Scope::Menu,
+                        palette::Scope::Linked,
+                    ][(id - LOOK) as usize];
+                    self.switch_look(&mut draft, scope)?;
+                }
+                appearance::EDIT_MENU if self.page == Page::Quick => {
+                    let scope = if palette::Scope::read(&draft) == palette::Scope::Linked {
+                        palette::Scope::Linked
+                    } else {
+                        palette::Scope::Menu
+                    };
+                    self.switch_look(&mut draft, scope)?;
+                }
                 _ if SWATCHES.contains(&id) => {
-                    let combo = self.input(palette::KEY);
+                    let combo = self.input(self.widgets.scope.fields().theme);
                     SendMessageW(combo, CB_SETCURSEL, (id - SWATCH + 1) as usize, 0);
                     PostMessageW(
                         self.hwnd,

@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::Controls::{
     LVS_EX_FULLROWSELECT, LVS_EX_LABELTIP, LVS_NOSORTHEADER, LVS_REPORT, LVS_SHOWSELALWAYS,
     LVS_SINGLESEL, NMHDR, NMLISTVIEW, NM_CUSTOMDRAW, WC_LISTVIEWW,
 };
-use xyjump::quick_menu::{Item, Kind as MenuKind, Layout, ALIGN, MAX_DEPTH, MODE, SECTION, THEME};
+use xyjump::quick_menu::{Item, Kind as MenuKind, Layout, ALIGN, MAX_DEPTH, SECTION};
 
 pub(super) const LIST: i32 = 160;
 const UP: i32 = 161;
@@ -61,19 +61,32 @@ impl Editor {
 impl Form {
     pub(super) unsafe fn quick_page(&mut self, cfg: &Config) -> Result<()> {
         self.check(cfg, ALIGN, ALIGN, false, [176, 12, 134])?;
-        let mut themes = ["跟随外观"; PALETTES.len() + 1];
-        for (name, palette) in themes[1..].iter_mut().zip(&PALETTES) {
-            *name = palette.name;
-        }
-        self.caption("主题", 321, 12, 50)?;
-        self.choice(cfg, THEME, "", &themes, [371, 12, 146])?;
-        self.caption("明暗", 539, 12, 48)?;
-        self.choice(
-            cfg,
-            MODE,
-            "",
-            &["跟随外观", "跟随系统", "浅色", "深色"],
-            [587, 12, 140],
+        let scope = palette::Scope::read(cfg);
+        let fields = if scope == palette::Scope::Linked {
+            palette::PANEL
+        } else {
+            palette::MENU
+        };
+        let scheme = match cfg.get(fields.theme, "跟随外观") {
+            "跟随外观" => cfg.get(palette::KEY, palette::DEFAULT),
+            name => name,
+        };
+        let look = palette::menu_appearance(cfg);
+        let summary = format!(
+            "{} · {} · {} 磅",
+            scheme,
+            palette::STYLES[look.style as usize],
+            look.points
+        );
+        self.label(&summary, [322, 16, 254, 22])?;
+        self.button(
+            if scope == palette::Scope::Linked {
+                "调整联动外观…"
+            } else {
+                "调整菜单外观…"
+            },
+            appearance::EDIT_MENU,
+            [585, 12, 142, 26],
         )?;
         self.label(
             "Ctrl+G：勾选显示，拖动排序。两段式优先显示文件夹名或别名，路径左对齐。",

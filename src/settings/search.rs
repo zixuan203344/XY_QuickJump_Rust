@@ -175,6 +175,19 @@ impl Form {
             GetDlgItem(self.hwnd, NAV + tab as i32)
         } else if hit.key == DIAGNOSIS {
             GetDlgItem(self.hwnd, PICK_DIAGNOSE)
+        } else if hit.page == Page::Appearance && self.input(hit.key).is_null() {
+            // Searching must not unlink the two surfaces. Focus the switch
+            // that reveals the requested controls instead.
+            let scope = if let Some(i) = palette::SCOPES.iter().position(|&s| s == hit.key) {
+                i
+            } else if palette::MENU.keys().any(|k| k == hit.key)
+                || matches!(hit.key, "菜单行内留白" | "菜单名称列宽")
+            {
+                palette::Scope::Menu as usize
+            } else {
+                palette::Scope::Panel as usize
+            };
+            GetDlgItem(self.hwnd, LOOK + scope as i32)
         } else {
             self.input(hit.key)
         };
@@ -362,8 +375,6 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
         Page::Quick => &[
             (quick_menu::SECTION,"菜单项与顺序","Ctrl+G 勾选 显示 拖动 排序 名称 快捷字母 分隔线 子菜单 缩进 路径来源 直接展开 更多常用 显示此电脑子菜单 我的电脑 历史打开 关闭菜单"),
             (quick_menu::ALIGN,"两段式对齐","文件夹名 路径名 两列 左对齐"),
-            (quick_menu::THEME,"快捷菜单主题","配色 默认 晴海 松石 紫藤 琥珀 蔷薇 青苔 跟随外观"),
-            (quick_menu::MODE,"快捷菜单明暗","明暗模式 深色 浅色 跟随系统 跟随外观"),
         ],
         Page::Panel => &[
             (
@@ -403,6 +414,20 @@ fn fields(page: Page) -> &'static [(&'static str, &'static str, &'static str)] {
             ("延迟悬停显示", "悬停提示延迟（毫秒）", "鼠标"),
         ],
         Page::Appearance => &[
+            ("跳转窗口","跳转窗口","独立 外观 模式"),
+            ("快捷菜单","快捷菜单外观","独立 外观 模式 Ctrl+G"),
+            ("联动设置","联动设置","外观模式 同步 一起 跟随外观"),
+            (quick_menu::THEME,"快捷菜单主题","配色 默认 晴海 松石 紫藤 琥珀 蔷薇 青苔"),
+            (quick_menu::MODE,"快捷菜单明暗","明暗模式 深色 浅色 跟随系统"),
+            ("快捷菜单风格","快捷菜单风格","现代 经典 WPF UI"),
+            ("菜单强调色","菜单强调色","快捷菜单 RGB 颜色"),
+            ("菜单文字颜色","菜单文字颜色","快捷菜单 RGB 颜色"),
+            ("菜单路径颜色","菜单路径文字色","两段式 对齐 颜色"),
+            ("菜单字体名称","菜单字体名称","快捷菜单 字体"),
+            ("菜单字体大小","菜单字号","快捷菜单 字号"),
+            ("菜单行内留白","菜单行内留白","快捷菜单 高度 行距 间距"),
+            ("菜单名称列宽","菜单名称列宽","快捷菜单 两段式 名称列最大宽度"),
+            ("窗口列表底色","列表底色","跳转窗口 背景色 卡片"),
             ("界面风格", "界面风格", "现代 经典 WPF UI WPFUI Fluent 流畅设计"),
             (
                 palette::KEY,

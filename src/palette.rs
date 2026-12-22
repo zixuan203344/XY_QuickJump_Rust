@@ -223,38 +223,237 @@ fn contrast(a: u32, b: u32) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-pub fn menu_colors(cfg: &Config) -> MenuColors {
-    use crate::quick_menu::{MODE, THEME};
-    let name = cfg.get(THEME, "跟随外观");
-    let mode = cfg.get(MODE, "跟随外观");
-    let theme = if name == "跟随外观" {
+use crate::quick_menu::{MODE, THEME};
+
+pub const SCOPE: &str = "外观模式";
+pub const SCOPES: [&str; 3] = ["跳转窗口", "快捷菜单", "联动设置"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scope {
+    Panel,
+    Menu,
+    #[default]
+    Linked,
+}
+
+#[derive(Clone, Copy)]
+pub struct Fields {
+    pub style: &'static str,
+    pub theme: &'static str,
+    pub mode: &'static str,
+    // Secondary surface/path, accent, background, foreground, font, point size.
+    pub values: [&'static str; 6],
+}
+
+pub const PANEL: Fields = Fields {
+    style: "界面风格",
+    theme: KEY,
+    mode: "深浅主题切换",
+    values: [
+        "窗口列表底色",
+        "现代UI强调色",
+        "窗口背景颜色",
+        "窗口字体颜色",
+        "窗口字体名称",
+        "窗口字体大小",
+    ],
+};
+pub const MENU: Fields = Fields {
+    style: "快捷菜单风格",
+    theme: THEME,
+    mode: MODE,
+    values: [
+        "菜单路径颜色",
+        "菜单强调色",
+        "菜单背景颜色",
+        "菜单文字颜色",
+        "菜单字体名称",
+        "菜单字体大小",
+    ],
+};
+
+impl Fields {
+    pub fn keys(self) -> impl Iterator<Item = &'static str> {
+        [self.style, self.theme, self.mode]
+            .into_iter()
+            .chain(self.values)
+    }
+}
+
+impl Scope {
+    pub fn read(cfg: &Config) -> Self {
+        match cfg.get(SCOPE, "") {
+            "跳转窗口" => Self::Panel,
+            "快捷菜单" => Self::Menu,
+            "联动设置" => Self::Linked,
+            _ if cfg.get(THEME, "跟随外观") != "跟随外观"
+                || cfg.get(MODE, "跟随外观") != "跟随外观"
+                || MENU.values.iter().any(|key| !cfg.get(key, "").is_empty()) =>
+            {
+                Self::Menu
+            }
+            _ => Self::Linked,
+        }
+    }
+
+    pub fn fields(self) -> Fields {
+        if self == Self::Menu {
+            MENU
+        } else {
+            PANEL
+        }
+    }
+
+    pub fn select(self, cfg: &mut Config) {
+        // Resolve the old partial-inheritance settings once, before an
+        // independent edit can change their source. Linking never erases them.
+        if cfg.get(MENU.style, "").is_empty()
+            && (self != Self::Linked || Self::read(cfg) == Self::Menu)
+        {
+            let legacy = Self::read(cfg) == Self::Menu;
+            let theme = cfg.get(THEME, "跟随外观");
+            let mode = cfg.get(MODE, "跟随外观");
+            let inherited = theme == "跟随外观" && mode == "跟随外观";
+            let style = if legacy {
+                "现代"
+            } else {
+                cfg.get(PANEL.style, "现代")
+            }
+            .to_owned();
+            let theme = if theme == "跟随外观" {
+                cfg.get(KEY, DEFAULT)
+            } else {
+                theme
+            }
+            .to_owned();
+            let mode = if mode == "跟随外观" {
+                cfg.get(PANEL.mode, "跟随系统")
+            } else {
+                mode
+            }
+            .to_owned();
+            if legacy && !inherited && !cfg.get("菜单背景颜色", "").is_empty() {
+                // Older explicit menu themes ignored the panel background picker.
+                cfg.set("菜单背景颜色", "");
+            }
+            // v0.2.31 always used the panel's typeface even if the menu
+            // palette was independent. Preserve that effective face on split.
+            if legacy
+                && cfg.get("菜单字体名称", "").is_empty()
+                && cfg.get("窗口字体名称", "").is_empty()
+                && selected(cfg).font != PALETTES[index(&theme)].font
+            {
+                cfg.set("菜单字体名称", selected(cfg).font);
+            }
+            for i in (if legacy { 4 } else { 1 })..6 {
+                let value = cfg.get(PANEL.values[i], "");
+                if !value.is_empty() && cfg.get(MENU.values[i], "").is_empty() {
+                    cfg.set(MENU.values[i], &value.to_owned());
+                }
+            }
+            if cfg.get("菜单名称列宽", "").is_empty() && !cfg.get("名称列最大宽度", "").is_empty()
+            {
+                cfg.set("菜单名称列宽", &cfg.get("名称列最大宽度", "").to_owned());
+            }
+            cfg.set(MENU.style, &style);
+            cfg.set(THEME, &theme);
+            cfg.set(MODE, &mode);
+        }
+        cfg.set(SCOPE, SCOPES[self as usize]);
+    }
+}
+
+pub struct MenuAppearance<'a> {
+    pub colors: MenuColors,
+    pub style: Interface,
+    pub face: &'a str,
+    pub points: i32,
+    pub spacing: i32,
+    pub name_width: i32,
+}
+
+pub fn menu_preset(theme: &Palette, dark: bool, style: Interface) -> Colors {
+    let mut c = theme.colors(dark, style);
+    c.background = if style == Interface::Modern {
+        theme.menu(dark)
+    } else {
+        mix(c.surface, c.background, 5)
+    };
+    c
+}
+
+pub fn menu_appearance(cfg: &Config) -> MenuAppearance<'_> {
+    let linked = Scope::read(cfg) == Scope::Linked;
+    let fields = if linked { PANEL } else { MENU };
+    let legacy = cfg.value(SCOPE).is_none() && !linked;
+    let name = cfg.get(fields.theme, "跟随外观");
+    let mode = cfg.get(fields.mode, "跟随外观");
+    let scheme = if name == "跟随外观" {
         selected(cfg)
     } else {
         &PALETTES[index(name)]
     };
     let dark = dark(if mode == "跟随外观" {
-        cfg.get("深浅主题切换", "跟随系统")
+        cfg.get(PANEL.mode, "跟随系统")
     } else {
         mode
     });
-    let c = if dark { theme.dark } else { theme.light };
-    // An explicitly picked menu scheme is independent of the panel's custom background.
-    let inherited = name == "跟随外观" && mode == "跟随外观";
-    let bg = if inherited {
-        colorref(cfg.get("菜单背景颜色", ""))
-    } else {
+    let style = Interface::from_name(cfg.get(fields.style, "现代"));
+    let c = menu_preset(scheme, dark, style);
+    let [path, accent, bg, fg, font, points] = fields.values;
+    let custom = |key| colorref(cfg.get(key, ""));
+    let bg = if legacy && (name != "跟随外观" || mode != "跟随外观") {
         None
+    } else {
+        custom(bg)
     }
-    .unwrap_or_else(|| theme.menu(dark));
-    let fg = if contrast(c.text, bg) >= 4.5 {
-        c.text
+    .unwrap_or(c.background);
+    let fg = custom(fg).unwrap_or(c.text);
+    let accent = custom(accent).unwrap_or(c.accent);
+    let path = if linked { None } else { custom(path) };
+    let font_theme = if legacy { selected(cfg) } else { scheme };
+    let face = cfg.get(
+        font,
+        if legacy {
+            cfg.get(PANEL.values[4], font_theme.font)
+        } else {
+            font_theme.font
+        },
+    );
+    let default_points = if legacy {
+        cfg.num(PANEL.values[5], font_theme.points)
+    } else {
+        font_theme.points
+    };
+    MenuAppearance {
+        colors: menu_inks(bg, fg, accent, path),
+        style,
+        face,
+        points: cfg.num(points, default_points).clamp(6, 36),
+        spacing: cfg.num("菜单行内留白", 10).clamp(0, 40),
+        name_width: cfg
+            .num(
+                "菜单名称列宽",
+                if legacy || linked {
+                    cfg.num("名称列最大宽度", 200)
+                } else {
+                    200
+                },
+            )
+            .clamp(1, 4096),
+    }
+}
+
+pub fn menu_inks(bg: u32, text: u32, highlight: u32, path: Option<u32>) -> MenuColors {
+    let fg = if contrast(text, bg) >= 4.5 {
+        text
     } else if luminance(bg) > 0.179 {
         0
     } else {
         0xffffff
     };
-    let accent = if contrast(c.accent, bg) >= 4.5 {
-        c.accent
+    let accent = if contrast(highlight, bg) >= 4.5 {
+        highlight
     } else {
         fg
     };
@@ -273,7 +472,7 @@ pub fn menu_colors(cfg: &Config) -> MenuColors {
             3,
         )
     };
-    let muted = mix(bg, fg, 12);
+    let muted = path.unwrap_or_else(|| mix(bg, fg, 12));
     let key_bg = mix(bg, accent, 1);
     MenuColors {
         bg,
@@ -315,6 +514,76 @@ fn luminance(c: u32) -> f64 {
 mod tests {
     use super::*;
     #[test]
+    fn linked_look_temporarily_uses_panel_fields_without_erasing_menu_preferences() {
+        let mut cfg=Config::from_text("[基础配置]\n界面风格=WPF UI\n配色主题=琥珀\n深浅主题切换=浅色\n窗口字体名称=Tahoma\n窗口字体大小=15");
+        Scope::Menu.select(&mut cfg);
+        cfg.set(MENU.style, "经典");
+        cfg.set(THEME, "松石");
+        cfg.set(MODE, "深色");
+        cfg.set("菜单字体名称", "Consolas");
+        cfg.set("菜单字体大小", "12");
+        cfg.set("菜单背景颜色", "102030");
+        let before = menu_appearance(&cfg);
+        assert_eq!(
+            (before.face, before.points, before.style, before.colors.bg),
+            ("Consolas", 12, Interface::Classic, 0x302010)
+        );
+        Scope::Linked.select(&mut cfg);
+        cfg.set("窗口背景颜色", "FAFBFC");
+        cfg.set("现代UI强调色", "014E76");
+        let linked = menu_appearance(&cfg);
+        assert_eq!(
+            (linked.face, linked.points, linked.style),
+            ("Tahoma", 15, Interface::Fluent)
+        );
+        assert_eq!(
+            (linked.colors.bg, linked.colors.accent),
+            (0xfcfbfa, 0x764e01)
+        );
+        Scope::Panel.select(&mut cfg);
+        cfg.set("窗口字体大小", "26");
+        let restored = menu_appearance(&cfg);
+        assert_eq!(
+            (
+                restored.face,
+                restored.points,
+                restored.style,
+                restored.colors.bg
+            ),
+            ("Consolas", 12, Interface::Classic, 0x302010)
+        );
+    }
+
+    #[test]
+    fn first_split_freezes_inherited_menu_values_before_editing_the_panel() {
+        let mut cfg=Config::from_text("[基础配置]\n配色主题=晴海\n深浅主题切换=浅色\n窗口字体大小=11\n快捷菜单主题=跟随外观\n快捷菜单明暗=跟随外观");
+        let bg = menu_appearance(&cfg).colors.bg;
+        Scope::Panel.select(&mut cfg);
+        cfg.set(KEY, "紫藤");
+        cfg.set(PANEL.mode, "深色");
+        cfg.set("窗口字体大小", "22");
+        let menu = menu_appearance(&cfg);
+        assert_eq!(menu.colors.bg, bg);
+        assert_eq!((menu.face, menu.points), ("Segoe UI", 11));
+    }
+
+    #[test]
+    fn legacy_separate_palette_keeps_its_original_typeface_when_linked_and_restored() {
+        let mut cfg = Config::from_text(
+            "[基础配置]\n配色主题=晴海\n快捷菜单主题=松石\n快捷菜单明暗=深色\n窗口字体大小=13",
+        );
+        let bg = menu_appearance(&cfg).colors.bg;
+        Scope::Linked.select(&mut cfg);
+        cfg.set(KEY, "紫藤");
+        Scope::Menu.select(&mut cfg);
+        let restored = menu_appearance(&cfg);
+        assert_eq!(
+            (restored.face, restored.points, restored.colors.bg),
+            ("Segoe UI", 13, bg)
+        );
+    }
+
+    #[test]
     fn menu_legibility_and_independent_theme() {
         use crate::quick_menu::{MODE, THEME};
         let mut cfg = Config::from_text("[基础配置]\n菜单背景颜色=171717");
@@ -322,7 +591,7 @@ mod tests {
             cfg.set(THEME, p.name);
             for dark in [false, true] {
                 cfg.set(MODE, if dark { "深色" } else { "浅色" });
-                let c = menu_colors(&cfg);
+                let c = menu_appearance(&cfg).colors;
                 assert_eq!(c.bg, p.menu(dark));
                 for (fg, bg) in [
                     (c.fg, c.bg),

@@ -45,17 +45,9 @@ impl Drop for Controls {
     }
 }
 
-pub(super) const THEMED_FIELDS: [&str; 6] = [
-    "菜单背景颜色",
-    "现代UI强调色",
-    "窗口背景颜色",
-    "窗口字体颜色",
-    "窗口字体名称",
-    "窗口字体大小",
-];
-
 #[derive(Default)]
 pub(super) struct Widgets {
+    pub(super) scope: palette::Scope,
     custom: [u32; 16],
     fonts: OnceCell<Vec<String>>,
     opacity: [std::ops::Range<usize>; palette::STYLES.len()],
@@ -68,7 +60,9 @@ pub(super) struct Widgets {
 
 impl Widgets {
     pub(super) fn inherited(&self, key: &str, value: &str) -> bool {
-        THEMED_FIELDS
+        self.scope
+            .fields()
+            .values
             .iter()
             .position(|k| *k == key)
             .is_some_and(|i| self.preset[i] == value)
@@ -79,32 +73,49 @@ impl Form {
     // A deliberate palette selection replaces overrides. On a brightness or
     // style change only update fields that still follow the previous preset.
     pub(super) unsafe fn fill_palette(&mut self, change: Option<&str>) {
-        let name = window_text(self.input(palette::KEY));
+        let fields = self.widgets.scope.fields();
+        let menu = self.widgets.scope == palette::Scope::Menu;
+        let name = window_text(self.input(fields.theme));
         let theme = &PALETTES[palette::index(&name)];
-        let dark = palette::dark(&window_text(self.input("深浅主题切换")));
-        let style = palette::Interface::from_name(&window_text(self.input("界面风格")));
-        let colors = theme.colors(dark, style);
+        let dark = palette::dark(&window_text(self.input(fields.mode)));
+        let style = palette::Interface::from_name(&window_text(self.input(fields.style)));
+        let colors = if menu {
+            palette::menu_preset(theme, dark, style)
+        } else {
+            theme.colors(dark, style)
+        };
+        let extra = if menu {
+            palette::menu_inks(colors.background, colors.text, colors.accent, None).muted
+        } else if style == palette::Interface::Classic {
+            colors.background
+        } else {
+            colors.surface
+        };
         theme::swatches(self.hwnd, dark, style);
         let hex = |c: u32| format!("{:06X}", c.swap_bytes() >> 8);
         let values = [
-            hex(theme.menu(dark)),
+            hex(extra),
             hex(colors.accent),
             hex(colors.background),
             hex(colors.text),
             theme.font.to_owned(),
             theme.points.to_string(),
         ];
-        for (i, key) in THEMED_FIELDS.iter().enumerate() {
+        // record_field collects all derived values in a single undo step.
+        // Do not enqueue another preview rebuild for each programmatic edit.
+        SetPropW(self.hwnd, appearance::FILLING, self.hwnd);
+        for (i, key) in fields.values.iter().enumerate() {
             let edit = self.input(key);
             let old = window_text(edit);
             if old != values[i]
                 && (old.is_empty()
-                    || change == Some(palette::KEY)
+                    || change == Some(fields.theme)
                     || (change.is_some() && old == self.widgets.preset[i]))
             {
                 SetWindowTextW(edit, wide(&values[i]).as_ptr());
             }
         }
+        RemovePropW(self.hwnd, appearance::FILLING);
         self.widgets.preset = values;
     }
 
@@ -412,9 +423,9 @@ impl Form {
     pub(super) unsafe fn font_field(
         &mut self,
         cfg: &Config,
+        key: &'static str,
         [x, y, width]: [i32; 3],
     ) -> Result<()> {
-        let key = "窗口字体名称";
         self.caption("字体名称", x, y, 112)?;
         let hwnd = self.control(
             w!("COMBOBOX"),

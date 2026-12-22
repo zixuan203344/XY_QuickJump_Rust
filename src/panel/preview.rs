@@ -4,6 +4,7 @@ use position::{fit, outer_size, scale};
 pub(crate) const PROPERTY: *const u16 = w!("XYJump.AppearancePreview");
 pub(crate) const MENU: *const u16 = w!("XYJump.MenuPreview");
 pub(crate) const INSET: *const u16 = w!("XYJump.PreviewInset");
+const LEFT_INSET: *const u16 = w!("XYJump.PreviewLeftInset");
 pub(crate) const DOCK: u32 = WM_APP + 50;
 
 pub(super) struct Dock {
@@ -74,6 +75,71 @@ pub(crate) fn layout(
     outside.map(|r| (r, 0))
 }
 
+// Both preview hosts use the same decision about which sides have room.
+// When maximized, split only the surplus width, never the form's minimum.
+pub(crate) fn split_layout(
+    work: RECT,
+    owner: RECT,
+    client: RECT,
+    size: SIZE,
+    dpi: u32,
+    scale_form: u32,
+    left: bool,
+) -> Option<(RECT, i32)> {
+    let px = |n| scale(n, 96, dpi);
+    let gap = px(6);
+    let outside = [owner.left - work.left - gap, work.right - owner.right - gap];
+    let min = px(176);
+    let needed = outside.iter().filter(|&&w| w < min).count() as i32;
+    let free =
+        (client.right - client.left - scale(crate::popup::SETTINGS_WIDTH, 96, scale_form)).max(0);
+    if needed > 0 && free < needed * (min + 2 * gap) {
+        return None;
+    }
+    let available = outside[usize::from(!left)];
+    let inside = available < min;
+    let width = size.cx.min(if inside {
+        free / needed - 2 * gap
+    } else {
+        available
+    });
+    let (x, y, limit) = if inside {
+        let x = if left {
+            client.left + gap
+        } else {
+            client.right - gap - width
+        };
+        (
+            x,
+            client.top + gap,
+            RECT {
+                top: client.top + gap,
+                bottom: client.bottom - px(65),
+                ..work
+            },
+        )
+    } else {
+        (
+            if left {
+                owner.left - gap - width
+            } else {
+                owner.right + gap
+            },
+            owner.top,
+            work,
+        )
+    };
+    let r = fit(
+        limit,
+        POINT { x, y },
+        SIZE {
+            cx: width,
+            cy: size.cy,
+        },
+    )?;
+    Some((r, if inside { width + 2 * gap } else { 0 }))
+}
+
 // Only overlap settings when the user explicitly requests a negative gap.
 fn toolbar_layout(work: RECT, owner: RECT, height: i32, dpi: u32, offset: POINT) -> Option<RECT> {
     let r = position::toolbar_rect(work, owner, height, dpi, offset)?;
@@ -88,6 +154,7 @@ impl Dock {
         owner: RECT,
         dpi: u32,
     ) -> Option<(RECT, i32)> {
+        RemovePropW(self.owner, LEFT_INSET);
         let mut client = RECT::default();
         let mut p = POINT::default();
         if GetClientRect(self.owner, &mut client) == 0 || ClientToScreen(self.owner, &mut p) == 0 {
@@ -104,6 +171,16 @@ impl Dock {
             ui.view.borrow().style.flags(),
             dpi,
         );
+        if !GetPropW(self.owner, MENU).is_null() {
+            if let Some((r, left)) =
+                split_layout(work, owner, client, size, dpi, settings_scale, true)
+            {
+                if left > 0 {
+                    SetPropW(self.owner, LEFT_INSET, left as _);
+                }
+                return Some((r, 0));
+            }
+        }
         layout(
             work,
             owner,
@@ -203,8 +280,11 @@ impl Preview {
     pub unsafe fn attached(owner: HWND) -> bool {
         !GetPropW(owner, PROPERTY).is_null() || !GetPropW(owner, MENU).is_null()
     }
+    pub unsafe fn left_inset(owner: HWND) -> i32 {
+        GetPropW(owner, LEFT_INSET) as i32
+    }
     pub unsafe fn inset(owner: HWND) -> i32 {
-        GetPropW(owner, INSET) as i32
+        Self::left_inset(owner) + GetPropW(owner, INSET) as i32
     }
 
     pub unsafe fn dock(owner: HWND) {
@@ -325,6 +405,7 @@ impl Drop for Preview {
         unsafe {
             RemovePropW(self.owner, PROPERTY);
             RemovePropW(self.owner, INSET);
+            RemovePropW(self.owner, LEFT_INSET);
         }
     }
 }
@@ -363,6 +444,34 @@ mod tests {
         }
         // The custom tab is still enabled independently of the main 常用 button.
         assert_eq!(data.groups[data.active].0, "项目");
+    }
+
+    #[test]
+    fn opposite_previews_use_only_the_current_monitor_and_surplus_width() {
+        let work = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let centered = RECT {
+            left: -1350,
+            top: 120,
+            right: -570,
+            bottom: 720,
+        };
+        for dpi in [96, 144] {
+            let size = SIZE { cx: 510, cy: 500 };
+            let (left, l) = split_layout(work, centered, centered, size, dpi, dpi, true).unwrap();
+            let (right, r) = split_layout(work, centered, centered, size, dpi, dpi, false).unwrap();
+            assert!(left.left >= work.left && left.right < centered.left);
+            assert!(right.left > centered.right && right.right <= work.right);
+            assert_eq!(l + r, 0);
+            let (left, l) = split_layout(work, work, work, size, dpi, dpi, true).unwrap();
+            let (right, r) = split_layout(work, work, work, size, dpi, dpi, false).unwrap();
+            assert!(l > 0 && r > 0 && left.right <= work.left + l && right.left >= work.right - r);
+            assert!(work.right - work.left - l - r >= scale(crate::popup::SETTINGS_WIDTH, 96, dpi));
+        }
     }
 
     #[test]

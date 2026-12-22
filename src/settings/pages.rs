@@ -402,58 +402,7 @@ impl Form {
                     [176, 384, 551, 24],
                 )?;
             }
-            Page::Appearance => {
-                self.section("界面", 12)?;
-                self.choice(
-                    cfg,
-                    "界面风格",
-                    "界面风格",
-                    &crate::palette::STYLES,
-                    [176, 41, 266],
-                )?;
-                self.choice(
-                    cfg,
-                    "深浅主题切换",
-                    "明暗模式",
-                    &["跟随系统", "浅色", "深色"],
-                    [460, 41, 267],
-                )?;
-                let names = super::PALETTES.map(|p| p.name);
-                self.choice(cfg, crate::palette::KEY, "配色主题", &names, [176, 74, 266])?;
-                for (i, name) in names[1..].iter().enumerate() {
-                    self.button(
-                        name,
-                        super::SWATCH + i as i32,
-                        [460 + i as i32 * 45, 74, 42, 26],
-                    )?;
-                }
-                self.section("颜色与字体", 115)?;
-                self.color_field(cfg, "菜单背景颜色", "菜单背景色", 0, [176, 144, 266])?;
-                self.color_field(cfg, "现代UI强调色", "界面强调色", 1, [460, 144, 267])?;
-                self.color_field(cfg, "窗口背景颜色", "窗口背景色", 2, [176, 177, 266])?;
-                self.color_field(cfg, "窗口字体颜色", "文字颜色", 3, [460, 177, 267])?;
-                self.font_field(cfg, [176, 210, 266])?;
-                self.field(
-                    cfg,
-                    "窗口字体大小",
-                    "字号",
-                    "",
-                    Number(6, 36),
-                    [460, 210, 267],
-                )?;
-                self.label(
-                    "切换主题会填入预设颜色、字体和字号。可继续修改，清空后跟随主题。",
-                    [176, 246, 551, 24],
-                )?;
-                self.section("透明度与边框", 278)?;
-                self.opacity_fields(cfg)?;
-                self.fill_palette(None);
-                self.label(
-                    "现代和 WPF UI：200–255，经典：0–255。滚轮调整 1，Ctrl + 滚轮调整 5。",
-                    [176, 342, 551, 23],
-                )?;
-                self.marquee_fields(cfg)?;
-            }
+            Page::Appearance => self.appearance_page(cfg)?,
             Page::Buttons => {
                 self.section("跟随窗口顶部按钮", 12)?;
                 self.choice(

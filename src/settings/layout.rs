@@ -86,6 +86,10 @@ impl Space {
         } else if matches!(id, RESET | RESET_ALL | APPLY | UNDO | IDOK | IDCANCEL) {
             left += self.extra_w;
             top += dy;
+        } else if LOOKS.contains(&id) {
+            let i = id - LOOK;
+            left += dx * i / 3;
+            width += dx * (i + 1) / 3 - dx * i / 3;
         } else if SWATCHES.contains(&id) {
             let i = id - SWATCH;
             let count = PALETTES.len() as i32 - 1;
@@ -116,7 +120,7 @@ impl Space {
                 (Page::General, 41 | 74 | 78) => &[287, 435, 600],
                 (Page::Jump, 42..=46) => &[320, 520, 680],
                 (Page::Appearance, 307 | 311) => &[312, 500, 688],
-                (Page::Quick, 12..=16) => &[435, 655],
+                (Page::Quick, 12..=16) => &[435],
                 (Page::Quick, 317) => &[207, 276, 345, 414, 499, 600, 690],
                 (Page::Quick, _) => &[350],
                 _ => &[370, 615],
@@ -173,12 +177,19 @@ pub(super) unsafe fn resize(hwnd: HWND) {
     // window-position notifications, which can reenter the dialog procedure.
     let count = layout.slots.borrow().len();
     let mut batch = BeginDeferWindowPos(count as i32);
+    let left = Preview::left_inset(hwnd);
     for i in 0..count {
         if batch.is_null() {
             return;
         }
         let slot = layout.slots.borrow()[i];
-        let [x, y, w, h] = space.bounds(slot);
+        let [mut x, y, w, h] = space.bounds(slot);
+        if !matches!(
+            slot.id,
+            SEARCH | RESET | RESET_ALL | APPLY | UNDO | IDOK | IDCANCEL
+        ) {
+            x += left;
+        }
         batch = DeferWindowPos(
             batch,
             slot.hwnd,

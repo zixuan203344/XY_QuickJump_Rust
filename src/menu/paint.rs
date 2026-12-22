@@ -1,7 +1,11 @@
 //! USER32 owns navigation, scrolling and selection. The editor and each HMENU
 //! use the same measured, immutable page; painting never reads live settings.
 use super::{Command, Row};
-use crate::{config::Config, palette, wide};
+use crate::{
+    config::Config,
+    palette::{self, Interface},
+    wide,
+};
 use std::{
     cell::RefCell,
     mem::size_of,
@@ -20,6 +24,7 @@ use windows_sys::Win32::{
 };
 
 struct Style {
+    interface: Interface,
     colors: palette::MenuColors,
     dpi: i32,
     font: HFONT,
@@ -28,6 +33,22 @@ struct Style {
 impl Style {
     fn px(&self, n: i32) -> i32 {
         (n * self.dpi + 48) / 96
+    }
+
+    fn leading(&self) -> i32 {
+        self.px(match self.interface {
+            Interface::Modern => 11,
+            Interface::Classic => 7,
+            Interface::Fluent => 16,
+        })
+    }
+
+    fn icon_space(&self) -> i32 {
+        self.px(match self.interface {
+            Interface::Modern => 23,
+            Interface::Classic => 20,
+            Interface::Fluent => 26,
+        })
     }
 }
 
@@ -41,21 +62,20 @@ impl Drop for Style {
 struct Measure {
     style: Rc<Style>,
     dc: HDC,
-    line: i32,
+    row_height: i32,
+    key_height: i32,
     key_width: i32,
     max_name: i32,
     max_width: i32,
 }
 
 impl Measure {
-    fn new(cfg: &Config, dpi: u32, max_width: i32) -> Self {
-        let scheme = palette::selected(cfg);
-        let points = cfg.num("窗口字体大小", scheme.points).clamp(6, 36);
-        let face = cfg.get("窗口字体名称", scheme.font);
+    fn new(appearance: palette::MenuAppearance<'_>, dpi: u32, max_width: i32) -> Self {
+        let classic = appearance.style == Interface::Classic;
         let dpi = dpi as i32;
         unsafe {
             let font = CreateFontW(
-                -(points * dpi + 36) / 72,
+                -(appearance.points * dpi + 36) / 72,
                 0,
                 0,
                 0,
@@ -68,10 +88,11 @@ impl Measure {
                 CLIP_DEFAULT_PRECIS as u32,
                 CLEARTYPE_QUALITY as u32,
                 DEFAULT_PITCH as u32,
-                wide(if face.is_empty() { scheme.font } else { face }).as_ptr(),
+                wide(appearance.face).as_ptr(),
             );
             let style = Rc::new(Style {
-                colors: palette::menu_colors(cfg),
+                interface: appearance.style,
+                colors: appearance.colors,
                 dpi,
                 font,
             });
@@ -79,11 +100,26 @@ impl Measure {
             SelectObject(dc, font);
             let mut tm = TEXTMETRICW::default();
             GetTextMetricsW(dc, &mut tm);
+            let line = tm.tmHeight.max(style.px(if classic { 16 } else { 18 }));
+            let spacing = style.px(appearance.spacing);
+            // Keep the Fluent card's gap and one-pixel edge outside the text
+            // and keycap even when the user sets the padding to zero.
+            let frame = if style.interface == Interface::Fluent {
+                style.px(1) + 1
+            } else {
+                0
+            };
+            let key = width(dc, &[b'W' as u16]);
             Self {
                 dc,
-                line: tm.tmHeight.max(style.px(18)),
-                key_width: style.px(20).max(width(dc, &[b'W' as u16]) + style.px(8)),
-                max_name: style.px(cfg.num("名称列最大宽度", 200).clamp(1, 4096)),
+                row_height: line + spacing + 2 * frame,
+                key_height: line + spacing.min(style.px(2)),
+                key_width: if classic {
+                    style.px(12).max(key)
+                } else {
+                    style.px(20).max(key + style.px(8))
+                },
+                max_name: style.px(appearance.name_width),
                 max_width: max_width.max(1),
                 style,
             }
@@ -160,11 +196,16 @@ pub(crate) struct Page {
 
 impl Page {
     pub(crate) fn new(cfg: &Config, rows: &[Row], dpi: u32, max_width: i32) -> Self {
-        Self::measure(&Measure::new(cfg, dpi, max_width), rows)
+        Self::measure(
+            &Measure::new(palette::menu_appearance(cfg), dpi, max_width),
+            rows,
+        )
     }
 
     fn measure(m: &Measure, rows: &[Row]) -> Self {
         let px = |n| m.style.px(n);
+        let classic = m.style.interface == Interface::Classic;
+        let divider_height = px(if classic { 5 } else { 9 });
         let mut items = Vec::with_capacity(rows.len());
         let (mut name, mut path, mut single, mut hint) = (0, 0, 0, 0);
         let (mut keys, mut icons, mut arrows) = (false, false, false);
@@ -180,7 +221,11 @@ impl Page {
             } else {
                 Kind::Hint
             };
-            let height = if row.divider { px(9) } else { m.line + px(10) };
+            let height = if row.divider {
+                divider_height
+            } else {
+                m.row_height
+            };
             let tail = row.path.as_deref().unwrap_or_default();
             let mut text = Vec::with_capacity(row.label.len() + tail.len());
             text.extend(row.label.encode_utf16());
@@ -220,15 +265,21 @@ impl Page {
             top += height;
         }
         let key_width = if keys { m.key_width } else { 0 };
+        let key_space = if keys {
+            key_width + px(if classic { 6 } else { 9 })
+        } else {
+            0
+        };
         let label_left =
-            px(11) + if keys { key_width + px(9) } else { 0 } + if icons { px(23) } else { 0 };
-        let right_pad = if arrows { px(26) } else { px(12) };
+            m.style.leading() + key_space + if icons { m.style.icon_space() } else { 0 };
+        let margin = m.style.leading() + px(1);
+        let right_pad = if arrows { px(26) } else { margin };
         let gap = if path > 0 { px(16) } else { 0 };
         let name = name.min(m.max_name);
         let content = single.max(name + gap + path);
         let cx = (label_left + content + right_pad)
-            .max(hint + px(24))
-            .max(px(168))
+            .max(hint + 2 * margin)
+            .max(px(if classic { 140 } else { 168 }))
             .min(m.max_width);
         // Reserve room for the path even when an alias is exceptionally long.
         // This origin is per page, never recomputed from a particular row.
@@ -239,7 +290,7 @@ impl Page {
             items,
             size: SIZE { cx, cy: top },
             key_width,
-            key_height: m.line + px(2),
+            key_height: m.key_height,
             label_left,
             path_left: label_left + column + gap,
             right_pad,
@@ -297,21 +348,54 @@ impl Page {
         let px = |n| self.style.px(n);
         let c = &self.style.colors;
         let mid = r.top + (r.bottom - r.top) / 2;
-        let pad = r.left + px(11);
-        let bg = if selected {
-            fill(dc, inset(r, px(3), px(1)), c.hover, px(9));
-            c.hover
+        let pad = r.left + self.style.leading();
+        let classic = self.style.interface == Interface::Classic;
+        let (bg, fg, muted, accent) = if classic && selected {
+            // The palette guarantees contrast between the accent and the
+            // menu paper. Reverse that pair for the entire highlighted row.
+            fill(dc, r, c.accent, 0);
+            (c.accent, c.bg, c.bg, c.bg)
         } else {
-            c.bg
+            let bg = if selected { c.hover } else { c.bg };
+            if self.style.interface == Interface::Fluent
+                && matches!(item.kind, Kind::Action | Kind::Submenu)
+            {
+                let card = inset(r, px(3), px(1));
+                let edge = if selected {
+                    palette::mix(c.divider, c.accent, 4)
+                } else {
+                    c.divider
+                };
+                fill(dc, card, edge, px(12));
+                fill(dc, inset(card, 1, 1), bg, px(10));
+                if selected {
+                    let h = px(17).min(card.bottom - card.top - px(4));
+                    let top = mid - h / 2;
+                    fill(
+                        dc,
+                        RECT {
+                            left: card.left,
+                            right: card.left + px(3),
+                            top,
+                            bottom: top + h,
+                        },
+                        c.accent,
+                        px(3),
+                    );
+                }
+            } else if selected {
+                fill(dc, inset(r, px(3), px(1)), bg, px(9));
+            }
+            (bg, c.fg, c.muted, c.accent)
         };
         if item.kind == Kind::Divider {
-            let ink = if selected { c.accent } else { c.divider };
+            let ink = if selected { accent } else { c.divider };
             fill(
                 dc,
                 RECT {
                     left: pad,
                     top: mid,
-                    right: r.right - px(11),
+                    right: r.right - self.style.leading(),
                     bottom: mid + 1,
                 },
                 ink,
@@ -322,9 +406,9 @@ impl Page {
         if item.kind == Kind::Hint {
             label(
                 dc,
-                inset(r, px(12), 0),
+                inset(r, self.style.leading() + px(1), 0),
                 &item.text,
-                c.muted,
+                muted,
                 DT_END_ELLIPSIS,
             );
             return;
@@ -337,20 +421,23 @@ impl Page {
                 top,
                 bottom: top + self.key_height,
             };
-            let (paper, ink) = if selected {
-                (c.accent, c.bg)
+            let ink = if classic {
+                accent
+            } else if selected {
+                fill(dc, cap, c.accent, px(7));
+                c.bg
             } else {
-                (c.key_bg, c.accent)
+                fill(dc, cap, c.key_bg, px(7));
+                c.accent
             };
-            fill(dc, cap, paper, px(7));
             label(dc, cap, key.encode_utf16(&mut [0; 2]), ink, DT_CENTER);
         }
         let left = r.left + self.label_left;
-        let x = left - px(23);
+        let x = left - self.style.icon_space();
         if item.checked {
             glyph(
                 dc,
-                c.accent,
+                accent,
                 &[
                     (x, mid),
                     (x + px(2), mid - px(2)),
@@ -372,8 +459,8 @@ impl Page {
                     right: x + px(7),
                     bottom: top + px(5),
                 },
-                c.accent,
-                px(2),
+                accent,
+                if classic { 0 } else { px(2) },
             );
             let body = RECT {
                 left: x,
@@ -381,8 +468,13 @@ impl Page {
                 right: x + px(16),
                 bottom: top + px(13),
             };
-            fill(dc, body, c.accent, px(4));
-            fill(dc, inset(body, px(2), px(2)), bg, px(2));
+            fill(dc, body, accent, if classic { 0 } else { px(4) });
+            fill(
+                dc,
+                inset(body, px(2), px(2)),
+                bg,
+                if classic { 0 } else { px(2) },
+            );
         }
         let right = r.right - self.right_pad;
         if item.split < item.text.len() {
@@ -392,7 +484,7 @@ impl Page {
                 right: path - px(16),
                 ..r
             };
-            label(dc, name, &item.text[..item.split], c.fg, DT_END_ELLIPSIS);
+            label(dc, name, &item.text[..item.split], fg, DT_END_ELLIPSIS);
             label(
                 dc,
                 RECT {
@@ -401,7 +493,7 @@ impl Page {
                     ..r
                 },
                 &item.text[item.split..],
-                c.muted,
+                muted,
                 DT_PATH_ELLIPSIS | DT_END_ELLIPSIS,
             );
         } else {
@@ -409,7 +501,7 @@ impl Page {
                 dc,
                 RECT { left, right, ..r },
                 &item.text,
-                c.fg,
+                fg,
                 DT_PATH_ELLIPSIS | DT_END_ELLIPSIS,
             );
         }
@@ -435,14 +527,14 @@ impl Page {
                     } else {
                         palette::mix(c.accent, 0xffffff, 6)
                     },
-                    px(8),
+                    if classic { 0 } else { px(8) },
                 );
             }
             if preview {
                 let x = r.right - px(12);
                 glyph(
                     dc,
-                    if chip { ink } else { c.muted },
+                    if chip { ink } else { muted },
                     &[(x, mid - px(4)), (x + px(4), mid), (x, mid + px(4))],
                 );
             }
@@ -460,6 +552,9 @@ fn inset(r: RECT, dx: i32, dy: i32) -> RECT {
 }
 
 unsafe fn fill(dc: HDC, r: RECT, color: u32, diameter: i32) {
+    if r.left >= r.right || r.top >= r.bottom {
+        return;
+    }
     SetDCBrushColor(dc, color);
     if diameter == 0 {
         FillRect(dc, &r, GetStockObject(DC_BRUSH));
@@ -538,7 +633,7 @@ impl Popup {
         dpi: u32,
         limit: SIZE,
     ) -> Option<(Self, Vec<Option<Command>>)> {
-        let m = Measure::new(cfg, dpi, limit.cx);
+        let m = Measure::new(palette::menu_appearance(cfg), dpi, limit.cx);
         let mut popup = Self {
             owner,
             root: CreatePopupMenu(),
@@ -790,6 +885,72 @@ mod tests {
     impl Drop for Owner {
         fn drop(&mut self) {
             unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    #[test]
+    fn zero_padding_contains_large_keys_and_spacing_only_moves_content_rows() {
+        let cfg = Config::from_text("[基础配置]");
+        let rows = [
+            Row {
+                label: "设置".into(),
+                action: Some(Command::Close),
+                key: Some('W'),
+                ..Row::default()
+            },
+            Row {
+                divider: true,
+                ..Row::default()
+            },
+            Row {
+                source: 2,
+                label: "提示".into(),
+                ..Row::default()
+            },
+        ];
+        for interface in [Interface::Modern, Interface::Classic, Interface::Fluent] {
+            let page = |spacing| {
+                let mut a = palette::menu_appearance(&cfg);
+                a.style = interface;
+                a.points = 36;
+                a.spacing = spacing;
+                Page::measure(&Measure::new(a, 144, 720), &rows)
+            };
+            let dense = page(0);
+            let loose = page(40);
+            assert!(dense.key_height <= dense.items[0].height);
+            assert_eq!(loose.offset(2).unwrap() - dense.offset(2).unwrap(), 60);
+            assert_eq!(loose.size().cy - dense.size().cy, 120);
+        }
+    }
+
+    #[test]
+    fn name_limits_scale_with_dpi_and_leave_room_for_long_paths() {
+        let cfg = Config::from_text("[基础配置]");
+        let rows = [Row {
+            label: "项目".repeat(64),
+            path: Some(r"C:\目录".repeat(64)),
+            action: Some(Command::Close),
+            key: Some('A'),
+            icon: true,
+            ..Row::default()
+        }];
+        for interface in [Interface::Modern, Interface::Classic, Interface::Fluent] {
+            let page = |name_width| {
+                let mut a = palette::menu_appearance(&cfg);
+                a.style = interface;
+                a.points = 12;
+                a.name_width = name_width;
+                Page::measure(&Measure::new(a, 192, 600), &rows)
+            };
+            let narrow = page(1);
+            let normal = page(24);
+            let wide = page(4096);
+            assert_eq!(normal.path_left - narrow.path_left, 46);
+            assert_eq!(wide.size().cx, 600);
+            assert!(wide.path_left > normal.path_left);
+            let right = wide.size().cx - wide.right_pad;
+            assert!(right - wide.path_left > wide.path_left - wide.label_left);
         }
     }
 

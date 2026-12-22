@@ -3,7 +3,7 @@ use super::{outline, paint::Page, Row};
 use crate::{
     config::{Config, Entry},
     items::custom_slots,
-    panel::preview::{layout, DOCK, INSET, MENU, PROPERTY},
+    panel::preview::{layout, split_layout, DOCK, INSET, MENU, PROPERTY},
     Groups,
 };
 use anyhow::{ensure, Result};
@@ -213,7 +213,14 @@ impl State {
         let paired = !panel.is_null()
             && IsWindowVisible(panel) != 0
             && GetWindowRect(panel, &mut other) != 0;
-        let place = |size| layout(work, window, client, size, dpi, scale, IsZoomed(owner) != 0);
+        let place = |size| {
+            if paired {
+                if let Some(pair) = split_layout(work, window, client, size, dpi, scale, false) {
+                    return Some(pair);
+                }
+            }
+            layout(work, window, client, size, dpi, scale, IsZoomed(owner) != 0)
+        };
         let limit = ((dpi as i32 * 570 + 48) / 96).min(work.right - work.left);
         let Some((bounds, _)) = place(SIZE {
             cx: limit,
@@ -354,7 +361,7 @@ impl MenuPreview {
                 && SetPropW(owner, MENU, hwnd) != 0,
             "无法关联快捷菜单预览"
         );
-        preview.state.dock(hwnd);
+        crate::panel::Preview::dock(owner);
         Ok(preview)
     }
     pub fn update(&self, cfg: &Config, selected: Option<usize>) {

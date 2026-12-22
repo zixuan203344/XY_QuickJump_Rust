@@ -63,11 +63,16 @@ impl Form {
         // Partially typed input may not be valid yet. Keep the last valid
         // draft, but allow Undo to discard the incomplete edit. Validation
         // and focus handling still run when applying or leaving the page.
+        if self.page == Page::Appearance && draft.value(palette::SCOPE).is_none() {
+            self.widgets.scope.select(draft);
+        }
         let valid = field.apply(draft, &self.widgets).is_ok();
-        if matches!(field.key, palette::KEY | "深浅主题切换" | "界面风格") {
+        let keys = self.widgets.scope.fields();
+        if self.page == Page::Appearance && [keys.theme, keys.mode, keys.style].contains(&field.key)
+        {
             // A theme and its derived colors/font are a single user action.
             for other in &self.fields {
-                if widgets::THEMED_FIELDS.contains(&other.key) {
+                if keys.values.contains(&other.key) {
                     let _ = other.apply(draft, &self.widgets);
                 }
             }

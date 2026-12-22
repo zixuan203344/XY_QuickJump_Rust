@@ -48,14 +48,11 @@ impl Style {
         let tones = scheme.colors(dark, interface);
         let bg = color(cfg.get("窗口背景颜色", ""), tones.background);
         let fg = color(cfg.get("窗口字体颜色", ""), tones.text);
-        let accent = if rounded {
-            color(cfg.get("现代UI强调色", ""), tones.accent)
-        } else if scheme.name == palette::DEFAULT {
-            unsafe { GetSysColor(COLOR_HIGHLIGHT) }
-        } else {
-            tones.accent
-        };
-        let surface = if rounded { tones.surface } else { bg };
+        let accent = color(cfg.get("现代UI强调色", ""), tones.accent);
+        let surface = color(
+            cfg.get("窗口列表底色", ""),
+            if rounded { tones.surface } else { bg },
+        );
         let fluent = interface == Interface::Fluent;
         let alpha = if rounded {
             let key = if fluent {
